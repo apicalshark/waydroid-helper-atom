@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist gettext-domain="waydroid-aio">
+  <schema id="io.github.waydroid_aio.Desktop" path="/io/github/waydroid_aio/Desktop/">
+    <key name="emulator-display-mode" type="(iii)"><default>(1920, 1080, 280)</default></key>
+    <key name="emulator-location-enabled" type="b"><default>false</default></key>
+    <key name="emulator-location-history" type="a(sddddd)"><default>[]</default></key>
+    <key name="emulator-last-display-mode" type="(iii)"><default>(0, 0, 0)</default></key>
+    <key name="emulator-window-renderer" type="s">
+      <choices>
+        <choice value="auto"/>
+        <choice value="gl"/>
+        <choice value="vulkan"/>
+      </choices>
+      <default>'auto'</default>
+    </key>
+    <key name="emulator-present-mode" type="s">
+      <choices>
+        <choice value="auto"/>
+        <choice value="mailbox"/>
+        <choice value="fifo"/>
+        <choice value="immediate"/>
+      </choices>
+      <default>'auto'</default>
+    </key>
+    <key name="emulator-graphics-offload" type="b"><default>true</default></key>
+    <key name="emulator-lock-size" type="b"><default>false</default></key>
+    <key name="emulator-hint-opacity" type="d"><range min="0.0" max="1.0"/><default>1.0</default></key>
+    <key name="emulator-remember-size" type="b"><default>true</default></key>
+    <key name="emulator-window-width" type="i"><default>0</default></key>
+    <key name="emulator-desktop-ime-enabled" type="b"><default>false</default></key>
+    <key name="emulator-confirm-close" type="b"><default>true</default></key>
+    <key name="width" type="i">
+      <default>640</default>
+    </key>
+    <key name="height" type="i">
+      <default>480</default>
+    </key>
+    <key name="is-maximized" type="b">
+      <default>false</default>
+    </key>
+    <key name="is-fullscreen" type="b">
+      <default>false</default>
+    </key>
+    <key name="key-mapping-config-migrated" type="b">
+      <default>false</default>
+      <summary>Whether the legacy key mapping window configuration was migrated</summary>
+      <description>Used internally to migrate legacy key mapping preferences to GSettings only once.</description>
+    </key>
+    <key name="default-handler-keyboard-inject-mode" type="s">
+      <default>'mixed'</default>
+      <choices>
+        <choice value="mixed"/>
+        <choice value="text"/>
+        <choice value="raw"/>
+      </choices>
+    </key>
+    <key name="default-handler-mouse-natural-scroll" type="b">
+      <default>true</default>
+    </key>
+    <key name="default-handler-mouse-hover" type="b">
+      <default>false</default>
+    </key>
+  </schema>
+  <schema id="io.github.waydroid_aio.Desktop.Gamepad">
+    <key name="name" type="s"><default>''</default></key>
+    <key name="nintendo-layout" type="b"><default>false</default></key>
+  </schema>
+</schemalist>

@@ -1,0 +1,291 @@
+diff --git a/tools/actions/container_manager.py b/tools/actions/container_manager.py
+index c276e10..958992a 100644
+--- a/tools/actions/container_manager.py
++++ b/tools/actions/container_manager.py
+@@ -144,9 +144,9 @@ def prepare_drivers_once(args):
+         helpers.drivers.probeAshmemDriver(args)
+     helpers.drivers.loadBinderNodes(args)
+     set_permissions(args, [
+-        "/dev/" + args.BINDER_DRIVER,
+-        "/dev/" + args.VNDBINDER_DRIVER,
+-        "/dev/" + args.HWBINDER_DRIVER
++        helpers.drivers.binder_device_path(args.BINDER_DRIVER),
++        helpers.drivers.binder_device_path(args.VNDBINDER_DRIVER),
++        helpers.drivers.binder_device_path(args.HWBINDER_DRIVER)
+     ], "666")
+     prepared_drivers = True
+ 
+@@ -169,7 +169,7 @@ def do_start(args, session):
+     # Sensors
+     if which("waydroid-sensord"):
+         tools.helpers.run.user(
+-            args, ["waydroid-sensord", "/dev/" + args.HWBINDER_DRIVER], output="background")
++            args, ["waydroid-sensord", helpers.drivers.binder_device_path(args.HWBINDER_DRIVER)], output="background")
+ 
+     # Cgroup hacks
+     if which("start"):
+diff --git a/tools/helpers/drivers.py b/tools/helpers/drivers.py
+index 3045ee5..d5718a5 100644
+--- a/tools/helpers/drivers.py
++++ b/tools/helpers/drivers.py
+@@ -31,6 +31,25 @@ HWBINDER_DRIVERS = [
+ ]
+ 
+ 
++def get_binderfs_dir():
++    runtime_dir = os.environ.get("WAYDROID_AIO_RUNTIME_DIR", "").strip()
++    if runtime_dir:
++        return os.path.join(runtime_dir, "binderfs")
++    if os.environ.get("WAYDROID_AIO_INSTANCE_DIR", "").strip():
++        return tools.config.defaults["binderfs"]
++    return "/dev/binderfs"
++
++def binder_device_path(node):
++    if not node:
++        return "/dev/binder"
++    if os.environ.get("WAYDROID_AIO_RUNTIME_DIR", "").strip() or os.environ.get("WAYDROID_AIO_INSTANCE_DIR", "").strip():
++        candidate = os.path.join(get_binderfs_dir(), os.path.basename(node))
++        if os.path.exists(candidate):
++            return candidate
++    if node.startswith("/"):
++        return node
++    return "/dev/" + node
++
+ def isBinderfsLoaded(args):
+     with open("/proc/filesystems", "r") as handle:
+         for line in handle:
+@@ -40,7 +59,7 @@ def isBinderfsLoaded(args):
+ 
+     return False
+ 
+-def allocBinderNodes(args, binder_dev_nodes):
++def allocBinderNodes(args, binder_dev_nodes, binderfs_dir=None):
+     NRBITS = 8
+     TYPEBITS = 8
+     SIZEBITS = 14
+@@ -58,29 +74,35 @@ def allocBinderNodes(args, binder_dev_nodes):
+         return IOC(READ|WRITE, _type, nr, size)
+ 
+     BINDER_CTL_ADD = IOWR(98, 1, 264)
+-    with open('/dev/binderfs/binder-control', 'rb') as f:
++    if binderfs_dir is None:
++        binderfs_dir = get_binderfs_dir()
++    with open(os.path.join(binderfs_dir, 'binder-control'), 'rb') as f:
+         for node in binder_dev_nodes:
+             node_struct = struct.pack('256sII', bytes(node, 'utf-8'), 0, 0)
+             with suppress(FileExistsError):
+                 fcntl.ioctl(f.fileno(), BINDER_CTL_ADD, node_struct)
+ 
+ def probeBinderDriver(args):
++    isolated = bool(os.environ.get("WAYDROID_AIO_INSTANCE_DIR", "").strip())
++    binderfs_dir = get_binderfs_dir()
++    search_root = binderfs_dir if isolated else "/dev"
++
+     binder_dev_nodes = []
+     has_binder = False
+     has_vndbinder = False
+     has_hwbinder = False
+     for node in BINDER_DRIVERS:
+-        if os.path.exists("/dev/" + node):
++        if os.path.exists(os.path.join(search_root, node)):
+             has_binder = True
+     if not has_binder:
+         binder_dev_nodes.append(BINDER_DRIVERS[0])
+     for node in VNDBINDER_DRIVERS:
+-        if os.path.exists("/dev/" + node):
++        if os.path.exists(os.path.join(search_root, node)):
+             has_vndbinder = True
+     if not has_vndbinder:
+         binder_dev_nodes.append(VNDBINDER_DRIVERS[0])
+     for node in HWBINDER_DRIVERS:
+-        if os.path.exists("/dev/" + node):
++        if os.path.exists(os.path.join(search_root, node)):
+             has_hwbinder = True
+     if not has_hwbinder:
+         binder_dev_nodes.append(HWBINDER_DRIVERS[0])
+@@ -96,15 +118,17 @@ def probeBinderDriver(args):
+                 logging.error(output.strip())
+ 
+         if isBinderfsLoaded(args):
+-            command = ["mkdir", "-p", "/dev/binderfs"]
+-            tools.helpers.run.user(args, command, check=False)
+-            command = ["mount", "-t", "binder", "binder", "/dev/binderfs"]
+-            tools.helpers.run.user(args, command, check=False)
+-            allocBinderNodes(args, binder_dev_nodes)
+-            command = ["ln", "-s"]
+-            command.extend(glob.glob("/dev/binderfs/*"))
+-            command.append("/dev/")
++            command = ["mkdir", "-p", binderfs_dir]
+             tools.helpers.run.user(args, command, check=False)
++            if not os.path.ismount(binderfs_dir):
++                command = ["mount", "-t", "binder", "binder", binderfs_dir]
++                tools.helpers.run.user(args, command, check=False)
++            allocBinderNodes(args, binder_dev_nodes, binderfs_dir=binderfs_dir)
++            if not isolated:
++                command = ["ln", "-s"]
++                command.extend(glob.glob(os.path.join(binderfs_dir, "*")))
++                command.append("/dev/")
++                tools.helpers.run.user(args, command, check=False)
+ 
+     return 0
+ 
+@@ -122,26 +146,28 @@ def setupBinderNodes(args):
+     has_binder = False
+     has_vndbinder = False
+     has_hwbinder = False
++    isolated = bool(os.environ.get("WAYDROID_AIO_INSTANCE_DIR", "").strip())
++    search_root = get_binderfs_dir() if isolated else "/dev"
+     if args.vendor_type == "MAINLINE":
+         probeBinderDriver(args)
+         for node in BINDER_DRIVERS:
+-            if os.path.exists("/dev/" + node):
++            if os.path.exists(os.path.join(search_root, node)):
+                 has_binder = True
+-                args.BINDER_DRIVER = node
++                args.BINDER_DRIVER = os.path.join(search_root, node) if isolated else node
+         if not has_binder:
+             raise OSError('Binder node "binder" for waydroid not found')
+ 
+         for node in VNDBINDER_DRIVERS:
+-            if os.path.exists("/dev/" + node):
++            if os.path.exists(os.path.join(search_root, node)):
+                 has_vndbinder = True
+-                args.VNDBINDER_DRIVER = node
++                args.VNDBINDER_DRIVER = os.path.join(search_root, node) if isolated else node
+         if not has_vndbinder:
+             raise OSError('Binder node "vndbinder" for waydroid not found')
+ 
+         for node in HWBINDER_DRIVERS:
+-            if os.path.exists("/dev/" + node):
++            if os.path.exists(os.path.join(search_root, node)):
+                 has_hwbinder = True
+-                args.HWBINDER_DRIVER = node
++                args.HWBINDER_DRIVER = os.path.join(search_root, node) if isolated else node
+         if not has_hwbinder:
+             raise OSError('Binder node "hwbinder" for waydroid not found')
+     else:
+diff --git a/tools/helpers/lxc.py b/tools/helpers/lxc.py
+index c412af1..0a26539 100644
+--- a/tools/helpers/lxc.py
++++ b/tools/helpers/lxc.py
+@@ -78,9 +78,9 @@ def generate_nodes_lxc_config(args):
+         make_entry(n)
+ 
+     # Binder dev nodes
+-    make_entry("/dev/" + args.BINDER_DRIVER, "dev/binder", check=False)
+-    make_entry("/dev/" + args.VNDBINDER_DRIVER, "dev/vndbinder", check=False)
+-    make_entry("/dev/" + args.HWBINDER_DRIVER, "dev/hwbinder", check=False)
++    make_entry(tools.helpers.drivers.binder_device_path(args.BINDER_DRIVER), "dev/binder", check=False)
++    make_entry(tools.helpers.drivers.binder_device_path(args.VNDBINDER_DRIVER), "dev/vndbinder", check=False)
++    make_entry(tools.helpers.drivers.binder_device_path(args.HWBINDER_DRIVER), "dev/hwbinder", check=False)
+ 
+     if args.vendor_type != "MAINLINE":
+         if not make_entry("/dev/hwbinder", "dev/host_hwbinder"):
+diff --git a/tools/interfaces/IClipboard.py b/tools/interfaces/IClipboard.py
+index c8538e7..881518b 100644
+--- a/tools/interfaces/IClipboard.py
++++ b/tools/interfaces/IClipboard.py
+@@ -12,10 +12,11 @@ TRANSACTION_getClipboardData = 2
+ 
+ def add_service(args, sendClipboardData, getClipboardData):
+     helpers.drivers.loadBinderNodes(args)
++    binder_dev = helpers.drivers.binder_device_path(args.BINDER_DRIVER)
+     try:
+-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
++        serviceManager = gbinder.ServiceManager(binder_dev, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
+     except TypeError:
+-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER)
++        serviceManager = gbinder.ServiceManager(binder_dev)
+ 
+     def response_handler(req, code, flags):
+         logging.debug(
+diff --git a/tools/interfaces/IHardware.py b/tools/interfaces/IHardware.py
+index 9f1f4cf..4ef58e6 100644
+--- a/tools/interfaces/IHardware.py
++++ b/tools/interfaces/IHardware.py
+@@ -17,10 +17,11 @@ TRANSACTION_shutdownRequest = 7
+ 
+ def add_service(args, enableNFC, enableBluetooth, suspend, reboot, upgrade, shutdownRequest):
+     helpers.drivers.loadBinderNodes(args)
++    binder_dev = helpers.drivers.binder_device_path(args.BINDER_DRIVER)
+     try:
+-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
++        serviceManager = gbinder.ServiceManager(binder_dev, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
+     except TypeError:
+-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER)
++        serviceManager = gbinder.ServiceManager(binder_dev)
+ 
+     def response_handler(req, code, flags):
+         logging.debug(
+diff --git a/tools/interfaces/INotifications.py b/tools/interfaces/INotifications.py
+index 1c7342f..cf14a1a 100644
+--- a/tools/interfaces/INotifications.py
++++ b/tools/interfaces/INotifications.py
+@@ -40,10 +40,11 @@ class ImageData:
+ 
+ def add_service(args, registerListener, notify, closeNotification):
+     helpers.drivers.loadBinderNodes(args)
++    binder_dev = helpers.drivers.binder_device_path(args.BINDER_DRIVER)
+     try:
+-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
++        serviceManager = gbinder.ServiceManager(binder_dev, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
+     except TypeError:
+-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER)
++        serviceManager = gbinder.ServiceManager(binder_dev)
+ 
+     def response_handler(req, code, flags):
+         logging.debug(
+diff --git a/tools/interfaces/IPlatform.py b/tools/interfaces/IPlatform.py
+index 307508c..b91b501 100644
+--- a/tools/interfaces/IPlatform.py
++++ b/tools/interfaces/IPlatform.py
+@@ -297,10 +297,11 @@ class IPlatform:
+ 
+ def get_service(args):
+     helpers.drivers.loadBinderNodes(args)
++    binder_dev = helpers.drivers.binder_device_path(args.BINDER_DRIVER)
+     try:
+-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
++        serviceManager = gbinder.ServiceManager(binder_dev, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
+     except TypeError:
+-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER)
++        serviceManager = gbinder.ServiceManager(binder_dev)
+ 
+     if not serviceManager.is_present():
+         logging.info("Waiting for binder Service Manager...")
+diff --git a/tools/interfaces/IStatusBarService.py b/tools/interfaces/IStatusBarService.py
+index d4dad60..0a0e110 100644
+--- a/tools/interfaces/IStatusBarService.py
++++ b/tools/interfaces/IStatusBarService.py
+@@ -44,10 +44,11 @@ class IStatusBarService:
+ 
+ def get_service(args):
+     helpers.drivers.loadBinderNodes(args)
++    binder_dev = helpers.drivers.binder_device_path(args.BINDER_DRIVER)
+     try:
+-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
++        serviceManager = gbinder.ServiceManager(binder_dev, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
+     except TypeError:
+-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER)
++        serviceManager = gbinder.ServiceManager(binder_dev)
+ 
+     if not serviceManager.is_present():
+         logging.info("Waiting for binder Service Manager...")
+diff --git a/tools/interfaces/IUserMonitor.py b/tools/interfaces/IUserMonitor.py
+index 8677ebd..9be17f3 100644
+--- a/tools/interfaces/IUserMonitor.py
++++ b/tools/interfaces/IUserMonitor.py
+@@ -16,10 +16,11 @@ PACKAGE_UPDATED = 2
+ 
+ def add_service(args, userUnlocked, packageStateChanged):
+     helpers.drivers.loadBinderNodes(args)
++    binder_dev = helpers.drivers.binder_device_path(args.BINDER_DRIVER)
+     try:
+-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
++        serviceManager = gbinder.ServiceManager(binder_dev, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
+     except TypeError:
+-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER)
++        serviceManager = gbinder.ServiceManager(binder_dev)
+ 
+     def response_handler(req, code, flags):
+         logging.debug(

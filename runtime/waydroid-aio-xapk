@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Waydroid AIO native App Package installer (.apk, .apks, .apkm, .xapk).
+
+CLI usage:
+    waydroid-aio-xapk --serial <serial> [--abi <abi>] [--adb <adb>] [--dry-run] <file>
+
+Core functions (`plan_install`, `install_package`, `select_split_apks`,
+`parse_xapk_manifest`, `detect_device_abis`) are also importable as a Python module.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import posixpath
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Iterable, Sequence
+
+SUPPORTED_EXTENSIONS = (".apk", ".apks", ".apkm", ".xapk")
+
+DEFAULT_ABI_PRIORITY = ("x86_64", "arm64-v8a", "armeabi-v7a", "x86", "armeabi")
+
+# Canonical Android ABI tokens and their filename aliases (split_config.arm64_v8a.apk, etc.)
+ABI_ALIASES: dict[str, tuple[str, ...]] = {
+    "arm64-v8a": ("arm64-v8a", "arm64_v8a", "arm64"),
+    "armeabi-v7a": ("armeabi-v7a", "armeabi_v7a"),
+    "armeabi": ("armeabi",),
+    "x86_64": ("x86_64", "x86-64"),
+    "x86": ("x86",),
+    "mips64": ("mips64",),
+    "mips": ("mips",),
+}
+
+# Ordered longest-first so x86_64 matches before x86 and armeabi-v7a before armeabi.
+_ABI_TOKEN_LIST: list[tuple[str, str]] = sorted(
+    ((alias, canonical) for canonical, aliases in ABI_ALIASES.items() for alias in aliases),
+    key=lambda item: len(item[0]),
+    reverse=True,
+)
+
+
+@dataclass
+class InstallPlan:
+    package_type: str
+    package_name: str | None
+    apk_files: list[Path] = field(default_factory=list)
+    obb_files: list[tuple[Path, str]] = field(default_factory=list)
+    adb_commands: list[list[str]] = field(default_factory=list)
+
+
+def normalize_abi(abi: str) -> str:
+    """Normalize an ABI name (e.g. arm64_v8a -> arm64-v8a)."""
+    cleaned = abi.strip().lower()
+    for alias, canonical in _ABI_TOKEN_LIST:
+        if cleaned == alias:
+            return canonical
+    return cleaned
+
+
+def parse_abi_list(abi_spec: str | Sequence[str] | None) -> list[str]:
+    """Parse a comma-separated ABI string or sequence into canonical ABI priority order."""
+    if abi_spec is None:
+        return list(DEFAULT_ABI_PRIORITY)
+    if isinstance(abi_spec, str):
+        raw_items = [item.strip() for item in abi_spec.split(",") if item.strip()]
+    else:
+        raw_items = [str(item).strip() for item in abi_spec if str(item).strip()]
+    result: list[str] = []
+    for item in raw_items:
+        norm = normalize_abi(item)
+        if norm and norm not in result:
+            result.append(norm)
+    return result or list(DEFAULT_ABI_PRIORITY)
+
+
+def detect_device_abis(
+    serial: str,
+    adb_bin: str = "adb",
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> list[str]:
+    """Query ro.product.cpu.abilist from the target Android Instance via ADB."""
+    cmd = [adb_bin, "-s", serial, "shell", "getprop", "ro.product.cpu.abilist"]
+    try:
+        proc = runner(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode == 0 and proc.stdout:
+            abis = parse_abi_list(proc.stdout.strip())
+            if abis:
+                return abis
+    except OSError:
+        pass
+    return list(DEFAULT_ABI_PRIORITY)
+
+
+def detect_apk_abi(apk_path: Path) -> str | None:
+    """Return canonical ABI if an APK filename represents an ABI split, else None."""
+    stem = apk_path.stem.lower()
+    # Tokenize on '.', '-', '_' while preserving compound ABI names via regex boundaries.
+    for alias, canonical in _ABI_TOKEN_LIST:
+        pattern = rf"(?:^|[._-]){re.escape(alias)}(?:$|[._-])"
+        if re.search(pattern, stem):
+            return canonical
+    return None
+
+
+def is_base_apk(apk_path: Path) -> bool:
+    """Heuristically identify whether an APK is the base APK in a split bundle."""
+    name = apk_path.name.lower()
+    stem = apk_path.stem.lower()
+    if name == "base.apk" or stem.startswith("base-master") or stem == "base-master":
+        return True
+    if name.startswith(("config.", "split_config.", "split.")):
+        return False
+    if detect_apk_abi(apk_path) is not None:
+        return False
+    return True
+
+
+def select_split_apks(
+    apk_paths: Iterable[Path],
+    target_abis: Sequence[str] | None = None,
+) -> list[Path]:
+    """Select compatible APKs from a split bundle for the target ABI priority list.
+
+    - Keeps base APK(s) first.
+    - For ABI-specific split APKs, selects only the highest-priority matching ABI.
+    - Keeps non-ABI config/feature splits (DPI, locale, dynamic features).
+    """
+    priority = parse_abi_list(target_abis)
+    apks = sorted((Path(p) for p in apk_paths), key=lambda p: p.name.lower())
+    if not apks:
+        return []
+
+    base_apks: list[Path] = []
+    other_splits: list[Path] = []
+    abi_splits: dict[str, list[Path]] = {}
+
+    for apk in apks:
+        abi = detect_apk_abi(apk)
+        if abi is not None:
+            abi_splits.setdefault(abi, []).append(apk)
+        elif is_base_apk(apk):
+            base_apks.append(apk)
+        else:
+            other_splits.append(apk)
+
+    selected_abi_apks: list[Path] = []
+    if abi_splits:
+        for abi in priority:
+            if abi in abi_splits:
+                selected_abi_apks = abi_splits[abi]
+                break
+        if not selected_abi_apks:
+            # No preferred ABI matched; fall back deterministically to the first available ABI.
+            first_abi = sorted(abi_splits.keys())[0]
+            selected_abi_apks = abi_splits[first_abi]
+
+    return base_apks + selected_abi_apks + other_splits
+
+
+def safe_extract_zip(archive_path: Path, extract_dir: Path) -> None:
+    """Extract a zip archive into extract_dir while guarding against zip-slip paths."""
+    root = extract_dir.resolve()
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        for member in zf.infolist():
+            member_path = (root / member.filename).resolve()
+            if root != member_path and root not in member_path.parents:
+                raise ValueError(f"Unsafe zip member path: {member.filename}")
+        zf.extractall(root)
+
+
+def parse_xapk_manifest(extract_dir: Path) -> dict:
+    """Load and return manifest.json from an extracted XAPK directory (or {} if absent)."""
+    manifest_path = extract_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return {}
+    with manifest_path.open("r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("XAPK manifest.json must be a JSON object")
+    return data
+
+
+def _discover_apks(extract_dir: Path) -> list[Path]:
+    found: list[Path] = []
+    for path in extract_dir.rglob("*.apk"):
+        if "__MACOSX" in path.parts:
+            continue
+        if path.is_file():
+            found.append(path)
+    return sorted(found)
+
+
+def _discover_xapk_obbs(extract_dir: Path, manifest: dict) -> list[tuple[Path, str]]:
+    """Collect (local_obb_path, remote_sdcard_path) pairs from manifest expansions & Android/obb/."""
+    obbs: list[tuple[Path, str]] = []
+    seen_remote: set[str] = set()
+    package_name = manifest.get("package_name")
+
+    expansions = manifest.get("expansions")
+    if isinstance(expansions, list):
+        for entry in expansions:
+            if not isinstance(entry, dict):
+                continue
+            rel_file = entry.get("file")
+            if not rel_file:
+                continue
+            local_path = (extract_dir / rel_file).resolve()
+            if not local_path.is_file():
+                continue
+            install_path = entry.get("install_path")
+            if install_path:
+                clean_rel = install_path.lstrip("/")
+                remote_path = posixpath.join("/sdcard", clean_rel)
+            elif package_name:
+                remote_path = posixpath.join("/sdcard/Android/obb", package_name, local_path.name)
+            else:
+                remote_path = posixpath.join("/sdcard", rel_file.lstrip("/"))
+            if remote_path not in seen_remote:
+                seen_remote.add(remote_path)
+                obbs.append((local_path, remote_path))
+
+    # Fallback scan for Android/obb/<pkg>/*.obb files not explicitly listed in expansions
+    obb_root = extract_dir / "Android" / "obb"
+    if obb_root.is_dir():
+        for obb_path in sorted(obb_root.rglob("*.obb")):
+            if not obb_path.is_file():
+                continue
+            rel = obb_path.relative_to(extract_dir).as_posix()
+            remote_path = posixpath.join("/sdcard", rel)
+            if remote_path not in seen_remote:
+                seen_remote.add(remote_path)
+                obbs.append((obb_path, remote_path))
+
+    return obbs
+
+
+def _build_apk_install_cmd(adb_bin: str, serial: str, apk_files: Sequence[Path]) -> list[str]:
+    if len(apk_files) == 1:
+        return [adb_bin, "-s", serial, "install", "-r", str(apk_files[0])]
+    return [adb_bin, "-s", serial, "install-multiple", "-r", *(str(p) for p in apk_files)]
+
+
+def _build_obb_commands(adb_bin: str, serial: str, obb_files: Sequence[tuple[Path, str]]) -> list[list[str]]:
+    cmds: list[list[str]] = []
+    created_dirs: set[str] = set()
+    for local_path, remote_path in obb_files:
+        remote_dir = posixpath.dirname(remote_path)
+        if remote_dir not in created_dirs:
+            created_dirs.add(remote_dir)
+            cmds.append([adb_bin, "-s", serial, "shell", "mkdir", "-p", remote_dir])
+        cmds.append([adb_bin, "-s", serial, "push", str(local_path), remote_path])
+    return cmds
+
+
+def plan_install(
+    package_path: Path | str,
+    serial: str,
+    extract_dir: Path | None = None,
+    target_abis: Sequence[str] | None = None,
+    adb_bin: str = "adb",
+) -> InstallPlan:
+    """Inspect an App Package (.apk/.apks/.apkm/.xapk) and build the ADB command plan."""
+    pkg = Path(package_path)
+    if not pkg.is_file():
+        raise FileNotFoundError(f"Package file not found: {pkg}")
+
+    ext = pkg.suffix.lower()
+    if ext not in SUPPORTED_EXTENSIONS:
+        raise ValueError(f"Unsupported package extension '{ext}'. Supported: {', '.join(SUPPORTED_EXTENSIONS)}")
+
+    if ext == ".apk":
+        cmd = _build_apk_install_cmd(adb_bin, serial, [pkg])
+        return InstallPlan(
+            package_type="apk",
+            package_name=None,
+            apk_files=[pkg],
+            obb_files=[],
+            adb_commands=[cmd],
+        )
+
+    if extract_dir is None:
+        raise ValueError("extract_dir is required for archive packages (.apks, .apkm, .xapk)")
+
+    safe_extract_zip(pkg, extract_dir)
+
+    if ext in (".apks", ".apkm"):
+        raw_apks = _discover_apks(extract_dir)
+        selected_apks = select_split_apks(raw_apks, target_abis)
+        if not selected_apks:
+            raise ValueError(f"No .apk files found inside {pkg.name}")
+        cmd = _build_apk_install_cmd(adb_bin, serial, selected_apks)
+        return InstallPlan(
+            package_type=ext.lstrip("."),
+            package_name=None,
+            apk_files=selected_apks,
+            obb_files=[],
+            adb_commands=[cmd],
+        )
+
+    # .xapk handling
+    manifest = parse_xapk_manifest(extract_dir)
+    package_name = manifest.get("package_name") if isinstance(manifest.get("package_name"), str) else None
+
+    candidate_apks: list[Path] = []
+    split_apks = manifest.get("split_apks")
+    if isinstance(split_apks, list) and split_apks:
+        for entry in split_apks:
+            if isinstance(entry, dict) and entry.get("file"):
+                apk_path = (extract_dir / entry["file"]).resolve()
+                if apk_path.is_file():
+                    candidate_apks.append(apk_path)
+
+    if not candidate_apks:
+        candidate_apks = _discover_apks(extract_dir)
+
+    selected_apks = select_split_apks(candidate_apks, target_abis)
+    if not selected_apks:
+        raise ValueError(f"No installable .apk files found inside XAPK archive {pkg.name}")
+
+    obb_files = _discover_xapk_obbs(extract_dir, manifest)
+
+    adb_commands = [_build_apk_install_cmd(adb_bin, serial, selected_apks)]
+    adb_commands.extend(_build_obb_commands(adb_bin, serial, obb_files))
+
+    return InstallPlan(
+        package_type="xapk",
+        package_name=package_name,
+        apk_files=selected_apks,
+        obb_files=obb_files,
+        adb_commands=adb_commands,
+    )
+
+
+def install_package(
+    package_path: Path | str,
+    serial: str,
+    abi: str | Sequence[str] | None = None,
+    adb_bin: str = "adb",
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    dry_run: bool = False,
+) -> InstallPlan:
+    """Install a .apk, .apks, .apkm, or .xapk package to an Android Instance via ADB."""
+    pkg = Path(package_path)
+    ext = pkg.suffix.lower()
+
+    if abi is not None:
+        target_abis = parse_abi_list(abi)
+    elif ext != ".apk":
+        target_abis = detect_device_abis(serial, adb_bin=adb_bin, runner=runner)
+    else:
+        target_abis = list(DEFAULT_ABI_PRIORITY)
+
+    with tempfile.TemporaryDirectory(prefix="waydroid-aio-xapk-") as tmpdir:
+        plan = plan_install(
+            package_path=pkg,
+            serial=serial,
+            extract_dir=Path(tmpdir) if ext != ".apk" else None,
+            target_abis=target_abis,
+            adb_bin=adb_bin,
+        )
+
+        if not dry_run:
+            for cmd in plan.adb_commands:
+                proc = runner(cmd, capture_output=True, text=True, check=False)
+                if proc.returncode != 0:
+                    err_detail = (proc.stderr or proc.stdout or "").strip()
+                    raise RuntimeError(f"ADB command failed ({' '.join(cmd)}): {err_detail}")
+
+        return plan
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="waydroid-aio-xapk",
+        description="Install .apk, .apks, .apkm, or .xapk App Packages into a Waydroid AIO Android Instance.",
+    )
+    parser.add_argument(
+        "--serial",
+        required=True,
+        help="ADB device serial (e.g. 192.168.240.112:5555)",
+    )
+    parser.add_argument(
+        "--abi",
+        default=None,
+        help="Target ABI or comma-separated ABI priority list (e.g. x86_64,arm64-v8a). Auto-detected via ADB if omitted.",
+    )
+    parser.add_argument(
+        "--adb",
+        default=os.environ.get("ADB", "adb"),
+        help="Path to adb binary (default: adb or $ADB)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print planned ADB commands without executing them.",
+    )
+    parser.add_argument(
+        "file",
+        help="Path to .apk, .apks, .apkm, or .xapk file",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        plan = install_package(
+            package_path=args.file,
+            serial=args.serial,
+            abi=args.abi,
+            adb_bin=args.adb,
+            dry_run=args.dry_run,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    if args.dry_run:
+        for cmd in plan.adb_commands:
+            print(" ".join(cmd))
+    else:
+        pkg_label = plan.package_name or Path(args.file).name
+        print(
+            f"Installed {pkg_label} ({plan.package_type}): "
+            f"{len(plan.apk_files)} APK(s), {len(plan.obb_files)} OBB(s)."
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

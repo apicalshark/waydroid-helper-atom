@@ -1,0 +1,72 @@
+diff --git a/tools/config/__init__.py b/tools/config/__init__.py
+index 8fce3be..af9fa52 100644
+--- a/tools/config/__init__.py
++++ b/tools/config/__init__.py
+@@ -28,9 +28,13 @@ config_keys = ["arch",
+ # Config file/commandline default values
+ # $WORK gets replaced with the actual value for args.work (which may be
+ # overridden on the commandline)
++_aio_instance_dir = os.environ.get("WAYDROID_AIO_INSTANCE_DIR", "").strip()
++_aio_image_pool = os.environ.get("WAYDROID_AIO_IMAGE_POOL", "").strip()
++_default_work = _aio_instance_dir if _aio_instance_dir else "/var/lib/waydroid"
++
+ defaults = {
+     "arch": "arm64",
+-    "work": "/var/lib/waydroid",
++    "work": _default_work,
+     "vendor_type": "MAINLINE",
+     "system_datetime": "0",
+     "vendor_datetime": "0",
+@@ -44,13 +48,19 @@ defaults = {
+     "container_xdg_runtime_dir": "/run/xdg",
+     "container_wayland_display": "wayland-0",
+ }
+-defaults["images_path"] = defaults["work"] + "/images"
++defaults["images_path"] = _aio_image_pool if _aio_image_pool else (defaults["work"] + "/images")
+ defaults["rootfs"] = defaults["work"] + "/rootfs"
+ defaults["overlay"] = defaults["work"] + "/overlay"
+ defaults["overlay_rw"] = defaults["work"] + "/overlay_rw"
+ defaults["overlay_work"] = defaults["work"] + "/overlay_work"
+ defaults["data"] = defaults["work"] + "/data"
+ defaults["lxc"] = defaults["work"] + "/lxc"
++_aio_slot = os.environ.get("WAYDROID_AIO_SLOT", "").strip() or "0"
++_aio_runtime_dir = os.environ.get("WAYDROID_AIO_RUNTIME_DIR", "").strip() or (
++    "/run/waydroid-aio/slot-" + _aio_slot if _aio_instance_dir else defaults["work"]
++)
++defaults["lxc_mount"] = _aio_runtime_dir + "/lxc-mount"
++defaults["binderfs"] = _aio_runtime_dir + "/binderfs"
+ defaults["host_perms"] = defaults["work"] + "/host-permissions"
+ defaults["container_pulse_runtime_path"] = defaults["container_xdg_runtime_dir"] + "/pulse"
+ 
+@@ -68,8 +78,12 @@ session_defaults = {
+     "lcd_density": "0",
+     "background_start": "true"
+ }
+-session_defaults["waydroid_user_state"] = session_defaults["xdg_data_home"] + "/waydroid"
+-session_defaults["waydroid_data"] = session_defaults["waydroid_user_state"] + "/data"
++if _aio_instance_dir:
++    session_defaults["waydroid_user_state"] = _aio_instance_dir
++    session_defaults["waydroid_data"] = _aio_instance_dir + "/data"
++else:
++    session_defaults["waydroid_user_state"] = session_defaults["xdg_data_home"] + "/waydroid"
++    session_defaults["waydroid_data"] = session_defaults["waydroid_user_state"] + "/data"
+ if session_defaults["pulse_runtime_path"] == "None":
+     session_defaults["pulse_runtime_path"] = session_defaults["xdg_runtime_dir"] + "/pulse"
+ 
+diff --git a/tools/helpers/lxc.py b/tools/helpers/lxc.py
+index 1b6ff49..ff0a2b7 100644
+--- a/tools/helpers/lxc.py
++++ b/tools/helpers/lxc.py
+@@ -162,6 +162,12 @@ def set_lxc_config(args):
+     tools.helpers.run.user(args, command)
+     command = ["sh", "-c", "cat {} > \"{}\"".format(' '.join('"{0}"'.format(w) for w in config_snippets), lxc_path + "/config")]
+     tools.helpers.run.user(args, command)
++    if tools.config.defaults["work"] != "/var/lib/waydroid":
++        with open(lxc_path + "/config", "r") as f:
++            cfg_text = f.read()
++        cfg_text = cfg_text.replace("/var/lib/waydroid", tools.config.defaults["work"])
++        with open(lxc_path + "/config", "w") as f:
++            f.write(cfg_text)
+     command = ["sed", "-i", "s/LXCARCH/{}/".format(platform.machine()), lxc_path + "/config"]
+     tools.helpers.run.user(args, command)
+     command = ["cp", "-fpr", seccomp_profile, lxc_path + "/waydroid.seccomp"]

@@ -1,0 +1,15 @@
+diff --git a/tools/helpers/lxc.py b/tools/helpers/lxc.py
+index ff0a2b7..c4340d5 100644
+--- a/tools/helpers/lxc.py
++++ b/tools/helpers/lxc.py
+@@ -404,7 +404,10 @@ def wait_for_running(args):
+         raise OSError("container failed to start")
+ 
+ def start(args):
++    lxc_mount = tools.config.defaults["lxc_mount"]
++    os.makedirs(lxc_mount, exist_ok=True)
+     command = ["lxc-start", "-P", tools.config.defaults["lxc"],
++               "-s", "lxc.rootfs.mount=" + lxc_mount,
+                "-F", "-n", "waydroid", "--", "/init"]
+     tools.helpers.run.user(args, command, output="background")
+     wait_for_running(args)

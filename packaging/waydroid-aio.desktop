@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=Waydroid AIO Desktop
+GenericName=Android App & Game Environment
+Comment=Portable Android gaming and app environment for Linux Wayland
+Exec=waydroid-aio %U
+Icon=io.github.waydroid_aio.Desktop
+Terminal=false
+Type=Application
+Categories=System;Emulator;
+MimeType=application/vnd.android.package-archive;application/x-xapk;application/x-apks;application/x-apkm;
+StartupNotify=true
+StartupWMClass=io.github.waydroid_aio.Desktop
+Keywords=Android;Waydroid;Emulator;APK;XAPK;Games;

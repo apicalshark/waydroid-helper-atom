@@ -1,0 +1,3 @@
+option('build_appimage', type: 'boolean', value: false, description: 'Build relocatable AppImage')
+option('embedded_window', type: 'feature', value: 'auto', description: 'Embedded Waydroid window (Casilda)')
+option('gamepad', type: 'feature', value: 'auto', description: 'Gamepad input in the embedded window (libmanette)')

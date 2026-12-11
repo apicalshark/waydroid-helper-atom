@@ -1,0 +1,177 @@
+diff --git a/data/scripts/waydroid-net.sh b/data/scripts/waydroid-net.sh
+index 3ce3910..21eb923 100755
+--- a/data/scripts/waydroid-net.sh
++++ b/data/scripts/waydroid-net.sh
+@@ -1,26 +1,44 @@
+ #!/bin/sh -
+ 
+-varrun="/run/waydroid-lxc"
++if [ "${WAYDROID_AIO_NET_MANAGED:-0}" = "1" ]; then
++    exit 0
++fi
++
++SLOT="${WAYDROID_AIO_SLOT:-0}"
++case "$SLOT" in
++    ''|*[!0-9]*) SLOT=0 ;;
++esac
++INSTANCE_DIR="${WAYDROID_AIO_INSTANCE_DIR:-/var/lib/waydroid}"
++if [ -n "${WAYDROID_AIO_SLOT:-}" ]; then
++    LXC_NAME="waydroid-slot${SLOT}"
++else
++    LXC_NAME="waydroid"
++fi
++EXPECTED_VNIC="waydroid${SLOT}"
++SUBNET_OCTET=$((240 + SLOT))
++NFT_TABLE="waydroid_slot${SLOT}"
++
++varrun="/run/waydroid-lxc/slot${SLOT}"
+ varlib="/var/lib"
+ net_link_key="lxc.net.0.link"
+ case "$(lxc-info --version)" in [012].*) net_link_key="lxc.network.link" ;; esac
+-vnic=$(awk "\$1 == \"$net_link_key\" {print \$3}" /var/lib/waydroid/lxc/waydroid/config)
+-: ${vnic:=waydroid0}
++vnic=$(awk "\$1 == \"$net_link_key\" {print \$3}" "${INSTANCE_DIR}/lxc/${LXC_NAME}/config" 2>/dev/null || true)
++: "${vnic:=${EXPECTED_VNIC}}"
+ 
+-if [ "$vnic" != "waydroid0" ]; then
+-    echo "vnic is $vnic, bailing out"
++if [ "$vnic" != "${EXPECTED_VNIC}" ]; then
++    echo "vnic is $vnic (expected ${EXPECTED_VNIC}), bailing out"
+     exit 0
+-else 
+-    echo "vnic is waydroid0"
++else
++    echo "vnic is ${EXPECTED_VNIC}"
+ fi
+ 
+ USE_LXC_BRIDGE="true"
+ LXC_BRIDGE="${vnic}"
+-LXC_BRIDGE_MAC="00:16:3e:00:00:01"
+-LXC_ADDR="192.168.240.1"
++LXC_BRIDGE_MAC=$(printf '00:16:3e:00:00:%02x' $((SLOT + 1)))
++LXC_ADDR="192.168.${SUBNET_OCTET}.1"
+ LXC_NETMASK="255.255.255.0"
+-LXC_NETWORK="192.168.240.0/24"
+-LXC_DHCP_RANGE="192.168.240.2,192.168.240.254"
++LXC_NETWORK="192.168.${SUBNET_OCTET}.0/24"
++LXC_DHCP_RANGE="192.168.${SUBNET_OCTET}.2,192.168.${SUBNET_OCTET}.254"
+ LXC_DHCP_MAX="253"
+ LXC_DHCP_CONFILE=""
+ LXC_DHCP_PING="true"
+@@ -103,25 +121,25 @@ start_nftables() {
+     NFT_RULESET=""
+     if [ -n "$LXC_IPV6_ARG" ] && [ "$LXC_IPV6_NAT" = "true" ]; then
+         NFT_RULESET="${NFT_RULESET}
+-add table ip6 lxc;
+-flush table ip6 lxc;
+-add chain ip6 lxc postrouting { type nat hook postrouting priority 100; };
+-add rule ip6 lxc postrouting ip saddr ${LXC_IPV6_NETWORK} ip daddr != ${LXC_IPV6_NETWORK} counter masquerade;
++add table ip6 ${NFT_TABLE};
++flush table ip6 ${NFT_TABLE};
++add chain ip6 ${NFT_TABLE} postrouting { type nat hook postrouting priority 100; };
++add rule ip6 ${NFT_TABLE} postrouting ip saddr ${LXC_IPV6_NETWORK} ip daddr != ${LXC_IPV6_NETWORK} counter masquerade;
+ "
+     fi
+     NFT_RULESET="${NFT_RULESET};
+-add table inet lxc;
+-flush table inet lxc;
+-add chain inet lxc input { type filter hook input priority 0; };
+-add rule inet lxc input iifname ${LXC_BRIDGE} udp dport { 53, 67 } accept;
+-add rule inet lxc input iifname ${LXC_BRIDGE} tcp dport { 53, 67 } accept;
+-add chain inet lxc forward { type filter hook forward priority 0; };
+-add rule inet lxc forward iifname ${LXC_BRIDGE} accept;
+-add rule inet lxc forward oifname ${LXC_BRIDGE} accept;
+-add table ip lxc;
+-flush table ip lxc;
+-add chain ip lxc postrouting { type nat hook postrouting priority 100; };
+-add rule ip lxc postrouting ip saddr ${LXC_NETWORK} ip daddr != ${LXC_NETWORK} counter masquerade"
++add table inet ${NFT_TABLE};
++flush table inet ${NFT_TABLE};
++add chain inet ${NFT_TABLE} input { type filter hook input priority 0; };
++add rule inet ${NFT_TABLE} input iifname ${LXC_BRIDGE} udp dport { 53, 67 } accept;
++add rule inet ${NFT_TABLE} input iifname ${LXC_BRIDGE} tcp dport { 53, 67 } accept;
++add chain inet ${NFT_TABLE} forward { type filter hook forward priority 0; };
++add rule inet ${NFT_TABLE} forward iifname ${LXC_BRIDGE} accept;
++add rule inet ${NFT_TABLE} forward oifname ${LXC_BRIDGE} accept;
++add table ip ${NFT_TABLE};
++flush table ip ${NFT_TABLE};
++add chain ip ${NFT_TABLE} postrouting { type nat hook postrouting priority 100; };
++add rule ip ${NFT_TABLE} postrouting ip saddr ${LXC_NETWORK} ip daddr != ${LXC_NETWORK} counter masquerade"
+     nft "${NFT_RULESET}"
+ }
+ 
+@@ -226,15 +244,15 @@ stop_iptables() {
+ stop_nftables() {
+     # Adding table before removing them is just to avoid
+     # delete error for non-existent table
+-    NFT_RULESET="add table inet lxc;
+-delete table inet lxc;
+-add table ip lxc;
+-delete table ip lxc;
++    NFT_RULESET="add table inet ${NFT_TABLE};
++delete table inet ${NFT_TABLE};
++add table ip ${NFT_TABLE};
++delete table ip ${NFT_TABLE};
+ "
+     if [ "$LXC_IPV6_NAT" = "true" ]; then
+         NFT_RULESET="${NFT_RULESET};
+-add table ip6 lxc;
+-delete table ip6 lxc;"
++add table ip6 ${NFT_TABLE};
++delete table ip6 ${NFT_TABLE};"
+     fi
+     nft "${NFT_RULESET}"
+ }
+diff --git a/tools/helpers/lxc.py b/tools/helpers/lxc.py
+index 0a26539..70566df 100644
+--- a/tools/helpers/lxc.py
++++ b/tools/helpers/lxc.py
+@@ -176,6 +176,14 @@ def set_lxc_config(args):
+     if container_name != "waydroid":
+         cfg_text = cfg_text.replace("/lxc/waydroid/", "/lxc/" + container_name + "/")
+         cfg_text = cfg_text.replace("lxc.uts.name = waydroid", "lxc.uts.name = " + container_name)
++    slot_str = os.environ.get("WAYDROID_AIO_SLOT", "").strip()
++    if slot_str.isdigit() and int(slot_str) > 0:
++        slot_num = int(slot_str)
++        cfg_text = cfg_text.replace("waydroid0", "waydroid" + str(slot_num))
++        cfg_text = cfg_text.replace(
++            "00:16:3e:f9:d3:03",
++            "00:16:3e:f9:d3:{:02x}".format((3 + slot_num) & 0xFF),
++        )
+     with open(lxc_path + "/config", "w") as f:
+         f.write(cfg_text)
+     command = ["sed", "-i", "s/LXCARCH/{}/".format(platform.machine()), lxc_path + "/config"]
+diff --git a/tools/helpers/net.py b/tools/helpers/net.py
+index a4614e8..c1f2fc1 100644
+--- a/tools/helpers/net.py
++++ b/tools/helpers/net.py
+@@ -3,6 +3,8 @@
+ 
++import tools.config
+ import tools.helpers.run
+ import logging
++import os
+ import re
+ from contextlib import suppress
+ from shutil import which
+@@ -39,8 +41,15 @@ def adb_disconnect(args):
+ 
+ def get_device_ip_address():
+     # The IP address is queried from the DHCP lease file.
+-    with suppress(IOError):
+-        with open("/var/lib/misc/dnsmasq.waydroid0.leases") as f:
+-            match = re.search(r"(\d{1,3}\.){3}\d{1,3}\s", f.read())
+-            if match:
+-                return match.group().strip()
++    slot = os.environ.get("WAYDROID_AIO_SLOT", "").strip()
++    bridge = "waydroid" + slot if slot.isdigit() else "waydroid0"
++    lease_candidates = [
++        os.path.join(tools.config.defaults["work"], "run", "dnsmasq.leases"),
++        "/var/lib/misc/dnsmasq.{}.leases".format(bridge),
++    ]
++    for lease_file in lease_candidates:
++        with suppress(IOError):
++            with open(lease_file) as f:
++                match = re.search(r"(\d{1,3}\.){3}\d{1,3}\s", f.read())
++                if match:
++                    return match.group().strip()

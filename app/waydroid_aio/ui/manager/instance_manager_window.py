@@ -1,0 +1,955 @@
+"""Pure-Libadwaita InstanceManagerWindow (zero pkexec on startup, zero custom CSS)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+from gettext import gettext as _
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
+
+from waydroid_aio.build_features import APP_ID, VERSION
+from waydroid_aio.core.bridge_client import BridgeClient
+from waydroid_aio.core.host import bundled_tool_path
+from waydroid_aio.core.instance_service import InstanceService, SessionState
+from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
+from waydroid_aio.core.log import logger
+
+from .base_image_dialog import BaseImageDialog
+from .extension_view import ExtensionView
+from .gsf_dialog import GsfDialog
+from .instance_row import InstanceRow
+from .new_instance_dialog import NewInstanceDialog
+
+
+class InstanceManagerWindow(Adw.ApplicationWindow):
+    """Primary Instance Manager window listing Android Instances, Extensions, and Base Image Pool.
+
+    Never invokes `pkexec` on startup; privilege elevation happens only when the user
+    explicitly starts/stops/initializes instances or installs extensions via `BridgeClient`.
+    """
+
+    def __init__(
+        self,
+        application: Adw.Application | None = None,
+        store: InstanceStore | None = None,
+    ) -> None:
+        super().__init__(
+            application=application,
+            title=_("Waydroid AIO — Instance Manager"),
+            default_width=920,
+            default_height=640,
+        )
+        self.store = store or InstanceStore()
+        os.environ.setdefault("WAYDROID_AIO_HOME", str(self.store.aio_home))
+        self.bridge = BridgeClient(aio_home=self.store.aio_home)
+        self._prefs_path = self.store.aio_home / "manager-prefs.json"
+        self._rows: dict[str, InstanceRow] = {}
+        self._running_map: dict[str, tuple[bool, str | None]] = {}
+        self._selected_ids: set[str] = set()
+        self._search_text: str = ""
+        self._probing_status: bool = False
+        self._status_poll_id: int = 0
+
+        self._install_actions()
+        self._build_ui()
+        self.refresh_instances()
+        GLib.idle_add(self._schedule_startup_tasks)
+        self._status_poll_id = GLib.timeout_add_seconds(3, self._on_status_poll_tick)
+        self.connect("notify::is-active", self._on_window_active_changed)
+        self.connect("close-request", self._on_close_request)
+
+    # --- Lightweight local preferences (SELinux banner dismissal) ---
+
+    def _read_prefs(self) -> dict[str, object]:
+        if not self._prefs_path.is_file():
+            return {}
+        try:
+            data = json.loads(self._prefs_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _write_pref(self, key: str, value: object) -> None:
+        prefs = self._read_prefs()
+        prefs[key] = value
+        try:
+            self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
+            self._prefs_path.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+        except OSError as exc:
+            logger.warning("Could not persist manager preference %s: %s", key, exc)
+
+    # --- Actions ---
+
+    def _install_actions(self) -> None:
+        group = Gio.SimpleActionGroup()
+        for name, cb in (
+            ("new-instance", lambda *_: self.open_new_instance_dialog()),
+            ("batch-start", lambda *_: asyncio.create_task(self.batch_start_selected())),
+            ("stop-all", lambda *_: asyncio.create_task(self.stop_all_running())),
+            ("download-images", lambda *_: self.open_base_image_dialog()),
+            ("refresh", lambda *_: asyncio.create_task(self.probe_all_status())),
+            ("retrieve-gsf", lambda *_: self.open_gsf_dialog()),
+            ("about", lambda *_: self.open_about_dialog()),
+        ):
+            act = Gio.SimpleAction.new(name, None)
+            act.connect("activate", cb)
+            group.add_action(act)
+        self.insert_action_group("manager", group)
+
+    # --- UI construction ---
+
+    def _build_ui(self) -> None:
+        self.toast_overlay = Adw.ToastOverlay()
+        toolbar_view = Adw.ToolbarView()
+
+        # Header bar (always show Minimize, Maximize, Close)
+        header = Adw.HeaderBar(decoration_layout=":minimize,maximize,close")
+        self.view_stack = Adw.ViewStack()
+
+        switcher = Adw.ViewSwitcher(
+            stack=self.view_stack,
+            policy=Adw.ViewSwitcherPolicy.WIDE,
+        )
+        header.set_title_widget(switcher)
+
+        # Classic File / Edit / View menu buttons in the window bar
+        file_btn = self._build_icon_menu_button(
+            label=_("File"),
+            items=[
+                ("list-add-symbolic", _("New Android Instance…"), self.open_new_instance_dialog),
+                ("folder-download-symbolic", _("Base Image Pool…"), self.open_base_image_dialog),
+                None,
+                ("media-playback-start-symbolic", _("Batch Start Selected"), lambda: asyncio.create_task(self.batch_start_selected())),
+                ("media-playback-stop-symbolic", _("Stop All Running"), lambda: asyncio.create_task(self.stop_all_running())),
+            ],
+        )
+        edit_btn = self._build_icon_menu_button(
+            label=_("Edit"),
+            items=[
+                ("edit-select-all-symbolic", _("Select All Instances"), self._select_all_instances),
+                ("edit-clear-symbolic", _("Clear Selection"), self._clear_selection),
+                None,
+                ("dialog-password-symbolic", _("Retrieve GSF ID…"), self.open_gsf_dialog),
+            ],
+        )
+        view_btn = self._build_icon_menu_button(
+            label=_("View"),
+            items=[
+                ("computer-symbolic", _("Instances"), lambda: self.view_stack.set_visible_child_name("instances")),
+                ("application-x-addon-symbolic", _("Extensions"), lambda: self.view_stack.set_visible_child_name("extensions")),
+                ("drive-harddisk-symbolic", _("Base Image Pool"), lambda: self.view_stack.set_visible_child_name("pool")),
+                None,
+                ("system-search-symbolic", _("Toggle Search"), lambda: self.search_toggle.set_active(not self.search_toggle.get_active())),
+                ("view-refresh-symbolic", _("Refresh Status"), lambda: asyncio.create_task(self.probe_all_status())),
+            ],
+        )
+        for btn in (file_btn, edit_btn, view_btn):
+            header.pack_start(btn)
+
+        self.search_toggle = Gtk.ToggleButton(
+            icon_name="system-search-symbolic",
+            tooltip_text=_("Search Android Instances"),
+        )
+        header.pack_start(self.search_toggle)
+
+        menu_btn = self._build_icon_menu_button(
+            icon_name="open-menu-symbolic",
+            tooltip_text=_("Main Menu"),
+            primary=True,
+            items=[
+                ("media-playback-start-symbolic", _("Batch Start Selected"), lambda: asyncio.create_task(self.batch_start_selected())),
+                ("media-playback-stop-symbolic", _("Stop All Running"), lambda: asyncio.create_task(self.stop_all_running())),
+                ("view-refresh-symbolic", _("Refresh Status"), lambda: asyncio.create_task(self.probe_all_status())),
+                None,
+                ("dialog-password-symbolic", _("Retrieve GSF ID…"), self.open_gsf_dialog),
+                ("help-about-symbolic", _("About Waydroid AIO"), self.open_about_dialog),
+            ],
+        )
+        header.pack_end(menu_btn)
+
+        new_btn = Gtk.Button(
+            icon_name="list-add-symbolic",
+            tooltip_text=_("New Android Instance"),
+        )
+        new_btn.add_css_class("suggested-action")
+        new_btn.set_action_name("manager.new-instance")
+        header.pack_end(new_btn)
+
+        toolbar_view.add_top_bar(header)
+
+        # Search bar below header
+        self.search_entry = Gtk.SearchEntry(
+            placeholder_text=_("Search Android Instances…"),
+            hexpand=True,
+        )
+        self.search_entry.connect("search-changed", self._on_search_changed)
+
+        self.search_bar = Gtk.SearchBar(child=self.search_entry)
+        self.search_bar.connect_entry(self.search_entry)
+        self.search_bar.set_key_capture_widget(self)
+        self.search_toggle.bind_property(
+            "active",
+            self.search_bar,
+            "search-mode-enabled",
+            GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE,
+        )
+        toolbar_view.add_top_bar(self.search_bar)
+
+        # Missing Base Image Pool banner
+        self.missing_image_banner = Adw.Banner(
+            title=_("Base Image Pool is empty — download or import Android images to start."),
+            button_label=_("Download Images"),
+            revealed=not self.store.has_base_images(),
+        )
+        self.missing_image_banner.connect(
+            "button-clicked", lambda *_: self.open_base_image_dialog()
+        )
+        toolbar_view.add_top_bar(self.missing_image_banner)
+
+        # Non-intrusive SELinux Enforcing binder notice
+        self.selinux_banner = Adw.Banner(
+            title=_(
+                "SELinux is Enforcing — allow binder permissions to prevent Android boot hangs."
+            ),
+            button_label=_("View Fix"),
+            revealed=self._should_show_selinux_banner(),
+        )
+        self.selinux_banner.connect(
+            "button-clicked", lambda *_: self.open_selinux_binder_dialog()
+        )
+        toolbar_view.add_top_bar(self.selinux_banner)
+
+        # Page 1: Instances
+        instances_page = self._build_instances_page()
+        page_inst = self.view_stack.add_titled(instances_page, "instances", _("Instances"))
+        page_inst.set_icon_name("computer-symbolic")
+
+        # Page 2: Extensions
+        self.extension_view = ExtensionView(
+            self.store,
+            self.bridge,
+            on_toast=self.show_toast,
+        )
+        page_ext = self.view_stack.add_titled(self.extension_view, "extensions", _("Extensions"))
+        page_ext.set_icon_name("application-x-addon-symbolic")
+
+        # Page 3: Base Image Pool
+        pool_page = self._build_image_pool_page()
+        page_pool = self.view_stack.add_titled(pool_page, "pool", _("Base Image Pool"))
+        page_pool.set_icon_name("drive-harddisk-symbolic")
+
+        toolbar_view.set_content(self.view_stack)
+        self.toast_overlay.set_child(toolbar_view)
+        self.set_content(self.toast_overlay)
+        self._refresh_image_pool_ui()
+
+    @staticmethod
+    def _normal_label(text: str, *, xalign: float | None = None, hexpand: bool = False) -> Gtk.Label:
+        lbl = Gtk.Label(label=text, hexpand=hexpand)
+        if xalign is not None:
+            lbl.set_xalign(xalign)
+        attrs = Pango.AttrList()
+        attrs.insert(Pango.attr_weight_new(Pango.Weight.NORMAL))
+        lbl.set_attributes(attrs)
+        return lbl
+
+    def _build_icon_menu_button(
+        self,
+        *,
+        label: str | None = None,
+        icon_name: str | None = None,
+        tooltip_text: str | None = None,
+        primary: bool = False,
+        items: list[tuple[str, str, object] | None],
+    ) -> Gtk.MenuButton:
+        if icon_name:
+            btn = Gtk.MenuButton(icon_name=icon_name, primary=primary)
+        else:
+            btn = Gtk.MenuButton(primary=primary)
+            btn.set_child(self._normal_label(label or ""))
+            btn.add_css_class("flat")
+        if tooltip_text:
+            btn.set_tooltip_text(tooltip_text)
+
+        popover = Gtk.Popover()
+        popover.add_css_class("menu")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.set_size_request(210, -1)
+        for entry in items:
+            if entry is None:
+                box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+                continue
+            item_icon, item_label, callback = entry
+            row_btn = Gtk.Button()
+            row_btn.add_css_class("flat")
+            content = Gtk.Box(spacing=10)
+            content.append(Gtk.Image(icon_name=item_icon))
+            content.append(self._normal_label(item_label, xalign=0, hexpand=True))
+            row_btn.set_child(content)
+
+            def _on_click(_b, cb=callback, pop=popover) -> None:
+                pop.popdown()
+                cb()
+
+            row_btn.connect("clicked", _on_click)
+            box.append(row_btn)
+        popover.set_child(box)
+        btn.set_popover(popover)
+        return btn
+
+    def _select_all_instances(self) -> None:
+        self._selected_ids = {cfg.id for cfg in self.store.list_instances()}
+        self.refresh_instances(refresh_extensions=False)
+
+    def _clear_selection(self) -> None:
+        self._selected_ids.clear()
+        self.refresh_instances(refresh_extensions=False)
+
+    def _build_instances_page(self) -> Gtk.Widget:
+        scrolled = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        clamp = Adw.Clamp(
+            maximum_size=860,
+            tightening_threshold=560,
+            margin_top=16,
+            margin_bottom=16,
+            margin_start=16,
+            margin_end=16,
+        )
+        content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+
+        # Compact action bar
+        action_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+        self.batch_start_btn = Gtk.Button(label=_("Batch Start"))
+        self.batch_start_btn.add_css_class("suggested-action")
+        self.batch_start_btn.set_sensitive(False)
+        self.batch_start_btn.set_action_name("manager.batch-start")
+        action_bar.append(self.batch_start_btn)
+
+        self.stop_all_btn = Gtk.Button(label=_("Stop All"))
+        self.stop_all_btn.set_action_name("manager.stop-all")
+        action_bar.append(self.stop_all_btn)
+
+        spacer = Gtk.Box(hexpand=True)
+        action_bar.append(spacer)
+
+        self.pool_summary = Gtk.Label(valign=Gtk.Align.CENTER)
+        self.pool_summary.add_css_class("dim-label")
+        self.pool_summary.add_css_class("caption")
+        action_bar.append(self.pool_summary)
+
+        content_box.append(action_bar)
+
+        # Instances boxed list
+        self.instances_group = Adw.PreferencesGroup(title=_("Android Instances"))
+        content_box.append(self.instances_group)
+
+        # Empty search state
+        self.empty_status = Adw.StatusPage(
+            icon_name="system-search-symbolic",
+            title=_("No Matching Android Instances"),
+            description=_("Try a different search query or create a new Android Instance."),
+            visible=False,
+        )
+        content_box.append(self.empty_status)
+
+        clamp.set_child(content_box)
+        scrolled.set_child(clamp)
+        return scrolled
+
+    def _build_image_pool_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+        group = Adw.PreferencesGroup(
+            title=_("Shared Base Image Pool"),
+            description=_(
+                "Read-only Android system.img and vendor.img pool shared by all Android "
+                "Instances unless overridden per instance."
+            ),
+        )
+        self.pool_path_row = Adw.ActionRow(
+            title=_("Pool Directory"),
+            subtitle=str(self.store.image_pool_dir),
+            use_markup=False,
+        )
+        group.add(self.pool_path_row)
+
+        self.pool_detail_row = Adw.ActionRow(title=_("Readiness"), use_markup=False)
+        group.add(self.pool_detail_row)
+
+        self.pool_variant_row = Adw.ActionRow(title=_("Variant & Size"), use_markup=False)
+        group.add(self.pool_variant_row)
+
+        actions_row = Adw.ActionRow(
+            title=_("Image Management"),
+            subtitle=_("Download official GAPPS/VANILLA images or import local image files."),
+        )
+        btn_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            valign=Gtk.Align.CENTER,
+        )
+
+        download_btn = Gtk.Button(label=_("Download / Update"))
+        download_btn.add_css_class("suggested-action")
+        download_btn.connect("clicked", lambda *_: self.open_base_image_dialog())
+        btn_box.append(download_btn)
+
+        import_btn = Gtk.Button(label=_("Import Local Images"))
+        import_btn.connect("clicked", lambda *_: self.open_base_image_dialog(auto_import=True))
+        btn_box.append(import_btn)
+
+        actions_row.add_suffix(btn_box)
+        group.add(actions_row)
+        page.add(group)
+        return page
+
+    # --- Base Image Pool UI ---
+
+    def _refresh_image_pool_ui(self) -> None:
+        info = self.store.get_image_pool_info()
+        ready = bool(info["ready"])
+        total_mb = int(info["total_size"]) / (1024 * 1024)
+        size_str = f"{total_mb / 1024:.2f} GB" if total_mb >= 1024 else f"{total_mb:.0f} MB"
+        variant = str(info["variant"])
+
+        self.missing_image_banner.set_revealed(not ready)
+        if ready:
+            self.pool_summary.set_label(
+                _("Base Image Pool: {variant} ({size})").format(variant=variant, size=size_str)
+            )
+            self.pool_detail_row.set_subtitle(_("Ready (system.img + vendor.img)"))
+            self.pool_variant_row.set_subtitle(f"{variant} · {size_str}")
+        else:
+            self.pool_summary.set_label(_("Base Image Pool: Not downloaded"))
+            self.pool_detail_row.set_subtitle(
+                _("Missing system.img / vendor.img — download or import images to begin.")
+            )
+            self.pool_variant_row.set_subtitle(_("Empty (0 MB)"))
+
+    def open_base_image_dialog(
+        self,
+        *,
+        target_instance: InstanceConfig | None = None,
+        reason: str | None = None,
+        auto_import: bool = False,
+    ) -> None:
+        dialog = BaseImageDialog(
+            self,
+            self.store,
+            bridge=self.bridge,
+            target_instance=target_instance,
+            reason=reason,
+            on_complete=self._on_base_images_updated,
+        )
+        dialog.present(self)
+        if auto_import:
+            dialog.pick_local_images()
+
+    def _on_base_images_updated(self) -> None:
+        self._refresh_image_pool_ui()
+        self.show_toast(_("Base Image Pool updated"))
+
+    # --- SELinux Enforcing notice ---
+
+    @staticmethod
+    def _is_selinux_enforcing() -> bool:
+        try:
+            enforce_path = Path("/sys/fs/selinux/enforce")
+            return enforce_path.is_file() and enforce_path.read_text(encoding="utf-8").strip() == "1"
+        except Exception:
+            return False
+
+    def _should_show_selinux_banner(self) -> bool:
+        if not self._is_selinux_enforcing():
+            return False
+        return not bool(self._read_prefs().get("selinux_binder_dismissed", False))
+
+    def open_selinux_binder_dialog(self) -> None:
+        fix_cmd = (
+            "printf '(allow unconfined_t unconfined_t (binder (call impersonate set_context_mgr transfer)))\\n'"
+            " > /tmp/waydroid-aio-binder.cil\n"
+            "sudo semodule -i /tmp/waydroid-aio-binder.cil"
+        )
+        dialog = Adw.Dialog(
+            title=_("SELinux Enforcing — Binder Policy"),
+            content_width=600,
+            content_height=340,
+        )
+        tv = Adw.ToolbarView()
+        tv.add_top_bar(Adw.HeaderBar())
+
+        body = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            margin_top=16,
+            margin_bottom=16,
+            margin_start=16,
+            margin_end=16,
+        )
+        intro = Gtk.Label(
+            label=_(
+                "Systems with SELinux Enforcing (such as Fedora) block binder "
+                "set_context_mgr for unconfined_t, which can cause Android Instances to hang "
+                "during boot. Run these commands once in a terminal to allow binder:"
+            ),
+            wrap=True,
+            xalign=0,
+        )
+        body.append(intro)
+
+        cmd_frame = Gtk.Frame()
+        cmd_buf = Gtk.TextBuffer()
+        cmd_buf.set_text(fix_cmd)
+        cmd_view = Gtk.TextView(
+            buffer=cmd_buf,
+            editable=False,
+            monospace=True,
+            wrap_mode=Gtk.WrapMode.CHAR,
+            margin_top=8,
+            margin_bottom=8,
+            margin_start=10,
+            margin_end=10,
+        )
+        cmd_frame.set_child(cmd_view)
+        body.append(cmd_frame)
+
+        remove_note = Gtk.Label(
+            label=_("To remove this policy later: sudo semodule -r waydroid-aio-binder"),
+            wrap=True,
+            xalign=0,
+            selectable=True,
+        )
+        remove_note.add_css_class("dim-label")
+        remove_note.add_css_class("caption")
+        body.append(remove_note)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8, halign=Gtk.Align.END)
+
+        copy_btn = Gtk.Button(label=_("Copy Commands"))
+        copy_btn.add_css_class("suggested-action")
+
+        def on_copy(_btn: Gtk.Button) -> None:
+            display = Gdk.Display.get_default()
+            if display is not None:
+                display.get_clipboard().set(fix_cmd)
+                self.show_toast(_("Copied SELinux binder fix commands"))
+
+        copy_btn.connect("clicked", on_copy)
+        btn_row.append(copy_btn)
+
+        dismiss_btn = Gtk.Button(label=_("Dismiss Notice"))
+
+        def on_dismiss(_btn: Gtk.Button) -> None:
+            self._write_pref("selinux_binder_dismissed", True)
+            self.selinux_banner.set_revealed(False)
+            dialog.close()
+
+        dismiss_btn.connect("clicked", on_dismiss)
+        btn_row.append(dismiss_btn)
+
+        body.append(btn_row)
+        tv.set_content(body)
+        dialog.set_child(tv)
+        dialog.present(self)
+
+    # --- Toast & search ---
+
+    def show_toast(self, message: str) -> None:
+        self.toast_overlay.add_toast(Adw.Toast.new(message))
+
+    def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        self._search_text = entry.get_text().strip().casefold()
+        self.refresh_instances(refresh_extensions=False)
+
+    # --- Instance list ---
+
+    def refresh_instances(self, *, refresh_extensions: bool = True) -> None:
+        for old_row in list(self._rows.values()):
+            self.instances_group.remove(old_row)
+        self._rows.clear()
+
+        instances = self.store.list_instances()
+        visible_count = 0
+        for cfg in instances:
+            if self._search_text and (
+                self._search_text not in cfg.name.casefold()
+                and self._search_text not in cfg.id.casefold()
+            ):
+                continue
+            running, ip = self._running_map.get(cfg.id, (False, None))
+            row = InstanceRow(
+                cfg,
+                running=running,
+                ip_address=ip,
+                on_start=lambda c: asyncio.create_task(self.start_instances([c])),
+                on_stop=lambda c: asyncio.create_task(self.stop_instance(c)),
+                on_open_window=self.launch_emulator_window,
+                on_settings=self.open_instance_settings,
+                on_clone=lambda c: self.open_new_instance_dialog(clone_source=c),
+                on_delete=self.confirm_delete_instance,
+                on_select_changed=self._on_row_select_changed,
+            )
+            row.set_selected(cfg.id in self._selected_ids)
+            self._rows[cfg.id] = row
+            self.instances_group.add(row)
+            visible_count += 1
+
+        self.instances_group.set_visible(visible_count > 0)
+        self.empty_status.set_visible(visible_count == 0)
+        self._update_batch_button()
+        if refresh_extensions:
+            self.extension_view.refresh_instances()
+
+    def _on_row_select_changed(self, cfg: InstanceConfig, selected: bool) -> None:
+        if selected:
+            self._selected_ids.add(cfg.id)
+        else:
+            self._selected_ids.discard(cfg.id)
+        self._update_batch_button()
+
+    def _update_batch_button(self) -> None:
+        count = len(self._selected_ids)
+        self.batch_start_btn.set_sensitive(count > 0)
+        self.batch_start_btn.set_label(
+            _("Batch Start ({n})").format(n=count) if count > 0 else _("Batch Start")
+        )
+
+    # --- Status probing (unprivileged, zero pkexec) ---
+
+    def _schedule_startup_tasks(self) -> bool:
+        self._schedule_status_probe()
+        try:
+            asyncio.create_task(self._init_bridge_session())
+        except RuntimeError:
+            pass
+        return GLib.SOURCE_REMOVE
+
+    async def _init_bridge_session(self) -> None:
+        """Elevate once on startup so subsequent instance operations need zero prompts."""
+        try:
+            ok = await self.bridge.start_session()
+            if ok:
+                logger.info("Host Bridge session active at %s", self.bridge.socket_path)
+        except Exception as exc:
+            logger.debug("Host Bridge session not pre-started: %s", exc)
+
+    def _on_close_request(self, *_args) -> bool:
+        if self._status_poll_id:
+            GLib.source_remove(self._status_poll_id)
+            self._status_poll_id = 0
+        self.bridge.stop_session_sync()
+        return False
+
+    def _on_window_active_changed(self, *_args) -> None:
+        if self.is_active():
+            self._schedule_status_probe()
+
+    def _on_status_poll_tick(self) -> bool:
+        if self.get_mapped() and not self._probing_status:
+            self._schedule_status_probe()
+        return GLib.SOURCE_CONTINUE
+
+    def _schedule_status_probe(self) -> bool:
+        if self._probing_status:
+            return GLib.SOURCE_REMOVE
+        try:
+            asyncio.create_task(self.probe_all_status())
+        except RuntimeError:
+            pass
+        return GLib.SOURCE_REMOVE
+
+    async def probe_all_status(self) -> None:
+        """Non-privileged status check for every Android Instance via InstanceService."""
+        if self._probing_status:
+            return
+        self._probing_status = True
+        try:
+            for cfg in self.store.list_instances():
+                running, ip = await self._probe_single_instance(cfg)
+                self._running_map[cfg.id] = (running, ip)
+                row = self._rows.get(cfg.id)
+                if row is not None:
+                    row.set_runtime_state(running=running, ip_address=ip)
+        finally:
+            self._probing_status = False
+
+    async def _probe_single_instance(self, cfg: InstanceConfig) -> tuple[bool, str | None]:
+        service = InstanceService(instance_id=cfg.id, slot=cfg.slot)
+        try:
+            info = await service.get_session_info()
+            return info.state == SessionState.RUNNING, info.ip_address
+        except Exception:
+            return False, None
+
+    # --- Lifecycle actions (BridgeClient + InstanceService) ---
+
+    async def batch_start_selected(self) -> None:
+        selected = [
+            cfg for cfg in self.store.list_instances() if cfg.id in self._selected_ids
+        ]
+        if not selected:
+            self.show_toast(_("Select one or more Android Instances first"))
+            return
+        await self.start_instances(selected)
+
+    async def start_instances(self, instances: list[InstanceConfig]) -> None:
+        """Start one or more Android Instances with a single Host Bridge elevation."""
+        if not instances:
+            return
+        missing = [cfg for cfg in instances if not self.store.has_images_for(cfg.id)]
+        if missing:
+            first = missing[0]
+            missing_dir = first.effective_images_path(self.store.aio_home)
+            names = ", ".join(cfg.name for cfg in missing)
+            reason = _(
+                "Cannot start {names}: system.img / vendor.img not found in {path}."
+            ).format(names=names, path=missing_dir)
+            self.open_base_image_dialog(
+                target_instance=first if first.images_path else None,
+                reason=reason,
+            )
+            return
+
+        ids_csv = ", ".join(cfg.name for cfg in instances)
+        self.show_toast(_("Starting {names}…").format(names=ids_csv))
+        try:
+            await self.bridge.ensure_instances(instances)
+        except Exception as exc:
+            self.show_toast(str(exc))
+            logger.error("Host Bridge ensure-instances failed: %s", exc)
+            return
+
+        await self.probe_all_status()
+        for cfg in instances:
+            self.launch_emulator_window(cfg)
+
+    async def stop_instance(self, cfg: InstanceConfig) -> bool:
+        """Stop Android session and tear down container/network/binderfs via Host Bridge."""
+        service = InstanceService(instance_id=cfg.id, slot=cfg.slot)
+        try:
+            await service.stop_session(wait=True)
+        except Exception:
+            pass
+
+        try:
+            await self.bridge.stop_instance(cfg)
+            self.show_toast(_("Stopped {name}").format(name=cfg.name))
+            return True
+        except Exception as exc:
+            self.show_toast(str(exc))
+            logger.error("Host Bridge stop-instance failed: %s", exc)
+            return False
+        finally:
+            await self.probe_all_status()
+
+    async def stop_all_running(self) -> None:
+        """Stop all running Android Instances in a single Host Bridge call."""
+        for cfg in self.store.list_instances():
+            if self._running_map.get(cfg.id, (False, None))[0]:
+                service = InstanceService(instance_id=cfg.id, slot=cfg.slot)
+                try:
+                    await service.stop_session(wait=True)
+                except Exception:
+                    pass
+
+        try:
+            await self.bridge.stop_all()
+            self.show_toast(_("Stopped all Android Instances"))
+        except Exception as exc:
+            self.show_toast(str(exc))
+            logger.error("Host Bridge stop-all failed: %s", exc)
+        await self.probe_all_status()
+
+    def launch_emulator_window(self, cfg: InstanceConfig) -> None:
+        """Spawn an independent Emulator Window process scoped to `cfg`."""
+        env = self.store.build_instance_env(cfg.id)
+        launcher_bin = bundled_tool_path("waydroid-aio")
+        argv = (
+            [launcher_bin, "--emulator", "--instance", cfg.id]
+            if launcher_bin
+            else [sys.executable, sys.argv[0], "--emulator", "--instance", cfg.id]
+        )
+        try:
+            launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
+            for key, value in env.items():
+                launcher.setenv(key, value, True)
+            proc = launcher.spawnv(argv)
+
+            def _on_emulator_exit(subproc, res) -> None:
+                try:
+                    subproc.wait_finish(res)
+                except Exception:
+                    pass
+                self._schedule_status_probe()
+
+            proc.wait_async(None, _on_emulator_exit)
+            self.show_toast(_("Opened Emulator Window for {name}").format(name=cfg.name))
+        except Exception as exc:
+            logger.exception("Failed launching Emulator Window for %s", cfg.id)
+            self.show_toast(str(exc))
+
+    # --- Dialogs ---
+
+    def open_new_instance_dialog(self, clone_source: InstanceConfig | None = None) -> None:
+        dialog = NewInstanceDialog(
+            self.store,
+            clone_source=clone_source,
+            on_created=self._on_instance_created,
+        )
+        dialog.present(self)
+
+    def _on_instance_created(self, cfg: InstanceConfig) -> None:
+        self.refresh_instances()
+        self.show_toast(
+            _("Created Android Instance '{name}' (slot {slot})").format(
+                name=cfg.name, slot=cfg.slot
+            )
+        )
+
+    def open_instance_settings(self, cfg: InstanceConfig) -> None:
+        dialog = Adw.Dialog(
+            title=_("Settings — {name}").format(name=cfg.name),
+            content_width=460,
+            content_height=420,
+        )
+        tv = Adw.ToolbarView()
+        hb = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
+
+        cancel_btn = Gtk.Button(label=_("Cancel"))
+        cancel_btn.connect("clicked", lambda *_: dialog.close())
+        hb.pack_start(cancel_btn)
+
+        save_btn = Gtk.Button(label=_("Save"))
+        save_btn.add_css_class("suggested-action")
+        hb.pack_end(save_btn)
+        tv.add_top_bar(hb)
+
+        page = Adw.PreferencesPage()
+        group = Adw.PreferencesGroup(title=_("Android Instance Configuration"))
+
+        name_row = Adw.EntryRow(title=_("Display Name"))
+        name_row.set_text(cfg.name)
+        group.add(name_row)
+
+        width_row = Adw.SpinRow.new_with_range(360, 3840, 10)
+        width_row.set_title(_("Width (px)"))
+        width_row.set_value(cfg.width)
+        group.add(width_row)
+
+        height_row = Adw.SpinRow.new_with_range(360, 3840, 10)
+        height_row.set_title(_("Height (px)"))
+        height_row.set_value(cfg.height)
+        group.add(height_row)
+
+        dpi_row = Adw.SpinRow.new_with_range(120, 640, 20)
+        dpi_row.set_title(_("Density (DPI)"))
+        dpi_row.set_value(cfg.dpi)
+        group.add(dpi_row)
+
+        img_row = Adw.EntryRow(title=_("Custom Images Path (blank = Base Image Pool)"))
+        img_row.set_text(cfg.images_path or "")
+        group.add(img_row)
+        page.add(group)
+
+        def on_save(_btn: Gtk.Button) -> None:
+            try:
+                updated = self.store.update_instance(
+                    cfg.id,
+                    name=name_row.get_text(),
+                    width=int(width_row.get_value()),
+                    height=int(height_row.get_value()),
+                    dpi=int(dpi_row.get_value()),
+                    images_path=img_row.get_text().strip() or None,
+                )
+            except Exception as exc:
+                self.show_toast(str(exc))
+                return
+            self.refresh_instances()
+            self.show_toast(_("Saved settings for {name}").format(name=updated.name))
+            dialog.close()
+
+        save_btn.connect("clicked", on_save)
+        tv.set_content(page)
+        dialog.set_child(tv)
+        dialog.present(self)
+
+    def confirm_delete_instance(self, cfg: InstanceConfig) -> None:
+        if cfg.id == "default":
+            self.show_toast(_("The default Android Instance cannot be deleted."))
+            return
+        dialog = Adw.AlertDialog(
+            heading=_("Delete '{name}'?").format(name=cfg.name),
+            body=_(
+                "This permanently removes this Android Instance's user data, overlays, "
+                "and Input Profiles. The shared Base Image Pool is unaffected."
+            ),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("delete", _("Delete"))
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def on_response(_dlg: Adw.AlertDialog, response: str) -> None:
+            if response == "delete":
+                asyncio.create_task(self._delete_instance_async(cfg))
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    async def _delete_instance_async(self, cfg: InstanceConfig) -> None:
+        is_running = self._running_map.get(cfg.id, (False, None))[0]
+        if is_running or self.store.has_active_mounts(cfg.id):
+            stopped = await self.stop_instance(cfg)
+            if not stopped and self.store.has_active_mounts(cfg.id):
+                self.show_toast(
+                    _("Cannot delete '{name}': runtime mountpoints are still active.").format(
+                        name=cfg.name
+                    )
+                )
+                return
+        try:
+            self.store.delete_instance(cfg.id)
+            self._selected_ids.discard(cfg.id)
+            self.refresh_instances()
+            self.show_toast(_("Deleted Android Instance '{name}'").format(name=cfg.name))
+        except Exception as exc:
+            self.show_toast(str(exc))
+
+    def open_gsf_dialog(self, cfg: InstanceConfig | None = None) -> None:
+        target = cfg
+        if target is None:
+            instances = self.store.list_instances()
+            for inst in instances:
+                if inst.id in self._selected_ids:
+                    target = inst
+                    break
+            if target is None and instances:
+                target = instances[0]
+        if target is None:
+            self.show_toast(_("No Android Instance available"))
+            return
+        service = InstanceService(instance_id=target.id, slot=target.slot)
+        dialog = GsfDialog(self, service)
+        dialog.present(self)
+
+    def open_about_dialog(self) -> None:
+        about = Adw.AboutDialog(
+            application_name=_("Waydroid AIO"),
+            application_icon=APP_ID,
+            version=VERSION,
+            comments=_(
+                "Pure-Libadwaita multi-instance Android gaming and app environment for Linux."
+            ),
+            license_type=Gtk.License.GPL_3_0,
+        )
+        about.present(self)

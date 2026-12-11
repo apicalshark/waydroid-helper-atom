@@ -1,0 +1,120 @@
+# Reproducible Arch Linux build environment for Waydroid AIO Desktop (AIO.AppImage).
+# Bakes system packages, debloated runtime libraries, Casilda + libmanette C subprojects,
+# quick-sharun bundling, and isolated fakeroot-tools into /opt/waydroid-aio-base-appdir
+# so incremental AppImage builds only overlay Python/data/patches/runtime and repack.
+FROM ghcr.io/pkgforge-dev/archlinux:latest
+
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    CI=1 \
+    BASE_APPDIR=/opt/waydroid-aio-base-appdir
+
+RUN set -eu; \
+    pacman_retry() { \
+        n=0; \
+        while ! pacman "$@"; do \
+            n=$((n + 1)); \
+            [ "$n" -lt 3 ] || return 1; \
+            sleep 5; \
+        done; \
+    }; \
+    pacman_retry -Syu --needed --noconfirm \
+        # Core build & packaging tools \
+        base-devel \
+        curl \
+        desktop-file-utils \
+        fakeroot \
+        gettext \
+        git \
+        meson \
+        ninja \
+        patch \
+        patchelf \
+        procps-ng \
+        unzip \
+        vim \
+        wget \
+        xorg-server-xvfb \
+        zstd \
+        zsync \
+        # Compression & archive tools for fakeroot extension sandbox \
+        bzip2 \
+        gzip \
+        lzip \
+        tar \
+        xz \
+        # Waydroid runtime & container dependencies \
+        waydroid \
+        lxc \
+        nftables \
+        dnsmasq \
+        python-gbinder \
+        libglibutil \
+        python-pyclip \
+        gtk3 \
+        zenity \
+        # Waydroid AIO (GTK4 / Libadwaita / Casilda / libmanette / ADB) dependencies \
+        adwaita-icon-theme \
+        android-tools \
+        dbus \
+        glib-networking \
+        glib2-devel \
+        gobject-introspection \
+        gtk4 \
+        hidapi \
+        libadwaita \
+        libdrm \
+        libevdev \
+        libgudev \
+        librsvg \
+        libshumate \
+        libxkbcommon \
+        libxkbcommon-x11 \
+        pixman \
+        python \
+        python-aiofiles \
+        python-cairo \
+        python-cffi \
+        python-dbus \
+        python-gobject \
+        python-httpx \
+        python-pywayland \
+        python-yaml \
+        systemd \
+        wayland \
+        wayland-protocols \
+        wlroots0.20; \
+    # Build AUR packages needed for X11 fallback (12to11) \
+    if command -v make-aur-package >/dev/null 2>&1; then \
+        make-aur-package 12to11-git; \
+    fi; \
+    # Ensure quick-sharun and get-debloated-pkgs are installed \
+    if ! command -v quick-sharun >/dev/null 2>&1; then \
+        curl -fsSL https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/refs/heads/main/useful-tools/quick-sharun.sh \
+            -o /usr/local/bin/quick-sharun; \
+        chmod +x /usr/local/bin/quick-sharun; \
+    fi; \
+    if ! command -v get-debloated-pkgs >/dev/null 2>&1; then \
+        curl -fsSL https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/refs/heads/main/useful-tools/get-debloated-pkgs.sh \
+            -o /usr/local/bin/get-debloated-pkgs; \
+        chmod +x /usr/local/bin/get-debloated-pkgs; \
+    fi; \
+    pacman -Scc --noconfirm
+
+# Bake cached base AppDir ONCE (Casilda + libmanette Meson build, get-debloated-pkgs,
+# quick-sharun shared libs + Python runtime, and isolated fakeroot-tools sandbox).
+COPY app /opt/waydroid-aio-base-src/app
+COPY packaging/make-aio-appimage.sh packaging/fakeroot-wrap.c packaging/waydroid-aio.desktop /opt/waydroid-aio-base-src/packaging/
+
+RUN set -eu; \
+    chmod +x /opt/waydroid-aio-base-src/packaging/make-aio-appimage.sh; \
+    DEBLOAT_PKGS=1 \
+    BASE_APPDIR=/opt/waydroid-aio-base-appdir \
+    WORK_DIR=/tmp/waydroid-aio-base-work \
+    /opt/waydroid-aio-base-src/packaging/make-aio-appimage.sh --prepare-base; \
+    rm -rf /tmp/waydroid-aio-base-work /opt/waydroid-aio-base-src; \
+    pacman -Scc --noconfirm
+
+WORKDIR /workspace
+
+ENTRYPOINT ["/bin/sh"]

@@ -1,0 +1,44 @@
+#!@PYTHON@
+"""Installed launcher wrapper for Waydroid AIO Desktop."""
+
+from __future__ import annotations
+
+import multiprocessing
+import os
+import signal
+import sys
+
+VERSION = "@VERSION@"
+BUILD_APPIMAGE = "@build_appimage@"
+
+if BUILD_APPIMAGE == "True":
+    prefix = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    pkgdatadir = os.path.join(prefix, os.path.relpath("@pkgdatadir@", "@prefix@"))
+    datadir = os.path.join(prefix, os.path.relpath("@datadir@", "@prefix@"))
+    libdir = os.path.join(prefix, os.path.relpath("@libdir@", "@prefix@"))
+else:
+    pkgdatadir = "@pkgdatadir@"
+    datadir = "@datadir@"
+    libdir = "@libdir@"
+
+if pkgdatadir not in sys.path:
+    sys.path.insert(0, pkgdatadir)
+
+os.environ.setdefault("PKGDATADIR", pkgdatadir)
+os.environ.setdefault("WAYDROID_AIO_LIBDIR", libdir)
+os.environ.setdefault("WAYDROID_AIO_VERSION", VERSION)
+
+if os.path.isfile(os.path.join(datadir, "glib-2.0", "schemas", "gschemas.compiled")):
+    xdg_dirs = [d for d in os.environ.get("XDG_DATA_DIRS", "").split(os.pathsep) if d]
+    if not xdg_dirs:
+        xdg_dirs = ["/usr/local/share", "/usr/share"]
+    if datadir not in xdg_dirs:
+        os.environ["XDG_DATA_DIRS"] = os.pathsep.join([datadir, *xdg_dirs])
+
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+if __name__ == "__main__":
+    multiprocessing.freeze_support()
+    from waydroid_aio.entrypoint import main
+
+    sys.exit(main())

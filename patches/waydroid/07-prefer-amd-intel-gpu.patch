@@ -1,0 +1,45 @@
+diff --git a/tools/helpers/gpu.py b/tools/helpers/gpu.py
+--- a/tools/helpers/gpu.py
++++ b/tools/helpers/gpu.py
+@@ -18,6 +18,15 @@ def getCardFromRender(args, dev):
+         return ""
+ 
+ def getDriNode(args):
++    env_node = os.environ.get("WAYDROID_AIO_DRM_NODE", "").strip()
++    if env_node:
++        if not os.path.exists(env_node):
++            raise OSError("The specified WAYDROID_AIO_DRM_NODE {} does not exist".format(env_node))
++        renderDev = os.path.basename(env_node)
++        if getKernelDriver(args, renderDev) not in unsupported:
++            return env_node, getCardFromRender(args, renderDev)
++        return "", ""
++
+     cfg = tools.config.load(args)
+     node = cfg["waydroid"].get("drm_device")
+     if node:
+@@ -28,10 +37,23 @@ def getDriNode(args):
+             return node, getCardFromRender(args, renderDev)
+         return "", ""
+ 
++    preferred_order = {
++        "amdgpu": 0,
++        "i915": 1,
++        "xe": 2,
++        "nouveau": 99,
++    }
++    candidates = []
+     for node in sorted(glob.glob("/dev/dri/renderD*")):
+         renderDev = os.path.basename(node)
+-        if getKernelDriver(args, renderDev) not in unsupported:
+-            return node, getCardFromRender(args, renderDev)
++        driver = getKernelDriver(args, renderDev)
++        if driver not in unsupported:
++            priority = preferred_order.get(driver, 50)
++            candidates.append((priority, node, getCardFromRender(args, renderDev)))
++    if candidates:
++        candidates.sort(key=lambda item: (item[0], item[1]))
++        _, best_node, best_card = candidates[0]
++        return best_node, best_card
+     return "", ""
+ 
+ def getVulkanDriver(args, dev):

@@ -1,0 +1,38 @@
+# Build & packaging outputs
+dist/
+build/
+builddir/
+.build/
+*.AppImage
+*.AppImage.zsync
+appinfo
+
+# Meson subproject downloads & generated files
+app/subprojects/casilda/
+app/subprojects/libmanette/
+app/subprojects/packagecache/
+app/data/*.gresource
+app/data/gschemas.compiled
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Local reference clones & agent scratch
+research/
+.superpowers/
+
+# Editors & OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store

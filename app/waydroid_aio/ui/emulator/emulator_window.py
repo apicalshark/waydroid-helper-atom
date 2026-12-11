@@ -1,0 +1,1136 @@
+"""Pure-Libadwaita EmulatorWindow inheriting MappingWindowBase (zero custom CSS/sidebar)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import sys
+from gettext import gettext as _
+from pathlib import Path
+
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+
+from waydroid_aio.build_features import GAMEPAD
+from waydroid_aio.core.bridge_client import BridgeClient
+from waydroid_aio.core.extensions.repository import ExtensionRepository
+from waydroid_aio.core.host import bundled_tool_path
+from waydroid_aio.core.instance_service import SessionState
+from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
+from waydroid_aio.core.log import logger
+from waydroid_aio.engine.android.input import AKeyEventAction
+from waydroid_aio.engine.android.keycodes import AKeyCode
+from waydroid_aio.engine.core.control_msg import InjectKeycodeMsg
+from waydroid_aio.engine.core.event_bus import Event, EventType
+from waydroid_aio.engine.core.handler.mapping.key_mapping_event_handler import (
+    TextInputMappingHandler,
+)
+from waydroid_aio.engine.desktop_ime_setup import DesktopImeSetup
+from waydroid_aio.engine.embedded_session import EmbeddedSession, compositor_type
+from waydroid_aio.engine.emulator_display import (
+    apply_android_mode,
+    clear_conflicting_native_size,
+    load_display_mode,
+    read_native_size,
+    startup_display_mode,
+    store_display_mode,
+)
+from waydroid_aio.engine.emulator_preferences import create_preferences_settings
+from waydroid_aio.engine.emulator_tasks import AndroidTasks
+from waydroid_aio.engine.emulator_tools import EmulatorTools
+from waydroid_aio.engine.host_ime import HostIme
+from waydroid_aio.engine.input_recording import InputRecording
+from waydroid_aio.engine.mapping_profiles import ProfileWorkspace
+from waydroid_aio.engine.mapping_profiles_dialog import MappingProfilesDialog
+from waydroid_aio.engine.mapping_window_base import MappingWindowBase
+from waydroid_aio.engine.viewport import EmulatorViewport
+from waydroid_aio.ui.manager.gsf_dialog import GsfDialog
+
+from .device_settings_dialog import DeviceSettingsDialog
+from .drop_zone_overlay import DropZoneOverlay
+from .emulator_toolbar import EmulatorToolbar
+from .location_dialog import VirtualLocationWindow
+from .media_manager_dialog import MediaManagerDialog
+from .perf_hud_overlay import HudMode, PerfHudOverlay
+from .sync_popover import SyncBridge
+
+
+class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
+    """Pure-Libadwaita embedded Android emulator window with Casilda + scrcpy + keymapping."""
+
+    embedded = True
+
+    def __init__(
+        self,
+        application: Adw.Application,
+        instance_id: str | None = None,
+        slot: int | None = None,
+    ) -> None:
+        self.store = InstanceStore()
+        self.bridge = BridgeClient(aio_home=self.store.aio_home)
+        resolved_id = instance_id or os.environ.get("WAYDROID_AIO_INSTANCE") or "default"
+        cfg: InstanceConfig | None = self.store.get(resolved_id)
+        if cfg is None:
+            instances = self.store.list_instances()
+            cfg = instances[0] if instances else None
+
+        self.instance_config: InstanceConfig | None = cfg
+        self.instance_id: str = cfg.id if cfg is not None else resolved_id
+        self.instance_name: str = cfg.name if cfg is not None else self.instance_id
+        if slot is not None:
+            self.slot: int = int(slot)
+        elif cfg is not None:
+            self.slot = cfg.slot
+        else:
+            try:
+                self.slot = int(os.environ.get("WAYDROID_AIO_SLOT", "0"))
+            except ValueError:
+                self.slot = 0
+
+        super().__init__(application)
+
+    def create_key_mapping_handler(self):
+        return TextInputMappingHandler(
+            self.key_mapping_manager, lambda: self.send_key(AKeyCode.AKEYCODE_BACK)
+        )
+
+    def build_canvas(self, overlay: Gtk.Overlay) -> None:
+        self.session = EmbeddedSession(instance_id=self.instance_id, slot=self.slot)
+        self.edit_shade = Gtk.Box(can_target=False, visible=False)
+        self.edit_shade.add_css_class("osd")
+        overlay.add_overlay(self.edit_shade)
+        self.fixed.set_visible(False)
+        overlay.add_overlay(self.fixed)
+        overlay.set_focusable(True)
+
+    def setup_window(self) -> None:
+        theme = Gtk.IconTheme.get_for_display(self.get_display())
+        existing_paths = set(theme.get_resource_path() or ())
+        for icon_path in (
+            "/io/github/waydroid_aio/Desktop/mapping-icons",
+            "/io/github/waydroid_aio/Desktop/icons",
+        ):
+            if icon_path not in existing_paths:
+                theme.add_resource_path(icon_path)
+
+        self.set_title(self._window_title())
+        self.viewport = EmulatorViewport(
+            compositor_type()(socket=self.session.socket), self.canvas
+        )
+        self.viewport.set_mapping_input(False)
+        self.screen_geometry.set_host_resolution(*self.viewport.mapping_size)
+        self.notification_box.set_margin_top(12)
+
+        self.preferences = create_preferences_settings()
+        self.viewport.set_offload_enabled(
+            self.preferences.get_boolean("emulator-graphics-offload")
+        )
+        self.preferences.connect(
+            "changed::emulator-graphics-offload",
+            lambda s, k: self.viewport.set_offload_enabled(s.get_boolean(k)),
+        )
+        self.restarting = False
+        self.restart_dialog = None
+        self.close_dialog = None
+        self.device_settings: DeviceSettingsDialog | None = None
+        self.location_window: VirtualLocationWindow | None = None
+        self.active_display_mode = None
+        self._display_connected = False
+        self.last_display_mode = load_display_mode(
+            self.preferences, "emulator-last-display-mode"
+        )
+        inst_dir = (
+            self.instance_config.instance_dir(self.store.aio_home)
+            if self.instance_config is not None
+            else self.store.aio_home / "instances" / self.instance_id
+        )
+        self.extension_repository = ExtensionRepository(
+            storage_dir=inst_dir / "helper-config" / "extensions"
+        )
+        self.tools = EmulatorTools(
+            self, instance_id=self.instance_id, slot=self.slot
+        )
+        self.recorder = InputRecording(self)
+        self.gamepad = None
+        if GAMEPAD:
+            try:
+                from waydroid_aio.engine.emulator_gamepad import GamepadInput
+
+                self.gamepad = GamepadInput(self, self._redraw_gamepad_keycaps)
+            except (ValueError, ImportError) as exc:
+                logger.warning("Gamepad support unavailable (%s); continuing without gamepad", exc)
+                self.gamepad = None
+
+        profiles_dir = inst_dir / "helper-config" / "profiles"
+        self.profiles = ProfileWorkspace(self, profiles_dir)
+        self.foreground_package = "home"
+        self.profile_dialog = None
+        self.connect("notify::is-active", self._on_input_focus_changed)
+        if self.find_property("visible-dialog"):
+            self.connect("notify::visible-dialog", self._on_input_focus_changed)
+        self.preferences.connect("changed::emulator-hint-opacity", self._sync_hint_opacity)
+        self._sync_hint_opacity(self.preferences, "emulator-hint-opacity")
+        self.profiles.load_initial()
+
+        self.mini_width = None
+        self._pending_resize = 0
+        self.android_tasks: AndroidTasks | None = None
+        self.host_ime = HostIme(self)
+        self.ime_setup = DesktopImeSetup(self, self.host_ime)
+
+        self.sync_bridge = SyncBridge(
+            self,
+            instance_id=self.instance_id,
+            instance_name=self.instance_name,
+            slot=self.slot,
+            on_state_changed=self._on_sync_state_changed,
+        )
+        self.toolbar = EmulatorToolbar(self)
+
+        # Status overlay (pure Adwaita .osd styling)
+        self.status_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=8,
+            halign=Gtk.Align.CENTER,
+            valign=Gtk.Align.CENTER,
+            margin_top=16,
+            margin_bottom=16,
+            margin_start=20,
+            margin_end=20,
+            visible=False,
+        )
+        self.status_box.add_css_class("osd")
+        self.status = Gtk.Label(
+            wrap=True,
+            max_width_chars=44,
+            justify=Gtk.Justification.CENTER,
+            margin_top=10,
+            margin_start=14,
+            margin_end=14,
+        )
+        self.status_box.append(self.status)
+        self.retry = Gtk.Button(
+            label=_("Retry"),
+            halign=Gtk.Align.CENTER,
+            margin_bottom=10,
+        )
+        self.retry.add_css_class("suggested-action")
+        self.retry.connect("clicked", lambda *_: self.start_android())
+        self.status_box.append(self.retry)
+
+        # Main viewport overlay: Perf HUD + Drop Zone + Status + Exit Fullscreen
+        frame = Gtk.Overlay()
+        frame.set_child(self.viewport)
+        frame.add_overlay(self.status_box)
+
+        self.perf_hud = PerfHudOverlay(
+            self.viewport, instance_slot=self.slot, initial_mode=HudMode.HIDDEN
+        )
+        frame.add_overlay(self.perf_hud)
+
+        self.drop_zone = DropZoneOverlay(
+            get_serial=lambda: getattr(self.scrcpy_lifecycle.adb_helper, "serial", None),
+            notify=self.show_notification,
+        )
+        self.drop_zone.attach_to(frame)
+        frame.add_overlay(self.drop_zone)
+
+        self.exit_fullscreen = Gtk.Button(
+            icon_name="view-restore-symbolic",
+            tooltip_text=_("Exit Fullscreen (F11)"),
+            halign=Gtk.Align.END,
+            valign=Gtk.Align.START,
+            margin_top=8,
+            margin_end=8,
+            visible=False,
+        )
+        self.exit_fullscreen.add_css_class("osd")
+        self.exit_fullscreen.add_css_class("circular")
+        self.exit_fullscreen.connect("clicked", lambda *_: self.toggle_fullscreen())
+        frame.add_overlay(self.exit_fullscreen)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", self._reveal_fullscreen_control)
+        frame.add_controller(motion)
+
+        toolbar_view = Adw.ToolbarView()
+        toolbar_view.add_top_bar(self.toolbar.widget)
+        toolbar_view.set_content(frame)
+
+        decoration = Gtk.Overlay()
+        decoration.set_child(toolbar_view)
+        self.resize_handles = self._add_resize_handles(decoration)
+        self.set_content(decoration)
+
+        self.set_resizable(True)
+        remembered = self.preferences.get_int("emulator-window-width")
+        self._set_width(
+            remembered
+            if self.preferences.get_boolean("emulator-remember-size") and remembered > 0
+            else self.viewport.DEFAULT_WINDOW_SIZE[0]
+        )
+        self._update_resize_handles()
+        self.preferences.connect("changed::emulator-lock-size", self._update_resize_handles)
+        self.connect("notify::maximized", self._maximized_changed)
+        self.connect("notify::fullscreened", self._fullscreen_changed)
+
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self._on_shortcut)
+        self.add_controller(keys)
+
+        click = Gtk.GestureClick(button=Gdk.BUTTON_PRIMARY)
+        click.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click.connect("pressed", self._on_canvas_press)
+        self.canvas.add_controller(click)
+
+        releases = Gtk.EventControllerLegacy()
+        releases.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+
+        def released(controller, _event) -> bool:
+            if self.profiles.edit is None:
+                return False
+            event = controller.get_current_event()
+            if event is not None and event.get_event_type() in (
+                Gdk.EventType.BUTTON_RELEASE,
+                Gdk.EventType.KEY_RELEASE,
+                Gdk.EventType.TOUCH_END,
+            ):
+                self.queue_editor_refresh()
+            return False
+
+        releases.connect("event", released)
+        self.canvas.add_controller(releases)
+
+        self._placed_controls = self.fixed.observe_children()
+        self._placed_controls.connect("items-changed", lambda *_: self.queue_editor_refresh())
+        self.resolution_refresh = None
+        self.viewport.connect("output-resized", self._queue_resolution_refresh)
+        self.startup = None
+        self.connect("map", self._on_map)
+        self.switch_mode(self.MAPPING_MODE)
+
+    def _window_title(self) -> str:
+        return _("Waydroid AIO — {name}").format(name=self.instance_name)
+
+    def _on_sync_state_changed(self, active: bool, count: int) -> None:
+        if hasattr(self, "toolbar"):
+            self.toolbar.set_sync_indicator(active, count)
+
+    def _sync_hint_opacity(self, settings, key: str) -> None:
+        controller = self.widget_transparency_controller
+        controller.hint_opacity = settings.get_double(key)
+        controller.apply_to_all()
+
+    def _on_map(self, _window) -> None:
+        self.disconnect_by_func(self._on_map)
+        surface = self.get_surface()
+        if surface is not None:
+            surface.connect("notify::scale", self._queue_resolution_refresh)
+        asyncio.create_task(self._start_sync_bus())
+        self.start_android()
+
+    async def _start_sync_bus(self) -> None:
+        try:
+            await self.sync_bridge.start()
+        except Exception as exc:
+            logger.debug("SyncBridge could not start: %s", exc)
+
+    def _sync_mapping_geometry(self) -> None:
+        size = self.viewport.mapping_size
+        if self.screen_geometry.get_host_resolution() == size:
+            return
+        self._release_mapping_input()
+        edit = self.profiles.edit
+        working = self.profiles.capture() if edit else None
+        self.screen_geometry.set_host_resolution(*size)
+        if edit:
+            self.profiles.restore(edit.initial)
+            edit.initial = self.profiles.capture()
+            self.profiles.restore(working)
+        else:
+            self.profiles.load_initial()
+
+    def _queue_resolution_refresh(self, *_) -> None:
+        if not self.server.connected_event.is_set() or self._is_closing:
+            return
+        if self.resolution_refresh:
+            self.resolution_refresh.cancel()
+        self.resolution_refresh = asyncio.create_task(self._refresh_device_resolution())
+
+    async def _refresh_device_resolution(self) -> None:
+        surface = self.get_surface()
+        scale = surface.get_scale() if surface is not None else 1
+        expected = tuple(int(n * scale) for n in self.viewport.output_size)
+        for delay in (0.12, 0.3, 0.7):
+            await asyncio.sleep(delay)
+            resolution = await self.scrcpy_lifecycle.adb_helper.get_screen_resolution()
+            if resolution:
+                self.screen_geometry.set_resolution(*resolution)
+                if resolution == expected:
+                    break
+
+    def _use_waydroid_geometry(self, native_size) -> None:
+        configured = [int(value) if value.isdecimal() else 0 for value in native_size]
+        guest_w, guest_h = self.viewport.output_size
+        size = (
+            (configured[0] or guest_w, configured[1] or guest_h)
+            if any(configured)
+            else None
+        )
+        self._configure_output(size)
+
+    def _configure_output(self, size) -> None:
+        if size == self.viewport.configured_output:
+            return
+        self.viewport.set_configured_output(size)
+        self._sync_mapping_geometry()
+        self._set_width(self.windowed_width)
+
+    def start_android(self) -> None:
+        if self.startup is None or self.startup.done():
+            self.status_box.set_visible(False)
+            self.retry.set_label(_("Retry"))
+            self.viewport.set_mapping_input(False)
+            self.startup = asyncio.create_task(self._start())
+
+    async def _start_with_display_mode(self, mode):
+        surface = self.get_surface()
+        scale = surface.get_scale() if surface is not None else 1
+        logical_size = mode.logical_size(scale)
+        self._configure_output(logical_size)
+        if self.viewport.output_size != logical_size:
+            allocated = asyncio.Event()
+
+            def output_resized(viewport) -> None:
+                if viewport.output_size == logical_size:
+                    allocated.set()
+
+            handler = self.viewport.connect("output-resized", output_resized)
+            try:
+                await asyncio.wait_for(allocated.wait(), 5)
+            finally:
+                self.viewport.disconnect(handler)
+
+        address = await self.session.start(dpi=mode.dpi)
+        native_size = await read_native_size(self.session.properties)
+        if await clear_conflicting_native_size(
+            self.session.properties, native_size, logical_size
+        ):
+            logger.info(
+                "Reopening embedded Waydroid after clearing fixed output %s", native_size
+            )
+            await self.session.close()
+            address = await self.session.start(dpi=mode.dpi)
+            native_size = await read_native_size(self.session.properties)
+            if any(native_size):
+                logger.warning(
+                    "Waydroid restored fixed display dimensions %s", native_size
+                )
+                self._use_waydroid_geometry(native_size)
+        return address
+
+    async def _confirm_session_switch(self, previous) -> bool:
+        decision = asyncio.get_running_loop().create_future()
+        dialog = Adw.AlertDialog(
+            heading=_("Session Will Be Stopped"),
+            body=_(
+                "Opening the emulator will restart the current Waydroid session. "
+                "Open Android apps will close."
+            ),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("continue", _("Continue"))
+        dialog.set_response_appearance("continue", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def respond(_dialog, response: str) -> None:
+            if not decision.done():
+                decision.set_result(response == "continue")
+
+        dialog.connect("response", respond)
+        dialog.present(self)
+        if not await decision:
+            return False
+        await self.session.stop_confirmed_session(previous.wayland_display)
+        return True
+
+    async def _wait_for_adb_authorization(self, adb) -> None:
+        message = _("Tap 'Allow' in Android's USB debugging prompt.")
+        try:
+            await adb.wait_for_authorization(
+                on_unauthorized=lambda: self.show_notification(message, duration_ms=8000)
+            )
+        finally:
+            self.dismiss_notification(message)
+
+    async def _start(self) -> None:
+        observer = None
+        try:
+            status = await self.session.status()
+            if (
+                status.state == SessionState.RUNNING
+                and status.wayland_display != self.session.socket
+            ):
+                if not await self._confirm_session_switch(status):
+                    self.request_shutdown()
+                    return
+            mode = self.selected_display_mode()
+            address = await self._start_with_display_mode(mode)
+            service = self.scrcpy_lifecycle
+            service.adb_helper.serial = f"{address}:5555"
+            await self._wait_for_adb_authorization(service.adb_helper)
+            await apply_android_mode(service.adb_helper.serial, mode)
+            if not await service.setup():
+                raise RuntimeError(
+                    _("Could not connect the Android input controls over ADB.")
+                )
+            await asyncio.wait_for(self.server.connected_event.wait(), 20)
+            self.fixed.set_visible(self.server.connected_event.is_set())
+            self.viewport.set_mapping_input(self.server.connected_event.is_set())
+            self._set_active_display_mode(mode)
+            self.android_tasks = AndroidTasks(
+                service.adb_helper.serial,
+                self._tasks_changed,
+                self.show_notification,
+                unavailable=lambda: self.toolbar.tabs.update_tasks([], 0),
+            )
+            observer = asyncio.create_task(self.android_tasks.observe())
+            try:
+                await self.tools.location.attach(service.adb_helper.serial)
+            except Exception as error:
+                logger.exception(
+                    "Could not restore virtual GPS on %s", self.session.socket
+                )
+                self.show_notification(str(error))
+            self.ime_setup.attach(service.adb_helper.serial)
+            self._queue_resolution_refresh()
+            self.canvas.grab_focus()
+            logger.info(
+                "Emulator ready on %s with Android output %s",
+                self.session.socket,
+                self.screen_geometry.get_resolution(),
+            )
+            await self.server.disconnected_event.wait()
+            raise ConnectionError(_("Android input disconnected."))
+        except Exception as error:
+            logger.exception("Embedded display on %s: %s", self.session.socket, error)
+            self.status.set_label(str(error) or _("Timed out waiting for Waydroid."))
+            self.status_box.set_visible(True)
+        finally:
+            self.fixed.set_visible(False)
+            self.viewport.set_mapping_input(False)
+            self._set_active_display_mode(None, connected=False)
+            self._release_mapping_input()
+            self.key_mapping_handler.forget_presses()
+            await self.tools.location.detach()
+            await self.ime_setup.detach()
+            if observer:
+                observer.cancel()
+                await asyncio.gather(observer, return_exceptions=True)
+                self.android_tasks = None
+                self.toolbar.tabs.update_tasks([], 0)
+
+    def _on_input_focus_changed(self, *_) -> None:
+        if not self.is_active() or (
+            hasattr(self, "get_visible_dialog") and self.get_visible_dialog()
+        ):
+            self.key_mapping_handler.forget_presses()
+            self._release_mapping_input()
+
+    def _ime_changed(self, visible: bool) -> None:
+        if visible == self.key_mapping_handler.ime_visible:
+            return
+        self.key_mapping_handler.set_ime_visible(visible)
+        logger.debug("Embedded Android IME visible=%s", visible)
+        if visible and self.current_mode == self.MAPPING_MODE:
+            self._release_mapping_input()
+
+    def _release_mapping_input(self) -> None:
+        self.default_handler.mouse_handler.finish_zoom(cancel=True)
+        if self.gamepad:
+            self.gamepad.reset()
+        self.key_mapping_manager.release_pressed()
+        if self.recorder.player:
+            self.recorder.stop()
+        for control in self.workspace_manager.iter_widgets():
+            if hasattr(control, "stop_gesture"):
+                control.stop_gesture()
+        self.event_bus.emit(Event(EventType.EXIT_STARING, self, None))
+
+    def _tasks_changed(self, apps: list[dict], active: int) -> None:
+        self.toolbar.tabs.update_tasks(apps, active)
+        package = next((app["package"] for app in apps if app["id"] == active), "home")
+        self.foreground_package = package
+        if package != self.profiles.package and not self.profiles.edit:
+            if self.profile_dialog:
+                self.profile_dialog.close()
+            self.select_input()
+
+    def select_input(self, kind=None) -> None:
+        if self.profiles.edit:
+            return
+        if self.foreground_package != self.profiles.package or (
+            kind and kind != self.profiles.kind
+        ):
+            self._release_mapping_input()
+            try:
+                self.profiles.switch(self.foreground_package, kind)
+            except (ValueError, OSError) as error:
+                self.show_notification(str(error))
+        self.toolbar.sync_mode()
+
+    def open_profiles(self) -> None:
+        if self.profiles.edit:
+            return
+        if self.profile_dialog is None:
+            self.profile_dialog = MappingProfilesDialog(self, self.profiles.kind)
+            self.profile_dialog.on_dismissed(
+                lambda *_: setattr(self, "profile_dialog", None)
+            )
+        self.profile_dialog.present()
+
+    def attach_widget_at_position(self, widget, x, y) -> None:
+        widget.profile_kind = self.profiles.kind
+        widget.enable_hint_settings()
+        if self.gamepad and widget.profile_kind == "gamepad" and hasattr(widget, "enable_trigger_repeat"):
+            widget.enable_trigger_repeat(self.gamepad.available_triggers)
+        super().attach_widget_at_position(widget, x, y)
+        widget.get_config_manager().connect(
+            "config-changed", lambda *_: self.queue_editor_refresh()
+        )
+        self.queue_editor_refresh()
+
+    def _on_widget_settings_requested(self, event) -> None:
+        widget = event.source
+        if self.gamepad and widget.profile_kind == "gamepad" and hasattr(widget, "enable_trigger_repeat"):
+            widget.enable_trigger_repeat(self.gamepad.available_triggers)
+        super()._on_widget_settings_requested(event)
+
+    def _redraw_gamepad_keycaps(self) -> None:
+        for widget in self.workspace_manager.iter_widgets():
+            widget.queue_draw()
+
+    def queue_editor_refresh(self) -> None:
+        if self.profiles.edit and not getattr(self, "_editor_refresh", 0):
+
+            def update() -> bool:
+                self._editor_refresh = 0
+                self.toolbar.sync_mode()
+                return GLib.SOURCE_REMOVE
+
+            self._editor_refresh = GLib.idle_add(update)
+
+    def edit_profile(self, new: bool = False, ident=None) -> None:
+        if self.profiles.edit:
+            return
+        self._release_mapping_input()
+        try:
+            self.profiles.begin_edit(new, ident)
+        except (ValueError, OSError) as error:
+            self.show_notification(str(error))
+            return
+        self.switch_mode(self.EDIT_MODE)
+        self.toolbar.sync_mode()
+
+    def finish_profile(self, save: bool) -> bool:
+        try:
+            if save:
+                self.clear_all_selections()
+            self.profiles.finish(save)
+        except (OSError, ValueError) as error:
+            logger.exception("Failed to finish mapping profile")
+            self.show_notification(str(error))
+            return False
+        super().switch_mode(self.MAPPING_MODE)
+        self.select_input()
+        return True
+
+    def cycle_profile(self, offset: int) -> None:
+        if self.profiles.edit:
+            return
+        lib = self.profiles.library()
+        ids = [ident for ident, _, _ in lib.entries()]
+        if ids:
+            active = lib.active()
+            index = ids.index(active) if active in ids else (-1 if offset > 0 else 0)
+            ident = ids[(index + offset) % len(ids)]
+            self.profiles.apply(ident)
+            self.show_notification(lib.read(ident)["profile"]["name"])
+
+    def task_action(self, action: str, task_id: int) -> None:
+        if self.android_tasks and not self.profiles.edit:
+            self.android_tasks.command(action, task_id)
+        self.canvas.grab_focus()
+
+    def send_key(self, keycode) -> None:
+        if self.profiles.edit:
+            return
+        if not self.server.connected_event.is_set():
+            self.show_notification(_("Android input is not connected."))
+            return
+        for action in (AKeyEventAction.DOWN, AKeyEventAction.UP):
+            message = InjectKeycodeMsg(action, keycode, 0, 0)
+            self.event_bus.emit(Event(EventType.CONTROL_MSG, self, message))
+
+    def switch_mode(self, new_mode):
+        if new_mode == self.MAPPING_MODE and self.profiles.edit:
+            return self.finish_profile(True)
+        return super().switch_mode(new_mode)
+
+    def _on_canvas_press(self, _gesture, _count, x, y) -> None:
+        if self.current_mode == self.MAPPING_MODE:
+            self.canvas.grab_focus()
+            self.host_ime.clicked(x, y)
+
+    def _on_mode_changed(self, widget, pspec) -> None:
+        self._release_mapping_input()
+        self.key_mapping_handler.forget_presses()
+        if self.current_mode == self.EDIT_MODE:
+            self.recorder.stop()
+            self.profiles.begin_edit()
+        super()._on_mode_changed(widget, pspec)
+        self.widget_transparency_controller.apply_to_all()
+        self.set_title(self._window_title())
+        self.toolbar.sync_mode()
+
+    def _on_shortcut(self, _controller, keyval, _keycode, state) -> bool:
+        if hasattr(self, "get_visible_dialog") and self.get_visible_dialog():
+            return False
+        if self.profiles.edit:
+            if keyval == Gdk.KEY_Menu or (
+                keyval == Gdk.KEY_F10 and state & Gdk.ModifierType.SHIFT_MASK
+            ):
+                width, height = self.screen_geometry.get_host_resolution()
+                self._show_widget_creation_menu(width // 2, height // 2)
+                return True
+            self.queue_editor_refresh()
+            if keyval == Gdk.KEY_Escape:
+                self.clear_all_selections()
+                return True
+            return False
+        if (
+            not self.key_mapping_handler.ime_visible
+            and state & Gdk.ModifierType.CONTROL_MASK
+            and keyval in (Gdk.KEY_bracketleft, Gdk.KEY_bracketright)
+        ):
+            self.cycle_profile(1 if keyval == Gdk.KEY_bracketright else -1)
+            return True
+        if keyval == Gdk.KEY_F9:
+            self.tools.screenshot()
+            return True
+        if keyval == Gdk.KEY_0 and state & Gdk.ModifierType.CONTROL_MASK:
+            self.toolbar.volume.popup()
+            return True
+        if keyval in (Gdk.KEY_g, Gdk.KEY_G) and state == Gdk.ModifierType.ALT_MASK:
+            self.toggle_mini()
+            return True
+        if keyval == Gdk.KEY_F11:
+            self.toggle_fullscreen()
+            return True
+        return False
+
+    def _reveal_fullscreen_control(self, _motion, _x, y) -> None:
+        self.exit_fullscreen.set_visible(self.is_fullscreen() and y < 54)
+
+    def toggle_maximize(self) -> None:
+        self._cancel_pending_resize()
+        if self.is_maximized():
+            self.unmaximize()
+        else:
+            self.viewport.set_size_request(-1, -1)
+            self.maximize()
+
+    def _maximized_changed(self, *_) -> None:
+        maximized = self.is_maximized()
+        if maximized:
+            self.viewport.set_size_request(-1, -1)
+        elif not self.is_fullscreen():
+            self._set_width(self.windowed_width)
+        self._update_resize_handles()
+
+    def toggle_fullscreen(self) -> None:
+        self._cancel_pending_resize()
+        if self.is_fullscreen():
+            self.unfullscreen()
+        else:
+            self.viewport.set_size_request(-1, -1)
+            self.fullscreen()
+
+    def _fullscreen_changed(self, *_) -> None:
+        fullscreen = self.is_fullscreen()
+        self.toolbar.widget.set_visible(not fullscreen or bool(self.profiles.edit))
+        self.exit_fullscreen.set_visible(fullscreen)
+        if not fullscreen and not self.is_maximized():
+            self._set_width(self.windowed_width)
+        self._update_resize_handles()
+
+    def toggle_mini(self) -> None:
+        if self.is_fullscreen():
+            self.unfullscreen()
+        if self.mini_width is None:
+            self.mini_width = self.windowed_width
+            self._set_width(360)
+        else:
+            width, self.mini_width = self.mini_width, None
+            self._set_width(width)
+
+    def toggle_perf_hud(self) -> None:
+        next_mode = self.perf_hud.cycle_mode()
+        self.show_notification(
+            _("Performance HUD: {mode}").format(mode=next_mode.value.capitalize())
+        )
+
+    def _add_resize_handles(self, decoration: Gtk.Overlay) -> list[Gtk.Box]:
+        start, end, fill = Gtk.Align.START, Gtk.Align.END, Gtk.Align.FILL
+        handles: list[Gtk.Box] = []
+        for cursor, horizontal, vertical, anchor in (
+            ("n", fill, start, "BOTTOM"),
+            ("s", fill, end, "TOP"),
+            ("w", start, fill, "RIGHT"),
+            ("e", end, fill, "LEFT"),
+            ("nw", start, start, "BOTTOM_RIGHT"),
+            ("ne", end, start, "BOTTOM_LEFT"),
+            ("sw", start, end, "TOP_RIGHT"),
+            ("se", end, end, "TOP_LEFT"),
+        ):
+            thickness = 14 if horizontal != fill and vertical != fill else 7
+            handle = Gtk.Box(halign=horizontal, valign=vertical)
+            handle.set_size_request(
+                -1 if horizontal == fill else thickness,
+                -1 if vertical == fill else thickness,
+            )
+            handle.set_cursor_from_name(cursor + "-resize")
+            drag = Gtk.GestureDrag(button=Gdk.BUTTON_PRIMARY)
+            drag.connect("drag-begin", self._begin_resize, cursor, anchor)
+            drag.connect("drag-update", self._resize, cursor)
+            handle.add_controller(drag)
+            decoration.add_overlay(handle)
+            handles.append(handle)
+        return handles
+
+    def _begin_resize(self, gesture, _x, _y, edge, anchor) -> None:
+        self._cancel_pending_resize()
+        self._drag_width = self.viewport.get_width()
+        self._drag_height = self.viewport.get_height()
+        self._drag_origin = gesture.get_current_event().get_position()[1:]
+        self._resize_frame = None
+        if hasattr(self, "set_gravity"):
+            self.set_gravity(getattr(Gtk.WindowGravity, anchor))
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        logger.debug("Emulator resize from %s at width %d", edge, self._drag_width)
+
+    def _resize(self, gesture, _offset_x, _offset_y, edge) -> None:
+        event = gesture.get_current_event()
+        if event is None or event.get_time() == Gdk.CURRENT_TIME:
+            return
+        ok, x, y = event.get_position()
+        if ok:
+            map_w, map_h = self.viewport.mapping_size
+
+            def width_at(origin):
+                dx, dy = x - self._drag_origin[0], y - self._drag_origin[1]
+                if hasattr(self, "set_gravity"):
+                    if "w" in edge:
+                        dx -= origin[0] - self._drag_width
+                    if "n" in edge:
+                        dy -= origin[1] - self._drag_height
+                return self.viewport.drag_width(
+                    self._drag_width, map_h / map_w, edge, dx, dy
+                )
+
+            self._cancel_pending_resize()
+            width = width_at((self.viewport.get_width(), self.viewport.get_height()))
+            clock = self.get_frame_clock()
+            if self._resize_frame is not None:
+                timings = clock.get_timings(self._resize_frame)
+                if timings is None or not timings.get_complete():
+                    previous = width_at(self._previous_drag_size)
+                    self._pending_resize = GLib.timeout_add(
+                        30, self._finish_drag_sample, event.get_time(), previous, width
+                    )
+                    return
+            self._apply_drag_width(width)
+
+    def _finish_drag_sample(self, timestamp, previous, current) -> bool:
+        self._pending_resize = 0
+        timings = self.get_frame_clock().get_timings(self._resize_frame)
+        presented = timings.get_presentation_time() if timings else 0
+        after_present = presented and (timestamp - presented // 1000) % 2**32 < 2**31
+        self._apply_drag_width(current if after_present else previous)
+        return GLib.SOURCE_REMOVE
+
+    def _apply_drag_width(self, width) -> None:
+        if round(width) != self.windowed_width:
+            self._previous_drag_size = (
+                self.viewport.get_width(),
+                self.viewport.get_height(),
+            )
+            self._set_width(width, dragging=True)
+            self._resize_frame = self.get_frame_clock().get_frame_counter() + 1
+
+    def _cancel_pending_resize(self) -> None:
+        if self._pending_resize:
+            GLib.source_remove(self._pending_resize)
+            self._pending_resize = 0
+
+    def _update_resize_handles(self, *_) -> None:
+        enabled = not self.preferences.get_boolean("emulator-lock-size")
+        for handle in self.resize_handles:
+            handle.set_visible(
+                enabled and not self.is_fullscreen() and not self.is_maximized()
+            )
+
+    # --- Dialogs & Cross-Window Actions ---
+
+    def open_device_settings(self, page: str | None = None) -> None:
+        if self.device_settings is None:
+            dialog = DeviceSettingsDialog(self, self.preferences, restart=self.restart_now)
+            self.device_settings = dialog
+            dialog.connect("closed", lambda *_: setattr(self, "device_settings", None))
+            self._sync_display_settings()
+        if page:
+            self.device_settings.stack.set_visible_child_name(page)
+        self.device_settings.present(self)
+
+    def open_virtual_location(self, location_service) -> None:
+        if self.location_window is None or self.location_window.closed:
+            win = VirtualLocationWindow(self, location_service)
+            self.location_window = win
+            win.connect("unrealize", lambda *_: setattr(self, "location_window", None))
+        self.location_window.present()
+
+    def open_media_manager(self) -> None:
+        serial = getattr(self.scrcpy_lifecycle.adb_helper, "serial", None)
+        if not serial:
+            self.show_notification(_("Android Instance is not connected over ADB."))
+            return
+        dialog = MediaManagerDialog(
+            self,
+            serial=serial,
+            notify=self.show_notification,
+        )
+        dialog.present(self)
+
+    def open_gsf_dialog(self) -> None:
+        dialog = GsfDialog(self, self.session.service)
+        dialog.present(self)
+
+    def open_instance_manager(self) -> None:
+        launcher_bin = bundled_tool_path("waydroid-aio")
+        argv = [launcher_bin] if launcher_bin else [sys.executable, sys.argv[0]]
+        try:
+            launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
+            launcher.spawnv(argv)
+        except Exception as exc:
+            logger.exception("Failed launching Instance Manager")
+            self.show_notification(str(exc))
+
+    async def stop_container_and_unmount(self) -> None:
+        cfg = self.instance_config or InstanceConfig(
+            id=self.instance_id, name=self.instance_name, slot=self.slot
+        )
+        self.show_notification(_("Stopping container and unmounting {name}…").format(name=cfg.name))
+        try:
+            await self.session.close()
+        except Exception:
+            pass
+        try:
+            await self.bridge.stop_instance(cfg)
+        except Exception as exc:
+            logger.error("Host Bridge stop-instance failed: %s", exc)
+            self.show_notification(str(exc))
+            return
+        self.request_shutdown()
+
+    def selected_display_mode(self):
+        return startup_display_mode(self.preferences)
+
+    def _sync_display_settings(self) -> None:
+        if self.device_settings:
+            connected = (
+                self._display_connected
+                and self.server.connected_event.is_set()
+                and not self.restarting
+            )
+            self.device_settings.display.set_runtime_mode(
+                self.active_display_mode, connected
+            )
+
+    def _set_active_display_mode(self, mode, *, connected: bool = True) -> None:
+        self.active_display_mode = mode
+        self._display_connected = connected
+        if mode and mode != self.last_display_mode:
+            self.last_display_mode = mode
+            store_display_mode(self.preferences, "emulator-last-display-mode", mode)
+        self._sync_display_settings()
+
+    async def require_extension(self, extension_id: str) -> bool:
+        if await self.extension_repository.is_installed(extension_id):
+            return True
+        self.show_notification(
+            _("Install extension '{ext}' from Instance Manager → Extensions first.").format(
+                ext=extension_id
+            )
+        )
+        self.open_instance_manager()
+        return False
+
+    def run_device_action(self, callback) -> None:
+        if not self.server.connected_event.is_set() or self.restarting:
+            self.show_notification(_("Android input is not connected."))
+            return
+
+        async def execute() -> None:
+            try:
+                await callback()
+            except Exception as error:
+                logger.exception("Emulator device action failed")
+                self.show_notification(str(error))
+
+        asyncio.create_task(execute())
+
+    def request_restart(self) -> None:
+        if self.restarting or self._is_closing or self.restart_dialog:
+            return
+        dialog = self.restart_dialog = Adw.AlertDialog(
+            heading=_("Restart Android?"),
+            body=_("Open Android apps will close."),
+        )
+        dialog.add_response("cancel", _("Later"))
+        dialog.add_response("restart", _("Restart"))
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def respond(_dialog, response: str) -> None:
+            self.restart_dialog = None
+            if response == "restart":
+                self.restart_now()
+
+        dialog.connect("response", respond)
+        dialog.present(self)
+
+    def restart_now(self) -> bool:
+        if self.restarting or self._is_closing or self.restart_dialog:
+            return False
+        self.restarting = True
+        self.start_restart = asyncio.create_task(self._restart())
+        return True
+
+    async def _restart(self) -> None:
+        try:
+            if self.startup:
+                self.startup.cancel()
+                await asyncio.gather(self.startup, return_exceptions=True)
+            self.recorder.stop()
+            await self.tools.finish()
+            await self.cleanup_scrcpy()
+            await self.session.close()
+            if self.server.connected_event.is_set():
+                await asyncio.wait_for(self.server.disconnected_event.wait(), 10)
+            if not self._is_closing:
+                self.startup = None
+                self.start_android()
+        except Exception as error:
+            logger.exception("Could not restart embedded Waydroid")
+            self.status.set_label(str(error))
+            self.status_box.set_visible(True)
+        finally:
+            self.restarting = False
+
+    def restore_size(self) -> None:
+        self.mini_width = None
+        if self.is_fullscreen():
+            self.unfullscreen()
+        self._set_width(self.viewport.DEFAULT_WINDOW_SIZE[0])
+
+    def _set_width(self, width, *, dragging: bool = False) -> None:
+        if not dragging:
+            self._cancel_pending_resize()
+            if hasattr(self, "set_gravity"):
+                self.set_gravity(Gtk.WindowGravity.TOP_LEFT)
+        monitor = (
+            self.get_display().get_monitor_at_surface(self.get_surface())
+            if self.get_surface()
+            else None
+        )
+        map_w, map_h = self.viewport.mapping_size
+        max_width = self.viewport.DEFAULT_WINDOW_SIZE[0] * 4
+        if monitor:
+            geometry = monitor.get_geometry()
+            max_width = min(
+                geometry.width - 24, (geometry.height - 100) * map_w // map_h
+            )
+        self.toolbar.set_compact(min(width, max_width) < 560)
+        min_width = max(
+            360, self.toolbar.widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
+        )
+        self.windowed_width = max(min_width, min(round(width), max_width))
+        height = round(self.windowed_width * map_h / map_w)
+        self.viewport.set_size_request(self.windowed_width, height)
+        self.set_default_size(1, 1)
+
+    def _on_close_request(self, _window) -> bool:
+        if self._is_closing:
+            return True
+        if not self.preferences.get_boolean("emulator-confirm-close"):
+            self.request_shutdown()
+            return True
+        if self.close_dialog is not None:
+            return True
+        dialog = self.close_dialog = Adw.AlertDialog(
+            heading=_("Close Emulator Window?"),
+            body=_("Open Android apps in this instance will close."),
+        )
+        skip = Gtk.CheckButton(label=_("Do not ask again"))
+        dialog.set_extra_child(skip)
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("close", _("Close"))
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.set_response_appearance("close", Adw.ResponseAppearance.DESTRUCTIVE)
+
+        def respond(_dialog, response: str) -> None:
+            self.close_dialog = None
+            if response == "close":
+                if skip.get_active():
+                    self.preferences.set_boolean("emulator-confirm-close", False)
+                self.request_shutdown()
+
+        dialog.connect("response", respond)
+        dialog.present(self)
+        return True
+
+    async def _shutdown(self) -> None:
+        self._cancel_pending_resize()
+        self.perf_hud.stop()
+        if self.gamepad:
+            self.gamepad.close()
+        if self.preferences.get_boolean("emulator-remember-size"):
+            self.preferences.set_int(
+                "emulator-window-width", self.mini_width or self.windowed_width
+            )
+        if self.restarting:
+            self.start_restart.cancel()
+            await asyncio.gather(self.start_restart, return_exceptions=True)
+        if self.resolution_refresh:
+            self.resolution_refresh.cancel()
+        if self.startup:
+            self.startup.cancel()
+            await asyncio.gather(self.startup, return_exceptions=True)
+        self.on_clear_widgets(None)
+        try:
+            self.recorder.stop()
+            await self.sync_bridge.stop()
+            await self.tools.finish()
+            await self.cleanup_scrcpy()
+            await self.close_server()
+        finally:
+            try:
+                await self.session.close()
+            except Exception:
+                logger.exception("Failed to close session on %s", self.session.socket)
+            finally:
+                self.viewport.detach()
+                self.session.release_display()
+                self.destroy()

@@ -1,0 +1,203 @@
+diff --git a/tools/actions/container_manager.py b/tools/actions/container_manager.py
+index 6e088bb..c276e10 100644
+--- a/tools/actions/container_manager.py
++++ b/tools/actions/container_manager.py
+@@ -119,7 +119,7 @@ def start(args):
+     _container_manager = DbusContainerManager(mainloop, dbus.SystemBus(), '/ContainerManager', args)
+ 
+     try:
+-        _name = dbus.service.BusName("id.waydro.Container", dbus.SystemBus(), do_not_queue=True)
++        _name = dbus.service.BusName(helpers.ipc.container_bus_name(), dbus.SystemBus(), do_not_queue=True)
+     except dbus.exceptions.NameExistsException:
+         logging.error("Container service is already running")
+         return
+@@ -204,7 +204,7 @@ def do_start(args, session):
+     # Create session-specific LXC config file
+     helpers.lxc.generate_session_lxc_config(args, session)
+     # Backwards compatibility
+-    with open(tools.config.defaults["lxc"] + "/waydroid/config") as f:
++    with open(tools.config.defaults["lxc"] + "/" + helpers.lxc.get_container_name() + "/config") as f:
+         if "config_session" not in f.read():
+             helpers.mount.bind(args, session["waydroid_data"],
+                                tools.config.defaults["data"])
+diff --git a/tools/actions/initializer.py b/tools/actions/initializer.py
+index 0456e59..71c436b 100644
+--- a/tools/actions/initializer.py
++++ b/tools/actions/initializer.py
+@@ -130,7 +130,7 @@ def init(args):
+ 
+     status = "STOPPED"
+     session = None
+-    if os.path.exists(tools.config.defaults["lxc"] + "/waydroid"):
++    if os.path.exists(tools.config.defaults["lxc"] + "/" + helpers.lxc.get_container_name()):
+         status = helpers.lxc.status(args)
+     if status != "STOPPED":
+         if "running_init_in_service" in args:
+diff --git a/tools/actions/session_manager.py b/tools/actions/session_manager.py
+index 4e8426c..ab88c87 100644
+--- a/tools/actions/session_manager.py
++++ b/tools/actions/session_manager.py
+@@ -39,7 +39,7 @@ def service(args, looper):
+ 
+ def start(args, unlocked_cb=None, background=True):
+     try:
+-        _name = dbus.service.BusName("id.waydro.Session", dbus.SessionBus(), do_not_queue=True)
++        _name = dbus.service.BusName(tools.helpers.ipc.session_bus_name(), dbus.SessionBus(), do_not_queue=True)
+     except dbus.exceptions.NameExistsException:
+         logging.error("Session is already running")
+         if unlocked_cb:
+diff --git a/tools/actions/status.py b/tools/actions/status.py
+index 6d5f946..f9956ff 100644
+--- a/tools/actions/status.py
++++ b/tools/actions/status.py
+@@ -13,7 +13,7 @@ def print_status(args):
+ 
+     try:
+         # do not call GetSession() without an owner, that triggers dbus activation
+-        if not dbus.SystemBus().name_has_owner("id.waydro.Container"):
++        if not dbus.SystemBus().name_has_owner(tools.helpers.ipc.container_bus_name()):
+             print("Container service:\tSTOPPED")
+             print_stopped()
+             return
+diff --git a/tools/helpers/ipc.py b/tools/helpers/ipc.py
+index d5f42c0..edbbbce 100644
+--- a/tools/helpers/ipc.py
++++ b/tools/helpers/ipc.py
+@@ -5,8 +5,23 @@
+ import os
+ import dbus
+ 
++def get_slot():
++    return os.environ.get("WAYDROID_AIO_SLOT", "").strip()
++
++def container_bus_name():
++    slot = get_slot()
++    if slot and slot != "0":
++        return "id.waydro.Container.slot" + slot
++    return "id.waydro.Container"
++
++def session_bus_name():
++    slot = get_slot()
++    if slot and slot != "0":
++        return "id.waydro.Session.slot" + slot
++    return "id.waydro.Session"
++
+ def DBusContainerService(object_path="/ContainerManager", intf="id.waydro.ContainerManager"):
+-    return dbus.Interface(dbus.SystemBus().get_object("id.waydro.Container", object_path), intf)
++    return dbus.Interface(dbus.SystemBus().get_object(container_bus_name(), object_path), intf)
+ 
+ def DBusSessionService(object_path="/SessionManager", intf="id.waydro.SessionManager"):
+-    return dbus.Interface(dbus.SessionBus().get_object("id.waydro.Session", object_path), intf)
++    return dbus.Interface(dbus.SessionBus().get_object(session_bus_name(), object_path), intf)
+diff --git a/tools/helpers/lxc.py b/tools/helpers/lxc.py
+index c4340d5..c412af1 100644
+--- a/tools/helpers/lxc.py
++++ b/tools/helpers/lxc.py
+@@ -16,6 +16,12 @@ import tools.helpers.run
+ from contextlib import suppress
+ from pathlib import Path
+ 
++def get_container_name():
++    slot = os.environ.get("WAYDROID_AIO_SLOT", "").strip()
++    if slot:
++        return "waydroid-slot" + slot
++    return "waydroid"
++
+ def get_lxc_version(args):
+     if shutil.which("lxc-info") is not None:
+         command = ["lxc-info", "--version"]
+@@ -141,7 +147,8 @@ def get_apparmor_status(args):
+     return enabled
+ 
+ def set_lxc_config(args):
+-    lxc_path = tools.config.defaults["lxc"] + "/waydroid"
++    container_name = get_container_name()
++    lxc_path = tools.config.defaults["lxc"] + "/" + container_name
+     lxc_ver = get_lxc_version(args)
+     if lxc_ver == 0:
+         raise OSError("LXC is not installed")
+@@ -162,12 +169,15 @@ def set_lxc_config(args):
+     tools.helpers.run.user(args, command)
+     command = ["sh", "-c", "cat {} > \"{}\"".format(' '.join('"{0}"'.format(w) for w in config_snippets), lxc_path + "/config")]
+     tools.helpers.run.user(args, command)
++    with open(lxc_path + "/config", "r") as f:
++        cfg_text = f.read()
+     if tools.config.defaults["work"] != "/var/lib/waydroid":
+-        with open(lxc_path + "/config", "r") as f:
+-            cfg_text = f.read()
+         cfg_text = cfg_text.replace("/var/lib/waydroid", tools.config.defaults["work"])
+-        with open(lxc_path + "/config", "w") as f:
+-            f.write(cfg_text)
++    if container_name != "waydroid":
++        cfg_text = cfg_text.replace("/lxc/waydroid/", "/lxc/" + container_name + "/")
++        cfg_text = cfg_text.replace("lxc.uts.name = waydroid", "lxc.uts.name = " + container_name)
++    with open(lxc_path + "/config", "w") as f:
++        f.write(cfg_text)
+     command = ["sed", "-i", "s/LXCARCH/{}/".format(platform.machine()), lxc_path + "/config"]
+     tools.helpers.run.user(args, command)
+     command = ["cp", "-fpr", seccomp_profile, lxc_path + "/waydroid.seccomp"]
+@@ -215,7 +225,7 @@ def generate_session_lxc_config(args, session):
+     if not make_entry(session["waydroid_data"], "data", options="rbind 0 0"):
+         raise OSError("Failed to bind userdata")
+ 
+-    lxc_path = tools.config.defaults["lxc"] + "/waydroid"
++    lxc_path = tools.config.defaults["lxc"] + "/" + get_container_name()
+     config_nodes_tmp_path = args.work + "/config_session"
+     with open(config_nodes_tmp_path, "w") as f:
+         f.writelines(node + "\n" for node in nodes)
+@@ -384,7 +394,7 @@ def setup_host_perms(args):
+         shutil.copy(filename, tools.config.defaults["host_perms"])
+ 
+ def status(args):
+-    command = ["lxc-info", "-P", tools.config.defaults["lxc"], "-n", "waydroid", "-sH"]
++    command = ["lxc-info", "-P", tools.config.defaults["lxc"], "-n", get_container_name(), "-sH"]
+     try:
+         return tools.helpers.run.user(args, command, output_return=True).strip()
+     except Exception:
+@@ -408,7 +418,7 @@ def start(args):
+     os.makedirs(lxc_mount, exist_ok=True)
+     command = ["lxc-start", "-P", tools.config.defaults["lxc"],
+                "-s", "lxc.rootfs.mount=" + lxc_mount,
+-               "-F", "-n", "waydroid", "--", "/init"]
++               "-F", "-n", get_container_name(), "--", "/init"]
+     tools.helpers.run.user(args, command, output="background")
+     wait_for_running(args)
+     # Workaround lxc-start changing stdout/stderr permissions to 700
+@@ -417,16 +427,16 @@ def start(args):
+ 
+ def stop(args):
+     command = ["lxc-stop", "-P",
+-               tools.config.defaults["lxc"], "-n", "waydroid", "-k"]
++               tools.config.defaults["lxc"], "-n", get_container_name(), "-k"]
+     tools.helpers.run.user(args, command)
+ 
+ def freeze(args):
+-    command = ["lxc-freeze", "-P", tools.config.defaults["lxc"], "-n", "waydroid"]
++    command = ["lxc-freeze", "-P", tools.config.defaults["lxc"], "-n", get_container_name()]
+     tools.helpers.run.user(args, command)
+ 
+ def unfreeze(args):
+     command = ["lxc-unfreeze", "-P",
+-               tools.config.defaults["lxc"], "-n", "waydroid"]
++               tools.config.defaults["lxc"], "-n", get_container_name()]
+     tools.helpers.run.user(args, command)
+ 
+ ANDROID_ENV = {
+@@ -445,7 +455,7 @@ def android_env_attach_options(args):
+     local_env = ANDROID_ENV.copy()
+     # Include CLASSPATH env that was generated by Android
+     command = ["lxc-attach", "-P", tools.config.defaults["lxc"],
+-               "-n", "waydroid", "--clear-env", "--",
++               "-n", get_container_name(), "--clear-env", "--",
+                "/system/bin/cat" ,"/data/system/environ/classpath"]
+     allowed = ["CLASSPATH", "SYSTEMSERVER"]
+     with suppress(Exception):
+@@ -467,7 +477,7 @@ def shell(args):
+         logging.error("WayDroid container is {}".format(state))
+         return
+     command = ["lxc-attach", "-P", tools.config.defaults["lxc"],
+-               "-n", "waydroid", "--clear-env"]
++               "-n", get_container_name(), "--clear-env"]
+     command.extend(android_env_attach_options(args))
+     if args.uid is not None:
+         command.append("--uid="+str(args.uid))

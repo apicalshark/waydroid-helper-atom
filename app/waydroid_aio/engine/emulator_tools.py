@@ -1,0 +1,298 @@
+"""Device actions for the embedded emulator window's Tools menu."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime
+import secrets
+import tempfile
+from gettext import gettext as _
+from pathlib import Path
+
+from gi.repository import Adw, Gio, GLib, Gtk
+
+from waydroid_aio.core.adb_client import AdbClient
+from waydroid_aio.core.host import adb_environment
+from waydroid_aio.core.log import logger
+from waydroid_aio.core.xapk_service import SUPPORTED_EXTENSIONS, install_app_package
+from waydroid_aio.engine.emulator_display import device_command, read_mode
+from waydroid_aio.engine.emulator_location import VirtualLocation
+from waydroid_aio.engine.emulator_preferences import EmulatorPreferences
+
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _write_file_stream(src: Path, dest: Path) -> None:
+    """Stream-copy src into dest via GIO so portal grants work."""
+    out = Gio.File.new_for_path(str(dest)).replace(
+        None, False, Gio.FileCreateFlags.NONE, None
+    )
+    try:
+        with src.open("rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                ok, _written = out.write_all(chunk, None)
+                if not ok:
+                    raise OSError(f"Short write while saving {dest}")
+        out.close(None)
+    except BaseException:
+        cancel = Gio.Cancellable()
+        cancel.cancel()
+        try:
+            out.close(cancel)
+        except GLib.Error:
+            pass
+        raise
+
+
+def _extract_png_payload(raw: bytes) -> bytes:
+    """Scan for the PNG magic header to tolerate leading Android stderr/banner bytes."""
+    offset = raw.find(PNG_MAGIC)
+    if offset < 0:
+        raise RuntimeError(_("Android returned an invalid screenshot."))
+    return raw[offset:]
+
+
+class EmulatorTools:
+    """Device utilities bound to `AdbClient` and `waydroid_aio.core.xapk_service`."""
+
+    def __init__(
+        self,
+        window,
+        *,
+        instance_id: str | None = None,
+        slot: int | None = None,
+    ):
+        self.window = window
+        session = getattr(window, "session", None)
+        resolved_instance_id = (
+            instance_id
+            if instance_id is not None
+            else getattr(session, "instance_id", None)
+        )
+        resolved_slot = (
+            slot if slot is not None else getattr(session, "slot", None)
+        )
+        self.location = VirtualLocation(
+            window.preferences,
+            instance_id=resolved_instance_id,
+            slot=resolved_slot,
+        )
+        self.location_window = None
+        self.record_task = None
+        self.record_pid = None
+        self.record_ready = asyncio.Event()
+
+    @property
+    def serial(self) -> str:
+        return self.window.scrcpy_lifecycle.adb_helper.serial
+
+    @property
+    def adb_client(self) -> AdbClient:
+        return AdbClient(serial=self.serial)
+
+    def pick_file(self, title, pattern, callback, suggested=None):
+        dialog = Gtk.FileDialog(title=title, modal=True)
+        filt = Gtk.FileFilter()
+        patterns = pattern if isinstance(pattern, (tuple, list)) else (pattern,)
+        filt.set_name(", ".join(patterns))
+        for pat in patterns:
+            filt.add_pattern(pat)
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(filt)
+        dialog.set_filters(filters)
+        dialog.set_default_filter(filt)
+
+        def on_done(src, result, *, is_save: bool):
+            try:
+                gfile = (
+                    src.save_finish(result) if is_save else src.open_finish(result)
+                )
+            except GLib.Error as err:
+                if err.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
+                    return
+                logger.warning("File dialog error: %s", err)
+                return
+            if gfile is not None and (path := gfile.get_path()):
+                self.window.run_device_action(lambda: callback(Path(path)))
+
+        if suggested:
+            dialog.set_initial_name(suggested)
+            dialog.save(self.window, None, lambda s, r: on_done(s, r, is_save=True))
+        else:
+            dialog.open(self.window, None, lambda s, r: on_done(s, r, is_save=False))
+
+    def screenshot(self):
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        self.pick_file(
+            _("Screenshot"), "*.png", self._screenshot, f"Waydroid-{stamp}.png"
+        )
+
+    async def _screenshot(self, path: Path):
+        raw = await self.adb_client.device_command("exec-out", "screencap", "-p")
+        data = _extract_png_payload(raw)
+        await asyncio.to_thread(
+            Gio.File.new_for_path(str(path)).replace_contents,
+            data,
+            None,
+            False,
+            Gio.FileCreateFlags.NONE,
+            None,
+        )
+        self.window.show_notification(_("Screenshot saved"))
+
+    def install_apk(self):
+        patterns = [f"*{ext}" for ext in SUPPORTED_EXTENSIONS]
+        self.pick_file(_("Install App Package"), patterns, self._install)
+
+    async def _install(self, path: Path):
+        await install_app_package(self.serial, path)
+        self.window.show_notification(_("Package installed"))
+
+    def toggle_record(self):
+        if self.record_task:
+            self.window.run_device_action(self.stop_recording)
+        else:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            self.pick_file(
+                _("Screen recording"),
+                "*.mp4",
+                self._record,
+                f"Waydroid-{stamp}.mp4",
+            )
+
+    async def _record(self, path: Path):
+        if self.record_task:
+            return
+        self.record_task = asyncio.current_task()
+        self.record_ready.clear()
+        remote = f"/data/local/tmp/aio-{secrets.token_hex(10)}.mp4"
+        proc = None
+        serial = self.serial
+        adb = AdbClient(serial=serial)
+        recorded = False
+        empty_recording = False
+        saved = False
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "adb",
+                "-s",
+                serial,
+                "shell",
+                f"echo $$; exec screenrecord {remote}",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=adb_environment(),
+            )
+            line = await asyncio.wait_for(proc.stdout.readline(), 8)
+            if not line.strip().isdigit():
+                raise RuntimeError(_("Could not start screen recording."))
+            self.record_pid = line.strip().decode()
+            self.record_ready.set()
+            self.window.show_notification(_("Recording started"))
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), 195)
+            if proc.returncode not in (0, 130):
+                raise RuntimeError(
+                    (stderr or stdout).decode(errors="replace").strip()
+                    or _("Recording failed.")
+                )
+            recorded = True
+            cache_root = Path(GLib.get_user_cache_dir()) / "waydroid-aio"
+            cache_root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(
+                prefix="aio-record-", dir=cache_root
+            ) as directory:
+                movie = Path(directory) / "recording.mp4"
+                await adb.device_command("pull", remote, str(movie), timeout=180)
+                if not movie.stat().st_size:
+                    empty_recording = True
+                    raise RuntimeError(_("Android returned an empty recording."))
+                await asyncio.to_thread(_write_file_stream, movie, path)
+                saved = True
+            self.window.show_notification(_("Recording saved"))
+        finally:
+            if proc and proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            try:
+                if saved or empty_recording or not recorded:
+                    try:
+                        await adb.device_command("shell", "rm", "-f", remote)
+                    except Exception:
+                        logger.warning(
+                            "Failed to clean up temporary Android recording %s", remote
+                        )
+                else:
+                    logger.warning(
+                        "Preserving Android recording %s after save failure", remote
+                    )
+            finally:
+                self.record_task = self.record_pid = None
+                self.record_ready.set()
+
+    async def stop_recording(self):
+        task = self.record_task
+        if task is None:
+            return
+        await self.record_ready.wait()
+        if self.record_pid and self.record_task is task:
+            pid, self.record_pid = self.record_pid, None
+            await self.adb_client.device_command("shell", "kill", "-2", pid)
+        await asyncio.shield(task)
+
+    async def finish(self):
+        for cleanup in (self.stop_recording, self.location.detach):
+            try:
+                await cleanup()
+            except Exception:
+                logger.exception("Android tool cleanup failed: %s", cleanup.__name__)
+
+    async def rotate(self):
+        current = (
+            (await self.adb_client.device_command("shell", "wm", "user-rotation"))
+            .decode()
+            .split()
+        )
+        orientation = int(current[-1]) if current and current[-1].isdigit() else 0
+        await self.adb_client.device_command(
+            "shell",
+            "wm",
+            "user-rotation",
+            "lock",
+            str((orientation + 1) % 4),
+        )
+        self.window._queue_resolution_refresh()
+
+    def shared_folders(self, side):
+        handler = getattr(self.window, "open_shared_folders", None)
+        if callable(handler):
+            handler(side)
+        else:
+            self.window.show_notification(_("Shared folders panel is unavailable."))
+
+    async def virtual_location(self):
+        try:
+            if not await self.window.require_extension("mockgps"):
+                return
+            opener = getattr(self.window, "open_virtual_location", None)
+            if callable(opener):
+                opener(self.location)
+            else:
+                self.window.show_notification(_("Virtual location dialog is unavailable."))
+        except Exception as error:
+            logger.warning("Could not open virtual location: %s", error)
+            self.window.show_notification(str(error))
+
+    async def diagnostics(self):
+        mode, release = await asyncio.gather(
+            read_mode(self.serial),
+            device_command(self.serial, "shell", "getprop", "ro.build.version.release"),
+        )
+        info = (
+            f"Android {release.decode().strip()}\n{mode.width} × {mode.height} · {mode.dpi} DPI"
+            f"\nADB {self.serial}\nWayland {self.window.session.socket}"
+        )
+        dialog = EmulatorPreferences(self.window, _("Device diagnostics"), height=240)
+        details = Adw.PreferencesGroup()
+        details.add(Gtk.Label(label=info, selectable=True, wrap=True, xalign=0))
+        dialog.page.add(details)
+        dialog.present()

@@ -1,0 +1,295 @@
+#!/bin/sh
+set -eu
+
+# Waydroid AIO Desktop unified AppRun entrypoint.
+# Supports:
+#   ./Waydroid-AIO.AppImage                         -> Launcher-first InstanceManagerWindow (no pkexec)
+#   ./Waydroid-AIO.AppImage --instance <id> [args]  -> Direct instance boot (single-elevation bridge + EmulatorWindow)
+#   ./Waydroid-AIO.AppImage waydroid <args...>      -> Isolated waydroid CLI passthrough
+#   ./Waydroid-AIO.AppImage xapk <args...>          -> Native APK/APKS/APKM/XAPK installer CLI
+#   ./Waydroid-AIO.AppImage bridge <args...>        -> Privileged host bridge entrypoint (invoked via pkexec)
+
+APPDIR=${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}
+export APPDIR
+export PATH="$APPDIR/bin:$PATH"
+export WAYDROID_AIO_APPDIR="$APPDIR"
+
+_aio_error() {
+    printf 'ERROR: %s\n' "$1" >&2
+    if [ "${WAYDROID_AIO_NO_GUI:-0}" != "1" ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
+        if command -v zenity >/dev/null 2>&1; then
+            zenity --error --title="Waydroid AIO" --text="$1" 2>/dev/null || true
+        fi
+    fi
+}
+
+# Resolve WAYDROID_AIO_HOME:
+#   1. Explicit WAYDROID_AIO_HOME env override
+#   2. Sibling waydroid-aio.portable/ next to $APPIMAGE
+#   3. Default ${XDG_DATA_HOME:-$HOME/.local/share}/waydroid-aio
+resolve_aio_home() {
+    if [ -n "${WAYDROID_AIO_HOME:-}" ]; then
+        printf '%s\n' "$WAYDROID_AIO_HOME"
+        return 0
+    fi
+    if [ -n "${APPIMAGE:-}" ]; then
+        sibling_portable="$(dirname -- "$APPIMAGE")/waydroid-aio.portable"
+        if [ -d "$sibling_portable" ]; then
+            printf '%s\n' "$sibling_portable"
+            return 0
+        fi
+    fi
+    printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/waydroid-aio"
+}
+
+# Retrieve mount options for a path using findmnt, falling back to /proc/mounts.
+_get_mount_options() {
+    target="$1"
+    if command -v findmnt >/dev/null 2>&1; then
+        opts=$(findmnt -n -o OPTIONS -T "$target" 2>/dev/null || true)
+        if [ -n "$opts" ]; then
+            printf '%s\n' "$opts"
+            return 0
+        fi
+    fi
+    if [ -r /proc/mounts ]; then
+        # Best-effort longest-prefix match against /proc/mounts
+        best_len=0
+        best_opts=""
+        while IFS=' ' read -r _dev mnt _fstype mopts _rest; do
+            case "$target" in
+                "$mnt"|"$mnt"/*)
+                    len=${#mnt}
+                    if [ "$len" -ge "$best_len" ]; then
+                        best_len=$len
+                        best_opts=$mopts
+                    fi
+                    ;;
+                *)
+                    if [ "$mnt" = "/" ] && [ "$best_len" -eq 0 ]; then
+                        best_len=1
+                        best_opts=$mopts
+                    fi
+                    ;;
+            esac
+        done < /proc/mounts
+        printf '%s\n' "$best_opts"
+        return 0
+    fi
+    printf '\n'
+}
+
+# Verify that the Instance Root resides on a POSIX-compliant Linux filesystem
+# without noexec/nodev mount flags.
+check_posix_fs() {
+    target="$1"
+    fs_type=$(stat -f -c '%T' "$target" 2>/dev/null || printf 'unknown')
+
+    case "$fs_type" in
+        ext2/ext3|ext4|btrfs|xfs|f2fs|zfs|tmpfs|overlayfs|bcachefs|reiserfs)
+            ;;
+        *)
+            _aio_error "Instance Root is on an unsupported filesystem ($fs_type): $target. Waydroid requires a POSIX Linux filesystem (e.g. ext4, btrfs, xfs)."
+            return 1
+            ;;
+    esac
+
+    mount_opts=$(_get_mount_options "$target")
+    case ",$mount_opts," in
+        *,noexec,*)
+            _aio_error "Instance Root is on a 'noexec' mount ($target). Waydroid containers cannot execute binaries from a noexec filesystem."
+            return 1
+            ;;
+        *,nodev,*)
+            _aio_error "Instance Root is on a 'nodev' mount ($target). Waydroid containers require device nodes on the filesystem."
+            return 1
+            ;;
+    esac
+
+    return 0
+}
+
+# Resolve slot number for an instance from WAYDROID_AIO_SLOT or instances.json (default: 0).
+resolve_instance_slot() {
+    aio_home="$1"
+    inst_id="$2"
+
+    if [ -n "${WAYDROID_AIO_SLOT:-}" ]; then
+        printf '%s\n' "$WAYDROID_AIO_SLOT"
+        return 0
+    fi
+
+    instances_json="$aio_home/instances.json"
+    if [ -r "$instances_json" ]; then
+        py_bin="$APPDIR/bin/python3"
+        if [ ! -x "$py_bin" ]; then
+            py_bin=$(command -v python3 2>/dev/null || true)
+        fi
+        if [ -n "$py_bin" ]; then
+            slot=$("$py_bin" - "$instances_json" "$inst_id" <<'PY' 2>/dev/null || true
+import json, sys
+path, inst_id = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+instances = data.get("instances", data) if isinstance(data, dict) else data
+if isinstance(instances, dict):
+    entry = instances.get(inst_id)
+    if isinstance(entry, dict) and "slot" in entry:
+        print(int(entry["slot"]))
+elif isinstance(instances, list):
+    for entry in instances:
+        if isinstance(entry, dict) and entry.get("id") == inst_id and "slot" in entry:
+            print(int(entry["slot"]))
+            break
+PY
+)
+            if [ -n "$slot" ]; then
+                printf '%s\n' "$slot"
+                return 0
+            fi
+        fi
+    fi
+
+    printf '0\n'
+}
+
+check_kernel_binder() {
+    if [ -e /dev/binderfs/binder-control ] || [ -e /dev/binder ] || grep -qw binder /proc/filesystems 2>/dev/null; then
+        return 0
+    fi
+    _aio_error "Linux kernel binder support (rust_binder or binder_linux) was not detected. Please load a binder-enabled kernel module before starting an Android Instance."
+    return 1
+}
+
+_elevate_bridge() {
+    if command -v pkexec >/dev/null 2>&1; then
+        pkexec "$@"
+    elif [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    elif [ -t 0 ] && command -v doas >/dev/null 2>&1; then
+        doas "$@"
+    else
+        _aio_error "Privilege elevation requires pkexec (or sudo/doas in a terminal)."
+        return 1
+    fi
+}
+
+# Allow unit tests to source helper functions without executing main().
+if [ "${WAYDROID_AIO_SOURCE_ONLY:-0}" = "1" ]; then
+    return 0
+fi
+
+# 1. Privileged bridge subcommand (explicitly allowed to run as root via pkexec).
+if [ "${1:-}" = "bridge" ]; then
+    shift
+    exec "$APPDIR/bin/waydroid-aio-bridge" "$@"
+fi
+
+# 2. Prevent running the full desktop AppImage directly as root.
+if [ "$(id -u)" = "0" ]; then
+    _aio_error "Do not run Waydroid AIO directly as root. Run as your normal desktop user; privilege elevation will be requested automatically when booting an instance."
+    exit 1
+fi
+
+# 3. Resolve Instance Root and enforce POSIX/non-noexec FS guard.
+AIO_HOME=$(resolve_aio_home)
+export WAYDROID_AIO_HOME="$AIO_HOME"
+export WAYDROID_AIO_IMAGE_POOL="$AIO_HOME/images"
+mkdir -p "$AIO_HOME/images" "$AIO_HOME/instances" "$AIO_HOME/cache"
+
+if ! check_posix_fs "$AIO_HOME"; then
+    exit 1
+fi
+
+# 4. Direct CLI subcommands (no pkexec, no GUI).
+case "${1:-}" in
+    waydroid)
+        shift
+        INSTANCE_ID="${WAYDROID_AIO_INSTANCE:-default}"
+        INSTANCE_SLOT=$(resolve_instance_slot "$AIO_HOME" "$INSTANCE_ID")
+        export WAYDROID_AIO_INSTANCE="$INSTANCE_ID"
+        export WAYDROID_AIO_INSTANCE_DIR="$AIO_HOME/instances/$INSTANCE_ID"
+        export WAYDROID_AIO_SLOT="$INSTANCE_SLOT"
+        export WAYDROID_AIO_RUNTIME_DIR="/run/waydroid-aio/slot-$INSTANCE_SLOT"
+        exec "$APPDIR/bin/python3" "$APPDIR/bin/waydroid" "$@"
+        ;;
+    xapk)
+        shift
+        exec "$APPDIR/bin/python3" "$APPDIR/bin/waydroid-aio-xapk" "$@"
+        ;;
+esac
+
+# 5. Detect direct instance boot (`--instance <id>`) vs Launcher-first mode.
+DIRECT_INSTANCE=""
+EXPLICIT_SLOT=""
+
+if [ "${1:-}" = "--instance" ]; then
+    if [ -z "${2:-}" ]; then
+        _aio_error "Option --instance requires an instance ID."
+        exit 1
+    fi
+    DIRECT_INSTANCE="$2"
+    shift 2
+    if [ "${1:-}" = "--slot" ]; then
+        if [ -z "${2:-}" ]; then
+            _aio_error "Option --slot requires a numeric slot."
+            exit 1
+        fi
+        EXPLICIT_SLOT="$2"
+        shift 2
+    fi
+fi
+
+if [ -z "$DIRECT_INSTANCE" ]; then
+    # Launcher-first InstanceManagerWindow: skip pkexec until an instance is booted.
+    INSTANCE_ID="${WAYDROID_AIO_INSTANCE:-default}"
+    INSTANCE_SLOT=$(resolve_instance_slot "$AIO_HOME" "$INSTANCE_ID")
+    export WAYDROID_AIO_INSTANCE="$INSTANCE_ID"
+    export WAYDROID_AIO_INSTANCE_DIR="$AIO_HOME/instances/$INSTANCE_ID"
+    export WAYDROID_AIO_SLOT="$INSTANCE_SLOT"
+    export WAYDROID_AIO_RUNTIME_DIR="/run/waydroid-aio/slot-$INSTANCE_SLOT"
+    exec "$APPDIR/bin/waydroid-aio" "$@"
+fi
+
+# 6. Direct instance boot: configure env vars, check binder, run single-elevation bridge if needed.
+INSTANCE_ID="$DIRECT_INSTANCE"
+if [ -n "$EXPLICIT_SLOT" ]; then
+    INSTANCE_SLOT="$EXPLICIT_SLOT"
+else
+    INSTANCE_SLOT=$(resolve_instance_slot "$AIO_HOME" "$INSTANCE_ID")
+fi
+
+export WAYDROID_AIO_INSTANCE="$INSTANCE_ID"
+export WAYDROID_AIO_INSTANCE_DIR="$AIO_HOME/instances/$INSTANCE_ID"
+export WAYDROID_AIO_SLOT="$INSTANCE_SLOT"
+export WAYDROID_AIO_RUNTIME_DIR="/run/waydroid-aio/slot-$INSTANCE_SLOT"
+mkdir -p "$WAYDROID_AIO_INSTANCE_DIR"
+
+if ! check_kernel_binder; then
+    exit 1
+fi
+
+needs_bridge=0
+dbus_src="$APPDIR/share/dbus-1/system.d/id.waydro.Container.conf"
+dbus_dst="/etc/dbus-1/system.d/id.waydro.Container.conf"
+
+if [ -f "$dbus_src" ] && ! cmp -s "$dbus_src" "$dbus_dst" 2>/dev/null; then
+    needs_bridge=1
+elif ! "$APPDIR/bin/python3" "$APPDIR/bin/waydroid" status 2>/dev/null | grep -q "Container service:[[:space:]]*RUNNING"; then
+    needs_bridge=1
+elif [ ! -f "$WAYDROID_AIO_INSTANCE_DIR/run/container.appdir" ] \
+    || [ "$(cat "$WAYDROID_AIO_INSTANCE_DIR/run/container.appdir" 2>/dev/null || true)" != "$APPDIR" ]; then
+    needs_bridge=1
+fi
+
+if [ "$needs_bridge" = "1" ]; then
+    _elevate_bridge "$APPDIR/bin/waydroid-aio-bridge" ensure-instance \
+        --appdir "$APPDIR" \
+        --aio-home "$AIO_HOME" \
+        --instance "$INSTANCE_ID" \
+        --slot "$INSTANCE_SLOT" \
+        --uid "$(id -u)" \
+        --gid "$(id -g)"
+fi
+
+exec "$APPDIR/bin/waydroid-aio" --instance "$INSTANCE_ID" --slot "$INSTANCE_SLOT" "$@"
