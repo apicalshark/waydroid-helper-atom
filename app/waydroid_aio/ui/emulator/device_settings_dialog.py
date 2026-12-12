@@ -3,19 +3,49 @@
 from __future__ import annotations
 
 from gettext import gettext as _
+import os
 
 from gi.repository import Adw, Gtk
 
 from waydroid_aio.engine.emulator_display import DisplaySettingsPage
 
 
-def performance_page(settings) -> Adw.PreferencesPage:
+def performance_page(settings) -> Gtk.Widget:
+    banner = Adw.Banner(
+        title=_(
+            "Close and reopen the Emulator Window to apply renderer or presentation mode changes."
+        ),
+        revealed=False,
+    )
     page = Adw.PreferencesPage()
+    toolbar = Adw.ToolbarView()
+    toolbar.add_top_bar(banner)
+    toolbar.set_content(page)
+
+    active_renderer = (
+        os.environ.get("WAYDROID_AIO_ACTIVE_RENDERER")
+        or os.environ.get("GSK_RENDERER")
+        or "auto"
+    ).strip().lower()
+    active_present = (
+        os.environ.get("WAYDROID_AIO_ACTIVE_PRESENT_MODE")
+        or os.environ.get("MESA_VK_WSI_PRESENT_MODE")
+        or "auto"
+    ).strip().lower()
+
+    def _update_restart_banner() -> None:
+        pending_renderer = (settings.get_string("emulator-window-renderer") or "auto").strip().lower()
+        pending_present = (settings.get_string("emulator-present-mode") or "auto").strip().lower()
+        banner.set_revealed(
+            pending_renderer != active_renderer or pending_present != active_present
+        )
+
     group = Adw.PreferencesGroup(
         title=_("Graphics & Compositor"),
         description=_(
             "Casilda embeds Android inside GTK4 and hands DMA-BUF frames to your Wayland compositor. "
-            "Renderer and presentation mode take effect the next time you open the Emulator Window."
+            "Direct DMA-BUF Offload applies immediately; renderer and presentation mode take effect "
+            "the next time you open the Emulator Window."
         ),
     )
     page.add(group)
@@ -30,12 +60,14 @@ def performance_page(settings) -> Adw.PreferencesPage:
     renderer_row.set_selected(
         renderer_values.index(current_renderer) if current_renderer in renderer_values else 0
     )
-    renderer_row.connect(
-        "notify::selected",
-        lambda combo, _: settings.set_string(
+
+    def _on_renderer_selected(combo, _pspec) -> None:
+        settings.set_string(
             "emulator-window-renderer", renderer_values[combo.get_selected()]
-        ),
-    )
+        )
+        _update_restart_banner()
+
+    renderer_row.connect("notify::selected", _on_renderer_selected)
     group.add(renderer_row)
 
     present_values = ("auto", "mailbox", "fifo", "immediate")
@@ -57,12 +89,14 @@ def performance_page(settings) -> Adw.PreferencesPage:
     present_row.set_selected(
         present_values.index(current_present) if current_present in present_values else 0
     )
-    present_row.connect(
-        "notify::selected",
-        lambda combo, _: settings.set_string(
+
+    def _on_present_selected(combo, _pspec) -> None:
+        settings.set_string(
             "emulator-present-mode", present_values[combo.get_selected()]
-        ),
-    )
+        )
+        _update_restart_banner()
+
+    present_row.connect("notify::selected", _on_present_selected)
     group.add(present_row)
 
     offload_row = Adw.SwitchRow(
@@ -77,7 +111,8 @@ def performance_page(settings) -> Adw.PreferencesPage:
         lambda sw, _: settings.set_boolean("emulator-graphics-offload", sw.get_active()),
     )
     group.add(offload_row)
-    return page
+    _update_restart_banner()
+    return toolbar
 
 
 class DeviceSettingsDialog(Adw.Dialog):

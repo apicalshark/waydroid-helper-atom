@@ -28,6 +28,7 @@ class BridgeClient:
         self.aio_home: Path = (aio_home or resolve_aio_home()).expanduser().resolve()
         self.socket_path: Path = socket_path or self.default_socket_path()
         self._session_proc: asyncio.subprocess.Process | None = None
+        self._session_lock: asyncio.Lock | None = None
 
     @staticmethod
     def default_socket_path() -> Path:
@@ -202,6 +203,27 @@ class BridgeClient:
             await asyncio.sleep(0.15)
         return False
 
+    async def _ensure_session(self) -> bool:
+        """Lazily (re)start the root session bridge, serialising concurrent callers.
+
+        Raises `SubprocessError` when the user dismissed / was denied the polkit prompt
+        so callers don't immediately re-prompt with a one-shot `pkexec`.
+        """
+        if self._session_lock is None:
+            self._session_lock = asyncio.Lock()
+        async with self._session_lock:
+            if await self.ping_session():
+                return True
+            if await self.start_session():
+                return True
+            proc = self._session_proc
+            if proc is not None and proc.returncode in (126, 127):
+                raise SubprocessError(
+                    proc.returncode,
+                    "Authorization for the Host Bridge was cancelled or denied.",
+                )
+            return False
+
     def stop_session_sync(self) -> None:
         """Best-effort synchronous shutdown of the session bridge on window close."""
         if not self.socket_path.exists():
@@ -214,19 +236,29 @@ class BridgeClient:
         except OSError:
             pass
 
+    async def _session_call(self, argv: list[str]) -> str:
+        resp = await self._rpc(argv[2], argv[3:])
+        rc = int(resp.get("rc", 1))
+        if rc != 0:
+            err = resp.get("stderr") or resp.get("stdout") or "Bridge command failed"
+            raise SubprocessError(rc, err)
+        return str(resp.get("stdout", ""))
+
     async def _run(self, argv: list[str]) -> str:
-        # Prefer the active root session bridge (0 pkexec prompts).
-        if len(argv) >= 3 and argv[0] == "pkexec" and self.socket_path.exists():
-            try:
-                resp = await self._rpc(argv[2], argv[3:])
-                if int(resp.get("rc", 1)) != 0:
-                    err = resp.get("stderr") or resp.get("stdout") or "Bridge command failed"
-                    raise SubprocessError(int(resp.get("rc", 1)), err)
-                return str(resp.get("stdout", ""))
-            except SubprocessError:
-                raise
-            except (OSError, ConnectionError, asyncio.TimeoutError):
-                pass
+        # Prefer the root session bridge (0 pkexec prompts). If it is not running
+        # (startup prompt dismissed, crashed, ...), start it once now so later
+        # operations reuse it instead of prompting for every command.
+        if len(argv) >= 3 and argv[0] == "pkexec":
+            if self.socket_path.exists():
+                try:
+                    return await self._session_call(argv)
+                except (OSError, ConnectionError, asyncio.TimeoutError):
+                    pass  # stale socket / dead session -> restart below
+            if await self._ensure_session():
+                try:
+                    return await self._session_call(argv)
+                except (OSError, ConnectionError, asyncio.TimeoutError):
+                    pass
 
         proc = await asyncio.create_subprocess_exec(
             *argv,

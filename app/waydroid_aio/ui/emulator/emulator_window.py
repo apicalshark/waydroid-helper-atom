@@ -126,7 +126,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         )
         self.preferences.connect(
             "changed::emulator-graphics-offload",
-            lambda s, k: self.viewport.set_offload_enabled(s.get_boolean(k)),
+            self._on_offload_setting_changed,
         )
         self.restarting = False
         self.restart_dialog = None
@@ -775,6 +775,11 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             width, self.mini_width = self.mini_width, None
             self._set_width(width)
 
+    def _on_offload_setting_changed(self, settings: Gio.Settings, key: str) -> None:
+        self.viewport.set_offload_enabled(settings.get_boolean(key))
+        if hasattr(self, "perf_hud") and self.perf_hud is not None:
+            self.perf_hud.refresh_graphics_state()
+
     def toggle_perf_hud(self) -> None:
         next_mode = self.perf_hud.cycle_mode()
         self.show_notification(
@@ -917,10 +922,19 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         dialog.present(self)
 
     def open_instance_manager(self) -> None:
+        from waydroid_aio.entrypoint import clean_owned_graphics_env
+
         launcher_bin = bundled_tool_path("waydroid-aio")
         argv = [launcher_bin] if launcher_bin else [sys.executable, sys.argv[0]]
         try:
             launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
+            clean_env = clean_owned_graphics_env()
+            for key in ("GSK_RENDERER", "MESA_VK_WSI_PRESENT_MODE", "vblank_mode",
+                        "WAYDROID_AIO_OWNED_GRAPHICS_ENV",
+                        "WAYDROID_AIO_ACTIVE_RENDERER",
+                        "WAYDROID_AIO_ACTIVE_PRESENT_MODE"):
+                if key not in clean_env:
+                    launcher.unsetenv(key)
             launcher.spawnv(argv)
         except Exception as exc:
             logger.exception("Failed launching Instance Manager")
@@ -1062,6 +1076,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 geometry.width - 24, (geometry.height - 100) * map_w // map_h
             )
         self.toolbar.set_compact(min(width, max_width) < 560)
+        self.toolbar.fit_menubar(max(360, min(round(width), max_width)))
         min_width = max(
             360, self.toolbar.widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
         )

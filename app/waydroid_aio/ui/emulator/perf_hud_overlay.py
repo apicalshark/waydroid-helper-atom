@@ -50,8 +50,7 @@ class PerfHudOverlay(Gtk.Box):
 
         self._viewport = viewport
         self._collector = PerfMetricsCollector(slot=slot)
-        offload_tag = "Offload" if bool(getattr(viewport, "can_offload", False)) else "Composited"
-        self._gpu_text = f"{self._collector.detect_gpu_driver()} · {offload_tag}"
+        self._gpu_text = self._format_graphics_label()
 
         self._frame_count: int = 0
         self._fps_window_start: float = time.monotonic()
@@ -94,7 +93,67 @@ class PerfHudOverlay(Gtk.Box):
 
         self._mode: HudMode = initial_mode
         self.set_mode(initial_mode)
+        self.connect("map", lambda *_: self.refresh_graphics_state())
         self.start()
+
+    @staticmethod
+    def _format_renderer_name(widget: Gtk.Widget | None) -> str | None:
+        if widget is not None and hasattr(widget, "get_root"):
+            root = widget.get_root()
+            if root is not None and hasattr(root, "get_renderer"):
+                renderer = root.get_renderer()
+                if renderer is not None:
+                    gtype_name = renderer.__gtype__.name.lower()
+                    if "vulkan" in gtype_name:
+                        return "Vulkan"
+                    if "gl" in gtype_name:
+                        return "OpenGL"
+                    if "cairo" in gtype_name:
+                        return "Cairo"
+        env_renderer = (
+            os.environ.get("GSK_RENDERER")
+            or os.environ.get("WAYDROID_AIO_ACTIVE_RENDERER")
+            or ""
+        ).strip().lower()
+        if env_renderer == "vulkan":
+            return "Vulkan"
+        if env_renderer in ("gl", "ngl", "opengl"):
+            return "OpenGL"
+        if env_renderer == "cairo":
+            return "Cairo"
+        return None
+
+    @staticmethod
+    def _format_present_mode() -> str:
+        present = (
+            os.environ.get("MESA_VK_WSI_PRESENT_MODE")
+            or os.environ.get("WAYDROID_AIO_ACTIVE_PRESENT_MODE")
+            or "auto"
+        ).strip().lower()
+        labels = {
+            "mailbox": "Mailbox",
+            "fifo": "VSync",
+            "immediate": "No VSync",
+            "auto": "Auto",
+        }
+        return labels.get(present, present.capitalize())
+
+    def _format_graphics_label(self) -> str:
+        parts = [self._collector.detect_gpu_driver()]
+        renderer = self._format_renderer_name(self._viewport or self)
+        if renderer:
+            parts.append(renderer)
+        parts.append(self._format_present_mode())
+        if self._viewport is not None and hasattr(self._viewport, "offload_enabled"):
+            offload_active = bool(self._viewport.offload_enabled)
+        else:
+            offload_active = bool(getattr(self._viewport, "can_offload", False))
+        parts.append("Offload" if offload_active else "Composited")
+        return " · ".join(parts)
+
+    def refresh_graphics_state(self) -> None:
+        self._gpu_text = self._format_graphics_label()
+        self._gpu_label.set_label(self._gpu_text)
 
     def start(self) -> None:
         if self._viewport is not None and not self._tick_id:

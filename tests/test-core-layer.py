@@ -444,7 +444,16 @@ def test_bridge_client_run_uses_host_env_and_cleans_up_on_cancel(tmp_path, monke
             return self.returncode
 
     async def scenario():
-        client = BridgeClient(appdir=fake_appdir, aio_home=tmp_path / "aio")
+        client = BridgeClient(
+            appdir=fake_appdir,
+            aio_home=tmp_path / "aio",
+            socket_path=tmp_path / "no-session.sock",
+        )
+
+        async def no_session() -> bool:
+            return False
+
+        client._ensure_session = no_session  # type: ignore[method-assign]
 
         async def fake_exec_ok(*_argv, **kwargs):
             captured_env.update(kwargs.get("env") or {})
@@ -469,6 +478,70 @@ def test_bridge_client_run_uses_host_env_and_cleans_up_on_cancel(tmp_path, monke
         assert waited is True
 
     asyncio.run(scenario())
+
+
+def test_bridge_client_restarts_session_instead_of_one_shot_pkexec(tmp_path, monkeypatch):
+    """A missing session bridge is (re)started once and reused, not replaced by per-call pkexec."""
+    from waydroid_aio.core.bridge_client import BridgeClient
+
+    client = BridgeClient(appdir=tmp_path, aio_home=tmp_path / "aio", socket_path=tmp_path / "b.sock")
+    state = {"alive": False, "starts": 0, "rpcs": []}
+
+    async def fake_ping() -> bool:
+        return state["alive"]
+
+    async def fake_start(parent_pid=None) -> bool:
+        state["starts"] += 1
+        state["alive"] = True
+        return True
+
+    async def fake_rpc(subcmd, args=None, *, timeout=300.0):
+        state["rpcs"].append(subcmd)
+        return {"rc": 0, "stdout": "ok", "stderr": ""}
+
+    async def forbidden_exec(*_a, **_k):
+        raise AssertionError("one-shot pkexec must not be used while a session can be started")
+
+    monkeypatch.setattr(client, "ping_session", fake_ping)
+    monkeypatch.setattr(client, "start_session", fake_start)
+    monkeypatch.setattr(client, "_rpc", fake_rpc)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_exec)
+
+    async def scenario():
+        assert await client._run(["pkexec", "bridge", "stop-all"]) == "ok"
+        assert await client._run(["pkexec", "bridge", "stop-all"]) == "ok"
+
+    asyncio.run(scenario())
+    assert state["starts"] == 1
+    assert state["rpcs"] == ["stop-all", "stop-all"]
+
+
+def test_bridge_client_dismissed_prompt_does_not_reprompt(tmp_path, monkeypatch):
+    """If the session polkit prompt is dismissed (rc 126), fail instead of prompting again."""
+    from waydroid_aio.core.bridge_client import BridgeClient
+    from waydroid_aio.core.subprocess_manager import SubprocessError
+
+    client = BridgeClient(appdir=tmp_path, aio_home=tmp_path / "aio", socket_path=tmp_path / "b.sock")
+
+    class DeadProc:
+        returncode = 126
+
+    async def fake_ping() -> bool:
+        return False
+
+    async def fake_start(parent_pid=None) -> bool:
+        client._session_proc = DeadProc()  # type: ignore[assignment]
+        return False
+
+    async def forbidden_exec(*_a, **_k):
+        raise AssertionError("must not re-prompt with one-shot pkexec after dismissal")
+
+    monkeypatch.setattr(client, "ping_session", fake_ping)
+    monkeypatch.setattr(client, "start_session", fake_start)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", forbidden_exec)
+
+    with pytest.raises(SubprocessError):
+        asyncio.run(client._run(["pkexec", "bridge", "stop-all"]))
 
 
 def test_media_service_push_quotes_special_chars(tmp_path):

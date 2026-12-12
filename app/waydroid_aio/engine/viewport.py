@@ -16,6 +16,7 @@ class EmulatorViewport(Gtk.Widget):
             hasattr(Gtk, "GraphicsOffload")
             and self.get_display().__gtype__.name == "GdkWaylandDisplay"
         )
+        self.offload_enabled = self.can_offload
         self.compositor = (
             Gtk.GraphicsOffload.new(compositor)
             if self.can_offload
@@ -30,10 +31,11 @@ class EmulatorViewport(Gtk.Widget):
         canvas.set_parent(self)
 
     def set_offload_enabled(self, enabled: bool) -> None:
+        self.offload_enabled = bool(enabled) and self.can_offload
         if self.can_offload and hasattr(self.compositor, "set_enabled"):
             self.compositor.set_enabled(
                 Gtk.GraphicsOffloadEnabled.ENABLED
-                if enabled
+                if self.offload_enabled
                 else Gtk.GraphicsOffloadEnabled.DISABLED
             )
 

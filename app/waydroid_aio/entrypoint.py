@@ -138,16 +138,39 @@ def apply_emulator_graphics_env() -> None:
         if source is None or source.lookup(APP_ID, True) is None:
             return
         settings = Gio.Settings.new(APP_ID)
-        renderer = settings.get_string("emulator-window-renderer")
-        if renderer and renderer != "auto":
-            os.environ.setdefault("GSK_RENDERER", renderer)
-        present = settings.get_string("emulator-present-mode")
-        if present in ("mailbox", "fifo", "immediate"):
-            os.environ.setdefault("MESA_VK_WSI_PRESENT_MODE", present)
-        if present == "immediate":
-            os.environ.setdefault("vblank_mode", "0")
+        renderer = settings.get_string("emulator-window-renderer") or "auto"
+        present = settings.get_string("emulator-present-mode") or "auto"
+
+        owned: list[str] = []
+        if renderer != "auto" and "GSK_RENDERER" not in os.environ:
+            os.environ["GSK_RENDERER"] = renderer
+            owned.append("GSK_RENDERER")
+        if present in ("mailbox", "fifo", "immediate") and "MESA_VK_WSI_PRESENT_MODE" not in os.environ:
+            os.environ["MESA_VK_WSI_PRESENT_MODE"] = present
+            owned.append("MESA_VK_WSI_PRESENT_MODE")
+        if present == "immediate" and "vblank_mode" not in os.environ:
+            os.environ["vblank_mode"] = "0"
+            owned.append("vblank_mode")
+
+        os.environ["WAYDROID_AIO_ACTIVE_RENDERER"] = os.environ.get("GSK_RENDERER") or renderer
+        os.environ["WAYDROID_AIO_ACTIVE_PRESENT_MODE"] = (
+            os.environ.get("MESA_VK_WSI_PRESENT_MODE") or present
+        )
+        if owned:
+            os.environ["WAYDROID_AIO_OWNED_GRAPHICS_ENV"] = ",".join(owned)
     except Exception as exc:
         logger.debug("Could not apply graphics preferences: %s", exc)
+
+
+def clean_owned_graphics_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of `env` stripped of emulator-scoped graphics overrides we set."""
+    cleaned = dict(os.environ if env is None else env)
+    owned_raw = cleaned.pop("WAYDROID_AIO_OWNED_GRAPHICS_ENV", "")
+    for key in (k.strip() for k in owned_raw.split(",") if k.strip()):
+        cleaned.pop(key, None)
+    cleaned.pop("WAYDROID_AIO_ACTIVE_RENDERER", None)
+    cleaned.pop("WAYDROID_AIO_ACTIVE_PRESENT_MODE", None)
+    return cleaned
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -197,10 +197,21 @@ class EmulatorToolbar:
         self.editor.compact(compact)
         if self.tabs.compact == compact:
             return
-        self.menubar_box.set_visible(not compact)
+        # Compact mode drops secondary chrome first; the File / Edit / View / Tools
+        # menubar is kept and only hidden by `fit_menubar` when it truly can't fit.
         self.nav_box.set_visible(not compact)
         self.fullscreen_button.set_visible(not compact)
         self.tabs.set_compact(compact)
+
+    def fit_menubar(self, available_width: int) -> None:
+        """Show the menubar unless the toolbar would exceed `available_width`.
+
+        Every menubar action stays reachable from the Emulator Menu when hidden.
+        """
+        self.menubar_box.set_visible(True)
+        needed = self.widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
+        if needed > available_width:
+            self.menubar_box.set_visible(False)
 
     async def _read_volume(self) -> None:
         data = await device_command(

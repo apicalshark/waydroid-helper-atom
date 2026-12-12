@@ -111,3 +111,54 @@ def test_packaging_bundles_manette_typelib_and_hidapi():
     script = (REPO / "packaging" / "make-aio-appimage.sh").read_text(encoding="utf-8")
     assert "Manette-0.2.typelib" in script
     assert "libhidapi-hidraw.so*" in script
+
+
+def test_clean_owned_graphics_env_strips_only_owned_keys():
+    from waydroid_aio.entrypoint import clean_owned_graphics_env
+
+    env = {
+        "GSK_RENDERER": "vulkan",
+        "MESA_VK_WSI_PRESENT_MODE": "immediate",
+        "vblank_mode": "0",
+        "WAYDROID_AIO_ACTIVE_RENDERER": "vulkan",
+        "WAYDROID_AIO_ACTIVE_PRESENT_MODE": "immediate",
+        "WAYDROID_AIO_OWNED_GRAPHICS_ENV": "MESA_VK_WSI_PRESENT_MODE,vblank_mode",
+        "USER_CUSTOM": "keep",
+    }
+    cleaned = clean_owned_graphics_env(env)
+    # GSK_RENDERER was not in owned list (user-provided), so it is preserved.
+    assert cleaned["GSK_RENDERER"] == "vulkan"
+    assert cleaned["USER_CUSTOM"] == "keep"
+    assert "MESA_VK_WSI_PRESENT_MODE" not in cleaned
+    assert "vblank_mode" not in cleaned
+    assert "WAYDROID_AIO_OWNED_GRAPHICS_ENV" not in cleaned
+    assert "WAYDROID_AIO_ACTIVE_RENDERER" not in cleaned
+    assert "WAYDROID_AIO_ACTIVE_PRESENT_MODE" not in cleaned
+
+
+def test_perf_hud_graphics_label_reflects_live_offload_and_present_mode(monkeypatch):
+    from types import SimpleNamespace
+    from waydroid_aio.ui.emulator.perf_hud_overlay import PerfHudOverlay
+
+    monkeypatch.setenv("GSK_RENDERER", "vulkan")
+    monkeypatch.setenv("MESA_VK_WSI_PRESENT_MODE", "immediate")
+
+    fake_viewport = SimpleNamespace(can_offload=True, offload_enabled=True)
+    fake_hud = SimpleNamespace(
+        _viewport=fake_viewport,
+        _collector=SimpleNamespace(detect_gpu_driver=lambda: "AMD RADV (renderD128)"),
+        _format_renderer_name=PerfHudOverlay._format_renderer_name,
+        _format_present_mode=PerfHudOverlay._format_present_mode,
+    )
+
+    label_on = PerfHudOverlay._format_graphics_label(fake_hud)
+    assert label_on == "AMD RADV (renderD128) · Vulkan · No VSync · Offload"
+
+    fake_viewport.offload_enabled = False
+    label_off = PerfHudOverlay._format_graphics_label(fake_hud)
+    assert label_off == "AMD RADV (renderD128) · Vulkan · No VSync · Composited"
+
+    monkeypatch.setenv("MESA_VK_WSI_PRESENT_MODE", "fifo")
+    monkeypatch.setenv("GSK_RENDERER", "gl")
+    label_fifo = PerfHudOverlay._format_graphics_label(fake_hud)
+    assert label_fifo == "AMD RADV (renderD128) · OpenGL · VSync · Composited"
