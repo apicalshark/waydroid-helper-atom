@@ -10,8 +10,12 @@ from pathlib import Path
 from gi.repository import Adw, Gio, GLib, Gtk
 
 from waydroid_aio.core.host import aio_shared_dir
-from waydroid_aio.core.log import logger
 from waydroid_aio.core.media_service import MediaService
+from waydroid_aio.core.transfer_coordinator import (
+    TransferCoordinator,
+    TransferTask,
+    build_breadcrumbs,
+)
 
 ANDROID_LOCATIONS: list[tuple[str, str, str]] = [
     ("pictures", _("Android Pictures"), "/sdcard/Pictures"),
@@ -28,49 +32,40 @@ class MediaManagerDialog(Adw.Dialog):
         parent: Gtk.Window,
         *,
         serial: str,
+        instance_name: str | None = None,
         local_media_dir: Path | None = None,
         notify: Callable[[str], None] | None = None,
+        coordinator: TransferCoordinator | None = None,
     ) -> None:
+        display_target = instance_name or serial
         super().__init__(
-            title=_("Media Manager — {serial}").format(serial=serial),
+            title=_("Media Manager — {target}").format(target=display_target),
             content_width=760,
-            content_height=500,
+            content_height=520,
         )
         self._parent = parent
         self.serial = serial
+        self.instance_name = display_target
         self.service = MediaService(serial)
         self._notify = notify
+        self.coordinator = coordinator or TransferCoordinator(lambda: self.serial)
         self.local_media_dir = local_media_dir or aio_shared_dir()
         self.local_media_dir.mkdir(parents=True, exist_ok=True)
         self._current_key: str = "pictures"
+        self._current_root: str | None = "/sdcard/Pictures"
         self._current_remote: str | None = "/sdcard/Pictures"
         self._refresh_gen: int = 0
+        self._banner_task_id: str | None = None
+        self._banner_mode: str = "none"
 
         self.toast_overlay = Adw.ToastOverlay()
-        tv = Adw.ToolbarView()
+        split = Adw.NavigationSplitView(min_sidebar_width=190, max_sidebar_width=260)
 
-        header = Adw.HeaderBar()
-        import_btn = Gtk.Button(label=_("Import to Android"))
-        import_btn.add_css_class("suggested-action")
-        import_btn.connect("clicked", lambda *_: self._pick_import_file())
-        header.pack_start(import_btn)
-
-        open_host_btn = Gtk.Button(
-            icon_name="folder-open-symbolic",
-            tooltip_text=_("Open Host Shared Folder"),
-        )
-        open_host_btn.connect("clicked", lambda *_: self._open_host_shared_folder())
-        header.pack_end(open_host_btn)
-
-        refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh"))
-        refresh_btn.connect("clicked", lambda *_: asyncio.create_task(self.refresh()))
-        header.pack_end(refresh_btn)
-        tv.add_top_bar(header)
-
-        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        # Sidebar page
+        sidebar_tv = Adw.ToolbarView()
+        sidebar_tv.add_top_bar(Adw.HeaderBar(show_end_title_buttons=False))
 
         nav_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
-        nav_list.set_size_request(200, -1)
         nav_list.add_css_class("navigation-sidebar")
         self._nav_entries: list[tuple[str, str | None]] = [
             ("local", None),
@@ -94,8 +89,51 @@ class MediaManagerDialog(Adw.Dialog):
             )
             nav_list.append(row)
         nav_list.connect("row-selected", self._on_location_selected)
-        body.append(nav_list)
-        body.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        sidebar_scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+        sidebar_scroll.set_child(nav_list)
+        sidebar_tv.set_content(sidebar_scroll)
+        split.set_sidebar(Adw.NavigationPage.new(sidebar_tv, _("Locations")))
+
+        # Content page
+        tv = Adw.ToolbarView()
+
+        header = Adw.HeaderBar()
+        import_btn = Gtk.Button(label=_("Import to Android"))
+        import_btn.add_css_class("suggested-action")
+        import_btn.connect("clicked", lambda *_: self._pick_import_file())
+        header.pack_start(import_btn)
+
+        open_host_btn = Gtk.Button(
+            icon_name="folder-open-symbolic",
+            tooltip_text=_("Open Host Shared Folder"),
+        )
+        open_host_btn.connect("clicked", lambda *_: self._open_host_shared_folder())
+        header.pack_end(open_host_btn)
+
+        refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh"))
+        refresh_btn.connect("clicked", lambda *_: asyncio.create_task(self.refresh()))
+        header.pack_end(refresh_btn)
+        tv.add_top_bar(header)
+
+        # Persistent Libadwaita transfer progress / retry banner
+        self.transfer_banner = Adw.Banner()
+        self.transfer_banner.set_revealed(False)
+        self.transfer_banner.connect("button-clicked", self._on_banner_action)
+        tv.add_top_bar(self.transfer_banner)
+
+        content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0, hexpand=True)
+
+        # Breadcrumb bar for Android subfolder navigation
+        self.breadcrumb_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=4,
+            margin_top=6,
+            margin_bottom=2,
+            margin_start=12,
+            margin_end=12,
+            visible=False,
+        )
+        content_box.append(self.breadcrumb_box)
 
         self._content_stack = Gtk.Stack(hexpand=True, vexpand=True)
 
@@ -121,13 +159,98 @@ class MediaManagerDialog(Adw.Dialog):
         scrolled.set_child(self.file_list)
         self._content_stack.add_named(scrolled, "list")
 
-        body.append(self._content_stack)
+        content_box.append(self._content_stack)
+        tv.set_content(content_box)
+        split.set_content(Adw.NavigationPage.new(tv, self.instance_name))
 
-        tv.set_content(body)
-        self.toast_overlay.set_child(tv)
+        self.toast_overlay.set_child(split)
         self.set_child(self.toast_overlay)
 
+        self.coordinator.on("changed", self._sync_transfer_banner)
+        self.coordinator.on("completed", self._on_transfer_completed)
+        self.coordinator.on("failed", self._on_transfer_failed)
+        self.connect("closed", self._on_closed)
+
         nav_list.select_row(nav_list.get_row_at_index(1))
+        self._sync_transfer_banner()
+
+    def _on_closed(self, *_args) -> None:
+        self.coordinator.off("changed", self._sync_transfer_banner)
+        self.coordinator.off("completed", self._on_transfer_completed)
+        self.coordinator.off("failed", self._on_transfer_failed)
+
+    def _sync_transfer_banner(self) -> None:
+        active = self.coordinator.active_tasks
+        if active:
+            task = active[0]
+            self._banner_task_id = task.id
+            self._banner_mode = "cancel"
+            suffix = f" (+{len(active) - 1} queued)" if len(active) > 1 else ""
+            self.transfer_banner.set_title(f"{task.label}{suffix}")
+            self.transfer_banner.set_button_label(_("Cancel"))
+            self.transfer_banner.set_revealed(True)
+            return
+        failed = self.coordinator.failed_tasks
+        if failed:
+            task = failed[-1]
+            self._banner_task_id = task.id
+            self._banner_mode = "retry"
+            self.transfer_banner.set_title(
+                _("Failed: {label} — {err}").format(label=task.label, err=task.error)
+            )
+            self.transfer_banner.set_button_label(_("Retry"))
+            self.transfer_banner.set_revealed(True)
+            return
+        self._banner_task_id = None
+        self._banner_mode = "none"
+        self.transfer_banner.set_revealed(False)
+
+    def _on_banner_action(self, *_args) -> None:
+        if not self._banner_task_id:
+            return
+        if self._banner_mode == "cancel":
+            self.coordinator.cancel_task(self._banner_task_id)
+        elif self._banner_mode == "retry":
+            self.coordinator.retry_task(self._banner_task_id)
+
+    def _on_transfer_completed(self, task: TransferTask) -> None:
+        if task.kind == "push":
+            self._toast(
+                _("Imported {src} to {dst}").format(
+                    src=Path(task.source).name, dst=task.destination
+                )
+            )
+            asyncio.create_task(self.refresh())
+        elif task.kind == "pull":
+            self._toast(_("Exported to {path}").format(path=task.destination))
+
+    def _on_transfer_failed(self, task: TransferTask) -> None:
+        self._toast(_("{label} failed: {err}").format(label=task.label, err=task.error))
+
+    def _rebuild_breadcrumbs(self) -> None:
+        while child := self.breadcrumb_box.get_first_child():
+            self.breadcrumb_box.remove(child)
+        if not self._current_root or not self._current_remote:
+            self.breadcrumb_box.set_visible(False)
+            return
+        crumbs = build_breadcrumbs(self._current_root, self._current_remote)
+        self.breadcrumb_box.set_visible(len(crumbs) > 1)
+        for idx, (label, path) in enumerate(crumbs):
+            if idx > 0:
+                sep = Gtk.Label(label="/")
+                sep.add_css_class("dimmed")
+                self.breadcrumb_box.append(sep)
+            btn = Gtk.Button(label=label)
+            btn.add_css_class("flat")
+            if idx == len(crumbs) - 1:
+                btn.set_sensitive(False)
+            else:
+                btn.connect("clicked", lambda _b, p=path: self._navigate_remote(p))
+            self.breadcrumb_box.append(btn)
+
+    def _navigate_remote(self, remote_path: str) -> None:
+        self._current_remote = remote_path
+        asyncio.create_task(self.refresh())
 
     def _toast(self, msg: str) -> None:
         self.toast_overlay.add_toast(Adw.Toast.new(msg))
@@ -143,12 +266,14 @@ class MediaManagerDialog(Adw.Dialog):
             return
         idx = row.get_index()
         if 0 <= idx < len(self._nav_entries):
-            self._current_key, self._current_remote = self._nav_entries[idx]
+            self._current_key, self._current_root = self._nav_entries[idx]
+            self._current_remote = self._current_root
             asyncio.create_task(self.refresh())
 
     async def refresh(self) -> None:
         self._refresh_gen += 1
         gen = self._refresh_gen
+        self._rebuild_breadcrumbs()
         self._content_stack.set_visible_child_name("loading")
 
         if self._current_remote is None:
@@ -198,7 +323,7 @@ class MediaManagerDialog(Adw.Dialog):
 
         remote_dir = self._current_remote
         try:
-            remote_entries = [e for e in await self.service.list_dir(remote_dir) if not e.is_dir]
+            all_entries = await self.service.list_dir(remote_dir)
         except Exception as exc:
             if gen != self._refresh_gen:
                 return
@@ -210,24 +335,44 @@ class MediaManagerDialog(Adw.Dialog):
         if gen != self._refresh_gen:
             return
         self._clear_list()
-        if not remote_entries:
+        if not all_entries:
             self._add_placeholder(_("Folder is empty: {dir}").format(dir=remote_dir))
             self._content_stack.set_visible_child_name("list")
             return
 
-        for entry in remote_entries:
-            size_kb = entry.size // 1024
-            row = Adw.ActionRow(
-                title=GLib.markup_escape_text(entry.name),
-                subtitle=GLib.markup_escape_text(f"{entry.path} · {size_kb} KB"),
-            )
-            pull_btn = Gtk.Button(label=_("Export to Linux"), valign=Gtk.Align.CENTER)
-            pull_btn.connect(
-                "clicked",
-                lambda _b, rf=entry.path: self._pick_export_folder(rf),
-            )
-            row.add_suffix(pull_btn)
-            self.file_list.append(row)
+        # Directories first, then files alphabetically
+        sorted_entries = sorted(all_entries, key=lambda e: (not e.is_dir, e.name.lower()))
+        for entry in sorted_entries:
+            if entry.is_dir:
+                row = Adw.ActionRow(
+                    title=GLib.markup_escape_text(entry.name),
+                    subtitle=GLib.markup_escape_text(entry.path),
+                    activatable=True,
+                )
+                row.add_prefix(Gtk.Image(icon_name="folder-symbolic"))
+                open_btn = Gtk.Button(
+                    icon_name="go-next-symbolic",
+                    tooltip_text=_("Open Folder"),
+                    valign=Gtk.Align.CENTER,
+                )
+                open_btn.add_css_class("flat")
+                open_btn.connect("clicked", lambda _b, p=entry.path: self._navigate_remote(p))
+                row.connect("activated", lambda _r, p=entry.path: self._navigate_remote(p))
+                row.add_suffix(open_btn)
+                self.file_list.append(row)
+            else:
+                size_kb = entry.size // 1024
+                row = Adw.ActionRow(
+                    title=GLib.markup_escape_text(entry.name),
+                    subtitle=GLib.markup_escape_text(f"{entry.path} · {size_kb} KB"),
+                )
+                pull_btn = Gtk.Button(label=_("Export to Linux"), valign=Gtk.Align.CENTER)
+                pull_btn.connect(
+                    "clicked",
+                    lambda _b, rf=entry.path: self._pick_export_folder(rf),
+                )
+                row.add_suffix(pull_btn)
+                self.file_list.append(row)
         self._content_stack.set_visible_child_name("list")
 
     def _clear_list(self) -> None:
@@ -268,18 +413,7 @@ class MediaManagerDialog(Adw.Dialog):
         dialog.select_folder(self._parent, None, on_folder)
 
     async def import_file(self, local_path: Path, remote_dir: str) -> None:
-        try:
-            await self.service.push(local_path, remote_dir)
-            self._toast(_("Imported {name} to {dir}").format(name=local_path.name, dir=remote_dir))
-            await self.refresh()
-        except Exception as exc:
-            logger.exception("Media import failed")
-            self._toast(_("Import failed: {err}").format(err=exc))
+        self.coordinator.enqueue_push(local_path, remote_dir)
 
     async def export_file(self, remote_file: str, local_dir: Path) -> None:
-        try:
-            saved = await self.service.pull(remote_file, local_dir)
-            self._toast(_("Exported to {path}").format(path=saved))
-        except Exception as exc:
-            logger.exception("Media export failed")
-            self._toast(_("Export failed: {err}").format(err=exc))
+        self.coordinator.enqueue_pull(remote_file, local_dir)

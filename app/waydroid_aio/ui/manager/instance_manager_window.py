@@ -740,6 +740,12 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 row = self._rows.get(cfg.id)
                 if row is not None:
                     row.set_runtime_state(running=running, ip_address=ip)
+            self._initial_probe_done = True
+            pending = getattr(self, "_pending_open_packages", None)
+            if pending:
+                queued = list(pending)
+                pending.clear()
+                self._dispatch_open_packages(queued)
         finally:
             self._probing_status = False
 
@@ -1220,12 +1226,27 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
 
     def handle_open_files(self, paths: list[Path]) -> None:
         """Handle App Package files opened via CLI or desktop file association."""
-        from waydroid_aio.core.xapk_service import install_app_package, is_supported_package
+        from waydroid_aio.core.xapk_service import is_supported_package
 
         packages = [p for p in paths if is_supported_package(p) and p.is_file()]
         if not packages:
             self.show_toast(_("Unsupported file type. Open .apk, .apks, .apkm, or .xapk files."))
             return
+
+        if not getattr(self, "_initial_probe_done", False):
+            pending = getattr(self, "_pending_open_packages", None)
+            if pending is None:
+                self._pending_open_packages = []
+                pending = self._pending_open_packages
+            pending.extend(packages)
+            self.show_toast(_("Checking running Android Instances before installing…"))
+            self._schedule_status_probe()
+            return
+
+        self._dispatch_open_packages(packages)
+
+    def _dispatch_open_packages(self, packages: list[Path]) -> None:
+        from waydroid_aio.core.xapk_service import install_app_package
 
         running = [
             (cfg, ip)
@@ -1234,10 +1255,34 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             if is_run and ip
         ]
         if not running:
+            instances = self.store.list_instances()
             names = ", ".join(p.name for p in packages)
-            self.show_toast(
-                _("Start an Android Instance first, then install: {names}").format(names=names)
+            if not instances:
+                self.show_toast(
+                    _("Create and start an Android Instance first, then install: {names}").format(
+                        names=names
+                    )
+                )
+                return
+            target_cfg = instances[0]
+            dialog = Adw.AlertDialog(
+                heading=_("No Running Android Instance"),
+                body=_("Start '{name}' to install {pkgs}?").format(
+                    name=target_cfg.name, pkgs=names
+                ),
             )
+            dialog.add_response("cancel", _("Cancel"))
+            dialog.add_response("start", _("Start & Install"))
+            dialog.set_response_appearance("start", Adw.ResponseAppearance.SUGGESTED)
+            dialog.set_default_response("start")
+            dialog.set_close_response("cancel")
+
+            def on_start_response(_dlg: Adw.AlertDialog, response: str) -> None:
+                if response == "start":
+                    self._launch_emulator_with_packages(target_cfg, packages)
+
+            dialog.connect("response", on_start_response)
+            dialog.present(self)
             return
 
         async def _install_all(serial: str, inst_name: str) -> None:
@@ -1281,6 +1326,22 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
 
         dialog.connect("response", on_response)
         dialog.present(self)
+
+    def _launch_emulator_with_packages(self, cfg: InstanceConfig, packages: list[Path]) -> None:
+        """Start a stopped Android Instance and pass queued App Packages to its Emulator Window."""
+        from waydroid_aio.entrypoint import clean_owned_graphics_env
+
+        launcher_bin = bundled_tool_path("waydroid-aio")
+        base_argv = [launcher_bin] if launcher_bin else [sys.executable, sys.argv[0]]
+        argv = [*base_argv, "--instance", cfg.id, *(str(p) for p in packages)]
+        try:
+            launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
+            clean_env = clean_owned_graphics_env()
+            launcher.set_environ([f"{k}={v}" for k, v in clean_env.items()])
+            launcher.spawnv(argv)
+            self.show_toast(_("Starting '{name}' to install App Packages…").format(name=cfg.name))
+        except Exception as exc:
+            self.show_toast(_("Could not launch '{name}': {err}").format(name=cfg.name, err=exc))
 
     def _on_tab_changed(self, stack: Adw.ViewStack, _pspec) -> None:
         on_instances = stack.get_visible_child_name() == "instances"

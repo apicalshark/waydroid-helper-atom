@@ -6,6 +6,7 @@ import asyncio
 import os
 import sys
 from gettext import gettext as _
+from pathlib import Path
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
@@ -240,9 +241,16 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         )
         frame.add_overlay(self.perf_hud)
 
+        from waydroid_aio.core.transfer_coordinator import TransferCoordinator
+
+        self._pending_open_packages: list[Path] = []
+        self.transfer_coordinator = TransferCoordinator(
+            get_serial=lambda: getattr(self.scrcpy_lifecycle.adb_helper, "serial", None)
+        )
         self.drop_zone = DropZoneOverlay(
             get_serial=lambda: getattr(self.scrcpy_lifecycle.adb_helper, "serial", None),
             notify=self.show_notification,
+            coordinator=self.transfer_coordinator,
         )
         self.drop_zone.attach_to(frame)
         frame.add_overlay(self.drop_zone)
@@ -511,6 +519,10 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 raise RuntimeError(_("Could not connect the Android input controls over ADB."))
             await asyncio.wait_for(self.server.connected_event.wait(), 20)
             self.boot_state.transition(BootPhase.READY)
+            if self._pending_open_packages:
+                queued = list(self._pending_open_packages)
+                self._pending_open_packages.clear()
+                asyncio.create_task(self.drop_zone.install_packages(queued))
             self.fixed.set_visible(self.server.connected_event.is_set())
             self.viewport.set_mapping_input(self.server.connected_event.is_set())
             self._set_active_display_mode(mode)
@@ -947,9 +959,31 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         dialog = MediaManagerDialog(
             self,
             serial=serial,
+            instance_name=self.instance_cfg.name,
             notify=self.show_notification,
+            coordinator=self.transfer_coordinator,
         )
         dialog.present(self)
+
+    def handle_open_files(self, paths: list[Path]) -> None:
+        """Install opened App Packages immediately when READY or queue until BootPhase.READY."""
+        from waydroid_aio.core.xapk_service import is_supported_package
+
+        packages = [p for p in paths if is_supported_package(p) and p.is_file()]
+        if not packages:
+            self.show_notification(
+                _("Unsupported file type. Open .apk, .apks, .apkm, or .xapk files.")
+            )
+            return
+        serial = getattr(self.scrcpy_lifecycle.adb_helper, "serial", None)
+        if self.boot_state.state.phase == BootPhase.READY and serial:
+            asyncio.create_task(self.drop_zone.install_packages(packages))
+            return
+        self._pending_open_packages.extend(packages)
+        names = ", ".join(p.name for p in packages)
+        self.show_notification(
+            _("Queued {names} — will install once Android Instance is ready.").format(names=names)
+        )
 
     def open_gsf_dialog(self) -> None:
         dialog = GsfDialog(self, self.session.service)
