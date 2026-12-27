@@ -15,6 +15,7 @@ FAST_COMPRESS=${FAST_COMPRESS:-0}
 FULL_REBUILD=${FULL_REBUILD:-0}
 BASE_APPDIR=${BASE_APPDIR:-/opt/waydroid-aio-base-appdir}
 OUTPATH_REL=${OUTPATH_REL:-dist}
+WORKSPACE_RO=${WORKSPACE_RO:-0}
 
 # Auto-detect container engine (docker or podman)
 if [ -n "${CONTAINER_ENGINE:-}" ]; then
@@ -39,25 +40,43 @@ else
 fi
 
 # Pass SELinux relabel flag (:Z) automatically on Podman when SELinux is active
-MOUNT_OPTS="rw"
+SELINUX_SUFFIX=""
 if [ "$(basename -- "$ENGINE")" = "podman" ] && [ -r /sys/fs/selinux/enforce ]; then
-	MOUNT_OPTS="rw,Z"
+	SELINUX_SUFFIX=",Z"
 fi
 
 mkdir -p "$REPO_ROOT/$OUTPATH_REL"
 
 printf '%s\n' "==> Running packaging/make-aio-appimage.sh inside $IMAGE_TAG..."
-exec "$ENGINE" run --rm \
-	-v "$REPO_ROOT:/workspace:$MOUNT_OPTS" \
-	-w /workspace \
-	-e "CI=1" \
-	-e "DEBLOAT_PKGS=$DEBLOAT_PKGS" \
-	-e "FAST_COMPRESS=$FAST_COMPRESS" \
-	-e "FULL_REBUILD=$FULL_REBUILD" \
-	-e "BASE_APPDIR=$BASE_APPDIR" \
-	-e "SKIP_APPIMAGE_TEST=$SKIP_APPIMAGE_TEST" \
-	-e "OUTPATH=/workspace/$OUTPATH_REL" \
-	-e "HOST_UID=$(id -u)" \
-	-e "HOST_GID=$(id -g)" \
-	"$IMAGE_TAG" \
-	/workspace/packaging/make-aio-appimage.sh "$@"
+if [ "$WORKSPACE_RO" = 1 ]; then
+	exec "$ENGINE" run --rm \
+		-v "$REPO_ROOT:/workspace:ro${SELINUX_SUFFIX}" \
+		-v "$REPO_ROOT/$OUTPATH_REL:/out:rw${SELINUX_SUFFIX}" \
+		-w /workspace \
+		-e "CI=1" \
+		-e "DEBLOAT_PKGS=$DEBLOAT_PKGS" \
+		-e "FAST_COMPRESS=$FAST_COMPRESS" \
+		-e "FULL_REBUILD=$FULL_REBUILD" \
+		-e "BASE_APPDIR=$BASE_APPDIR" \
+		-e "SKIP_APPIMAGE_TEST=$SKIP_APPIMAGE_TEST" \
+		-e "OUTPATH=/out" \
+		-e "HOST_UID=$(id -u)" \
+		-e "HOST_GID=$(id -g)" \
+		"$IMAGE_TAG" \
+		/workspace/packaging/make-aio-appimage.sh "$@"
+else
+	exec "$ENGINE" run --rm \
+		-v "$REPO_ROOT:/workspace:rw${SELINUX_SUFFIX}" \
+		-w /workspace \
+		-e "CI=1" \
+		-e "DEBLOAT_PKGS=$DEBLOAT_PKGS" \
+		-e "FAST_COMPRESS=$FAST_COMPRESS" \
+		-e "FULL_REBUILD=$FULL_REBUILD" \
+		-e "BASE_APPDIR=$BASE_APPDIR" \
+		-e "SKIP_APPIMAGE_TEST=$SKIP_APPIMAGE_TEST" \
+		-e "OUTPATH=/workspace/$OUTPATH_REL" \
+		-e "HOST_UID=$(id -u)" \
+		-e "HOST_GID=$(id -g)" \
+		"$IMAGE_TAG" \
+		/workspace/packaging/make-aio-appimage.sh "$@"
+fi

@@ -68,3 +68,37 @@ def test_build_features_fallback_constants():
     assert isinstance(mod.GAMEPAD, bool)
     assert isinstance(mod.PKGDATADIR, str) and mod.PKGDATADIR
     assert isinstance(mod.LIBDIR, str) and mod.LIBDIR
+
+
+def test_ci_packaging_path_filter_parity():
+    ci_text = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "persist-credentials: false" in ci_text
+    assert "timeout-minutes:" in ci_text
+    assert "requirements-test.txt" in ci_text
+    assert "requirements-lint.txt" in ci_text
+    assert "WORKSPACE_RO=1" in ci_text
+    for expected_glob in (
+        ".dockerignore",
+        ".github/workflows/ci.yml",
+        "app/meson_options.txt",
+        "app/data/**",
+        "app/waydroid_aio/build_features.py.in",
+        "app/waydroid_aio/waydroid-aio.in",
+    ):
+        assert expected_glob in ci_text, f"Missing packaging filter glob: {expected_glob}"
+
+
+def test_release_workflow_isolation_and_hardening():
+    rel_text = (REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "persist-credentials: false" in rel_text
+    assert "timeout-minutes:" in rel_text
+    assert "WORKSPACE_RO=1" in rel_text
+    assert "overwrite_files: false" in rel_text
+    assert "attest-build-provenance" in rel_text
+    assert "\n  build:\n" in rel_text
+    assert "\n  publish:\n" in rel_text
+
+    docker_sh = (REPO / "docker" / "build-in-docker.sh").read_text(encoding="utf-8")
+    assert "WORKSPACE_RO" in docker_sh
+    pkg_sh = (REPO / "packaging" / "make-aio-appimage.sh").read_text(encoding="utf-8")
+    assert "run_with_timeout" in pkg_sh
