@@ -114,9 +114,9 @@ def _resolve_instance_and_slot(
         return None, 0
     target_id = instance_arg or os.environ.get("WAYDROID_AIO_INSTANCE") or "default"
     slot = slot_arg
+    store = InstanceStore()
+    cfg = store.get(target_id)
     if slot == 0:
-        store = InstanceStore()
-        cfg = store.get(target_id)
         if cfg is not None:
             slot = cfg.slot
         elif "WAYDROID_AIO_SLOT" in os.environ:
@@ -124,6 +124,15 @@ def _resolve_instance_and_slot(
                 slot = int(os.environ["WAYDROID_AIO_SLOT"])
             except ValueError:
                 slot = 0
+    os.environ.setdefault("WAYDROID_AIO_HOME", str(store.aio_home))
+    os.environ.setdefault("WAYDROID_AIO_IMAGE_POOL", str(store.image_pool_dir))
+    os.environ["WAYDROID_AIO_INSTANCE"] = target_id
+    os.environ["WAYDROID_AIO_SLOT"] = str(slot)
+    os.environ.setdefault("WAYDROID_AIO_RUNTIME_DIR", f"/run/waydroid-aio/slot-{slot}")
+    inst_dir = (
+        cfg.instance_dir(store.aio_home) if cfg is not None else (store.instances_root / target_id)
+    )
+    os.environ.setdefault("WAYDROID_AIO_INSTANCE_DIR", str(inst_dir))
     return target_id, slot
 
 

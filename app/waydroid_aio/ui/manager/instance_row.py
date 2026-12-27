@@ -30,12 +30,15 @@ class InstanceRow(Adw.ActionRow):
         on_settings: Callable[[InstanceConfig], None],
         on_clone: Callable[[InstanceConfig], None],
         on_delete: Callable[[InstanceConfig], None],
+        on_backup: Callable[[InstanceConfig], None] | None = None,
         on_select_changed: Callable[[InstanceConfig, bool], None] | None = None,
     ) -> None:
         super().__init__(use_markup=False)
         self.config = config
         self._running = running
         self._ip_address = ip_address
+        self._busy = False
+        self._busy_label: str | None = None
         self._on_select_changed = on_select_changed
 
         self.set_title(config.name)
@@ -44,16 +47,23 @@ class InstanceRow(Adw.ActionRow):
 
         # Prefix: batch selection check button
         self.check = Gtk.CheckButton(valign=Gtk.Align.CENTER)
-        self.check.set_tooltip_text(_("Select for batch start"))
+        self.check.set_tooltip_text(_("Select for batch actions"))
+        self.check.update_property(
+            [Gtk.AccessibleProperty.LABEL],
+            [_("Select {name}").format(name=config.name)],
+        )
         self.check.connect("toggled", self._handle_toggled)
         self.add_prefix(self.check)
 
-        # Suffix: compact horizontal box with native flat icon buttons
+        # Suffix: compact horizontal box with spinner and native flat icon buttons
         actions = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=4,
             valign=Gtk.Align.CENTER,
         )
+
+        self.busy_spinner = Adw.Spinner(visible=False)
+        actions.append(self.busy_spinner)
 
         self.start_btn = Gtk.Button(
             icon_name="media-playback-start-symbolic",
@@ -87,6 +97,16 @@ class InstanceRow(Adw.ActionRow):
         self.clone_btn.connect("clicked", lambda *_: on_clone(self.config))
         actions.append(self.clone_btn)
 
+        self.backup_btn: Gtk.Button | None = None
+        if on_backup is not None:
+            self.backup_btn = Gtk.Button(
+                icon_name="document-save-symbolic",
+                tooltip_text=_("Back Up Android Instance…"),
+            )
+            self.backup_btn.add_css_class("flat")
+            self.backup_btn.connect("clicked", lambda *_: on_backup(self.config))
+            actions.append(self.backup_btn)
+
         self.settings_btn = Gtk.Button(
             icon_name="emblem-system-symbolic",
             tooltip_text=_("Instance Settings"),
@@ -118,13 +138,28 @@ class InstanceRow(Adw.ActionRow):
     def set_selected(self, value: bool) -> None:
         self.check.set_active(bool(value))
 
+    def set_busy(self, busy: bool, label: str | None = None) -> None:
+        """Toggle per-row spinner and disable lifecycle buttons while an operation runs."""
+        self._busy = busy
+        self._busy_label = label if busy else None
+        self.busy_spinner.set_visible(busy)
+        self._refresh_controls()
+
     def set_runtime_state(self, *, running: bool, ip_address: str | None = None) -> None:
         self._running = running
         self._ip_address = ip_address
+        self._refresh_controls()
 
+    def _refresh_controls(self) -> None:
         pool_label = _("Shared Pool") if self.config.uses_shared_pool else _("Custom Images")
-        if running:
-            state_label = _("Running ({ip})").format(ip=ip_address) if ip_address else _("Running")
+        if self._busy and self._busy_label:
+            state_label = self._busy_label
+        elif self._running:
+            state_label = (
+                _("Running ({ip})").format(ip=self._ip_address)
+                if self._ip_address
+                else _("Running")
+            )
         else:
             state_label = _("Stopped")
 
@@ -135,8 +170,20 @@ class InstanceRow(Adw.ActionRow):
         )
         self.set_subtitle(subtitle)
 
-        self.start_btn.set_visible(not running)
-        self.window_btn.set_visible(running)
-        self.stop_btn.set_visible(running)
+        self.start_btn.set_visible(not self._running)
+        self.window_btn.set_visible(self._running)
+        self.stop_btn.set_visible(self._running)
         self.delete_btn.set_visible(self.config.id != "default")
-        self.delete_btn.set_sensitive((not running) and self.config.id != "default")
+
+        interactive = not self._busy
+        self.check.set_sensitive(interactive)
+        self.start_btn.set_sensitive(interactive and not self._running)
+        self.window_btn.set_sensitive(interactive and self._running)
+        self.stop_btn.set_sensitive(interactive and self._running)
+        self.clone_btn.set_sensitive(interactive and not self._running)
+        if self.backup_btn is not None:
+            self.backup_btn.set_sensitive(interactive and not self._running)
+        self.settings_btn.set_sensitive(interactive)
+        self.delete_btn.set_sensitive(
+            interactive and (not self._running) and self.config.id != "default"
+        )

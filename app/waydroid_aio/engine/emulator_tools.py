@@ -12,7 +12,7 @@ from pathlib import Path
 from gi.repository import Adw, Gio, GLib, Gtk
 
 from waydroid_aio.core.adb_client import AdbClient
-from waydroid_aio.core.host import adb_environment
+from waydroid_aio.core.host import adb_environment, aio_cache_dir
 from waydroid_aio.core.log import logger
 from waydroid_aio.core.xapk_service import SUPPORTED_EXTENSIONS, install_app_package
 from waydroid_aio.engine.emulator_display import device_command, read_mode
@@ -185,8 +185,7 @@ class EmulatorTools:
                     (stderr or stdout).decode(errors="replace").strip() or _("Recording failed.")
                 )
             recorded = True
-            cache_root = Path(GLib.get_user_cache_dir()) / "waydroid-aio"
-            cache_root.mkdir(parents=True, exist_ok=True)
+            cache_root = aio_cache_dir()
             with tempfile.TemporaryDirectory(prefix="aio-record-", dir=cache_root) as directory:
                 movie = Path(directory) / "recording.mp4"
                 await adb.device_command("pull", remote, str(movie), timeout=180)

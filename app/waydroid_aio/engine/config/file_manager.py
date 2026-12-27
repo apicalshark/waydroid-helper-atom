@@ -3,21 +3,18 @@
 from __future__ import annotations
 
 import json
-import os
 import shutil
 from pathlib import Path
 from typing import Any
 
-from waydroid_aio.core.host import host_config_dir
+from waydroid_aio.core.atomic_fs import atomic_write_json
+from waydroid_aio.core.host import aio_config_dir
 from waydroid_aio.core.log import logger
 
 
 def resolve_config_dir() -> Path:
-    """Resolve engine config directory, scoped to `<InstanceRoot>/helper-config/` when active."""
-    inst_dir = os.environ.get("WAYDROID_AIO_INSTANCE_DIR")
-    if inst_dir:
-        return Path(inst_dir) / "helper-config"
-    return host_config_dir() / "waydroid-aio"
+    """Resolve engine config directory, scoped to `<InstanceRoot>/helper-config/` or portable config."""
+    return aio_config_dir()
 
 
 class ConfigManager:
@@ -57,10 +54,9 @@ class ConfigManager:
         if not self._ensure_config_dir():
             return False
         try:
-            with open(self.config_file, "w", encoding="utf-8") as fh:
-                json.dump(config, fh, indent=2, ensure_ascii=False)
-                logger.debug("Saved config file: %s", self.config_file)
-                return True
+            atomic_write_json(self.config_file, config)
+            logger.debug("Saved config file: %s", self.config_file)
+            return True
         except Exception as exc:
             logger.error("Failed to save config file: %s", exc)
             return False
