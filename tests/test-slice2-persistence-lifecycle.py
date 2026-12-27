@@ -63,6 +63,69 @@ def test_base_image_service_rejects_non_https(tmp_path: Path) -> None:
         svc.download_images("GAPPS", tmp_path / "images")
 
 
+def test_base_image_service_rejects_non_https_redirects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from waydroid_aio.core.base_image_service import OtaEntry, _HttpsOnlyRedirectHandler
+
+    handler = _HttpsOnlyRedirectHandler()
+    req = urllib.request.Request("https://ota.example/sys.json")
+    with pytest.raises(BaseImageError, match="HTTPS"):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://downgraded.example/sys.json")
+
+    https_redirect = handler.redirect_request(
+        req, None, 302, "Found", {}, "https://mirror.example/sys.json"
+    )
+    assert https_redirect is not None
+    assert https_redirect.full_url == "https://mirror.example/sys.json"
+
+    class _DowngradedResp(io.BytesIO):
+        def __init__(self, data: bytes, final_url: str) -> None:
+            super().__init__(data)
+            self.headers = {"Content-Length": str(len(data))}
+            self._final_url = final_url
+
+        def geturl(self) -> str:
+            return self._final_url
+
+        def __enter__(self) -> "_DowngradedResp":
+            return self
+
+        def __exit__(self, *_args) -> None:
+            self.close()
+
+    monkeypatch.setattr(
+        urllib.request,
+        "urlopen",
+        lambda _req, timeout=30.0: _DowngradedResp(b"{}", "http://downgraded.example/sys.json"),
+    )
+    svc = BaseImageService(
+        system_ota_url="https://ota.example/sys.json",
+        vendor_ota_url="https://ota.example/vnd.json",
+        arch="x86_64",
+    )
+    with pytest.raises(BaseImageError, match="HTTPS"):
+        svc._fetch_ota_entry("https://ota.example/sys.json")
+
+    entry = OtaEntry(
+        url="https://cdn.example/system.zip",
+        sha256="0" * 64,
+        filename="system.zip",
+        size=2,
+    )
+    with pytest.raises(BaseImageError, match="HTTPS"):
+        svc._download_verified_zip(
+            entry,
+            tmp_path / "system.zip",
+            label="system image",
+            base_fraction=0.0,
+            span_fraction=0.5,
+            progress_cb=None,
+            log_cb=None,
+            cancel_event=None,
+        )
+
+
 def test_base_image_service_downloads_verifies_and_extracts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

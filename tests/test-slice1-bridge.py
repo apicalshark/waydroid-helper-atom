@@ -176,6 +176,56 @@ def test_dbus_patch_enforces_owner_uid() -> None:
     assert "_authorize_sender" in patch_text
     assert "WAYDROID_AIO_OWNER_UID" in patch_text
     assert "get_unix_user" in patch_text
+    for method in ("Start", "Stop", "Freeze", "Unfreeze", "GetSession"):
+        assert f"def {method}(" in patch_text
+    assert patch_text.count("self._authorize_sender(sender, conn)") >= 5
+
+
+def test_all_waydroid_patches_have_valid_unified_hunk_counts() -> None:
+    import re
+
+    patch_files = sorted((REPO_ROOT / "patches").rglob("*.patch"))
+    assert patch_files, "Expected at least one patch file under patches/"
+    hunk_re = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+    for patch_file in patch_files:
+        lines = patch_file.read_text(encoding="utf-8").splitlines()
+        i = 0
+        hunk_count = 0
+        while i < len(lines):
+            match = hunk_re.match(lines[i])
+            if match:
+                hunk_count += 1
+                old_expected = int(match.group(2)) if match.group(2) is not None else 1
+                new_expected = int(match.group(4)) if match.group(4) is not None else 1
+                hunk_line = i + 1
+                i += 1
+                old_actual = 0
+                new_actual = 0
+                while i < len(lines) and not lines[i].startswith(
+                    ("@@ ", "diff --git ", "--- ", "+++ ")
+                ):
+                    line = lines[i]
+                    if line.startswith("-"):
+                        old_actual += 1
+                    elif line.startswith("+"):
+                        new_actual += 1
+                    elif line.startswith(" ") or line == "":
+                        old_actual += 1
+                        new_actual += 1
+                    elif line.startswith("\\"):
+                        pass
+                    else:
+                        pytest.fail(
+                            f"{patch_file.name}:{i + 1}: unexpected diff line prefix {line!r}"
+                        )
+                    i += 1
+                assert (old_actual, new_actual) == (old_expected, new_expected), (
+                    f"{patch_file.name}:{hunk_line}: header -{old_expected},+{new_expected} "
+                    f"!= actual -{old_actual},+{new_actual}"
+                )
+            else:
+                i += 1
+        assert hunk_count > 0, f"{patch_file.name} contained no unified diff hunks"
 
 
 def test_bridge_script_hardening_invariants() -> None:

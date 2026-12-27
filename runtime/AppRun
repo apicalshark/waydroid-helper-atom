@@ -295,11 +295,21 @@ if ! check_kernel_binder; then
     exit 1
 fi
 
+_dbus_policy_matches() {
+    _src="$1"
+    _dst="$2"
+    _user="${3:-$(id -un 2>/dev/null || id -u)}"
+    [ -f "$_src" ] && [ -f "$_dst" ] || return 1
+    _rendered=$(sed "s/@WAYDROID_AIO_USER@/${_user}/g" "$_src" 2>/dev/null) || return 1
+    _installed=$(cat "$_dst" 2>/dev/null) || return 1
+    [ "$_rendered" = "$_installed" ]
+}
+
 needs_bridge=0
 dbus_src="$APPDIR/share/dbus-1/system.d/id.waydro.Container.conf"
 dbus_dst="/etc/dbus-1/system.d/id.waydro.Container.conf"
 
-if [ -f "$dbus_src" ] && ! cmp -s "$dbus_src" "$dbus_dst" 2>/dev/null; then
+if [ -f "$dbus_src" ] && ! _dbus_policy_matches "$dbus_src" "$dbus_dst"; then
     needs_bridge=1
 elif ! "$APPDIR/bin/python3" "$APPDIR/bin/waydroid" status 2>/dev/null | grep -q "Container service:[[:space:]]*RUNNING"; then
     needs_bridge=1

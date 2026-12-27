@@ -190,3 +190,49 @@ def test_apprun_has_dialog_fallbacks_pre_mkdir_fs_check_and_pkexec_cancel():
     )
     assert '"$rc" -eq 126' in text
     assert '"$rc" -eq 127' in text
+    assert 'cmp -s "$dbus_src" "$dbus_dst"' not in text
+    assert "_dbus_policy_matches" in text
+
+
+def test_apprun_dbus_policy_matches_rendered_username(tmp_path: Path):
+    text = APPRUN_SCRIPT.read_text(encoding="utf-8")
+    start = text.index("_dbus_policy_matches() {")
+    end = text.index("\n}\n", start) + 3
+    func_def = text[start:end]
+
+    template_src = REPO / "runtime" / "dbus" / "id.waydro.Container.conf"
+    template_text = template_src.read_text(encoding="utf-8")
+    assert "@WAYDROID_AIO_USER@" in template_text
+
+    installed_ok = tmp_path / "installed_ok.conf"
+    installed_ok.write_text(
+        template_text.replace("@WAYDROID_AIO_USER@", "alice"),
+        encoding="utf-8",
+    )
+    installed_other = tmp_path / "installed_other.conf"
+    installed_other.write_text(
+        template_text.replace("@WAYDROID_AIO_USER@", "bob"),
+        encoding="utf-8",
+    )
+    installed_raw = tmp_path / "installed_raw.conf"
+    installed_raw.write_text(template_text, encoding="utf-8")
+
+    def _run_match(dst: Path, user: str) -> int:
+        proc = subprocess.run(
+            [
+                "sh",
+                "-c",
+                f'{func_def}\n_dbus_policy_matches "$1" "$2" "$3"',
+                "sh",
+                str(template_src),
+                str(dst),
+                user,
+            ],
+            check=False,
+        )
+        return proc.returncode
+
+    assert _run_match(installed_ok, "alice") == 0
+    assert _run_match(installed_other, "alice") != 0
+    assert _run_match(installed_raw, "alice") != 0
+    assert _run_match(tmp_path / "missing.conf", "alice") != 0

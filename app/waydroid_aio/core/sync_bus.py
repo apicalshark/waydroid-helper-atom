@@ -48,13 +48,13 @@ def _peer_uid_matches(writer: asyncio.StreamWriter) -> bool:
     """Verify the connected Unix peer belongs to the same effective UID via SO_PEERCRED."""
     sock = writer.get_extra_info("socket")
     if sock is None:
-        return True
+        return False
     try:
         raw = sock.getsockopt(socket.SOL_SOCKET, _SO_PEERCRED, struct.calcsize("3i"))
         _pid, uid, _gid = struct.unpack("3i", raw)
         return uid == os.geteuid()
     except OSError:
-        return True
+        return False
 
 
 @dataclass(frozen=True, slots=True)

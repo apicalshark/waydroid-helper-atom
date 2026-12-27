@@ -16,6 +16,7 @@ import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from .atomic_fs import atomic_write_json
 
@@ -71,6 +72,45 @@ def _validate_https_url(url: str) -> str:
     if parsed.scheme != "https" or not parsed.netloc:
         raise BaseImageError(f"Refusing non-HTTPS image URL: {url}")
     return url
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject any HTTP redirect that downgrades from HTTPS to a non-HTTPS URL."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        _validate_https_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_HTTPS_OPENER = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
+
+
+def _open_https_url(req: urllib.request.Request, *, timeout: float) -> Any:
+    """Open an HTTPS request, rejecting any non-HTTPS redirects or final URLs."""
+    _validate_https_url(req.full_url)
+    if urllib.request.urlopen is not _DEFAULT_URLOPEN:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    else:
+        resp = _HTTPS_OPENER.open(req, timeout=timeout)
+    geturl = getattr(resp, "geturl", None)
+    if callable(geturl):
+        final_url = geturl()
+        if final_url:
+            try:
+                _validate_https_url(str(final_url))
+            except BaseImageError:
+                resp.close()
+                raise
+    return resp
 
 
 def validate_image_file(path: Path, *, check_magic: bool = False) -> None:
@@ -140,8 +180,10 @@ class BaseImageService:
         _validate_https_url(url)
         req = urllib.request.Request(url, headers={"User-Agent": "WaydroidAIO/1.0"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with _open_https_url(req, timeout=self.timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+        except BaseImageError:
+            raise
         except Exception as exc:
             raise BaseImageError(f"Failed to fetch OTA manifest {url}: {exc}") from exc
 
@@ -181,7 +223,7 @@ class BaseImageService:
         downloaded = 0
         try:
             with (
-                urllib.request.urlopen(req, timeout=self.timeout) as resp,
+                _open_https_url(req, timeout=self.timeout) as resp,
                 dest_zip.open("wb") as fh,
             ):
                 total = entry.size or int(resp.headers.get("Content-Length") or 0)
@@ -205,7 +247,7 @@ class BaseImageService:
                                 message=f"Downloading {label} ({mb_done:.0f} / {mb_total:.0f} MiB)…",
                             )
                         )
-        except BaseImageCancelledError:
+        except BaseImageError:
             raise
         except Exception as exc:
             raise BaseImageError(f"Failed downloading {label}: {exc}") from exc

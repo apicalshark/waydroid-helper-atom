@@ -119,6 +119,40 @@ def test_sync_bus_private_socket_and_hub_reelection(tmp_path):
     asyncio.run(scenario())
 
 
+def test_sync_bus_peer_uid_matches_fails_closed():
+    import struct
+
+    from waydroid_aio.core.sync_bus import _peer_uid_matches
+
+    class _FakeWriter:
+        def __init__(self, sock: object) -> None:
+            self._sock = sock
+
+        def get_extra_info(self, name: str) -> object:
+            return self._sock if name == "socket" else None
+
+    class _ErrorSock:
+        def getsockopt(self, *_args: object) -> bytes:
+            raise OSError("ENOPROTOOPT")
+
+    class _UidSock:
+        def __init__(self, uid: int) -> None:
+            self._uid = uid
+
+        def getsockopt(self, *_args: object) -> bytes:
+            return struct.pack("3i", 1234, self._uid, 1000)
+
+    # Missing socket must fail closed
+    assert _peer_uid_matches(_FakeWriter(None)) is False  # type: ignore[arg-type]
+    # getsockopt OSError must fail closed
+    assert _peer_uid_matches(_FakeWriter(_ErrorSock())) is False  # type: ignore[arg-type]
+    # Mismatched UID must fail closed
+    other_uid = os.geteuid() + 1
+    assert _peer_uid_matches(_FakeWriter(_UidSock(other_uid))) is False  # type: ignore[arg-type]
+    # Matching effective UID succeeds
+    assert _peer_uid_matches(_FakeWriter(_UidSock(os.geteuid()))) is True  # type: ignore[arg-type]
+
+
 def test_boot_state_machine_transitions():
     from waydroid_aio.core.boot_state import BootPhase, BootStateMachine, RecoveryAction
 
