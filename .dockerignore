@@ -2,16 +2,19 @@
 # Keep in sync with COPY directives in docker/Dockerfile.arch-builder.
 *
 
-# Required COPY inputs
-!app/
+# Required COPY inputs (excludes volatile app/waydroid_aio/*.py sources so the
+# cached base builder image stays warm across Python-only changes)
+!app/meson.build
+!app/meson_options.txt
+!app/subprojects/
+!app/data/
+!app/waydroid_aio/build_features.py.in
+!app/waydroid_aio/waydroid-aio.in
 !packaging/make-aio-appimage.sh
 !packaging/fakeroot-wrap.c
 !packaging/waydroid-aio.desktop
 
 # Exclude generated artifacts, caches, and Meson subproject downloads under app/
-app/**/__pycache__/
-app/**/*.py[cod]
-app/**/$py.class
 app/subprojects/casilda/
 app/subprojects/libmanette/
 app/subprojects/packagecache/

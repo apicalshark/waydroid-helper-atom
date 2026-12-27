@@ -34,6 +34,8 @@ if [ "$REBUILD_IMAGE" = 1 ] || ! "$ENGINE" image inspect "$IMAGE_TAG" >/dev/null
 		-f "$SCRIPT_DIR/Dockerfile.arch-builder" \
 		-t "$IMAGE_TAG" \
 		"$REPO_ROOT"
+else
+	printf '%s\n' "==> Reusing pre-built Arch builder image ($IMAGE_TAG)..."
 fi
 
 # Pass SELinux relabel flag (:Z) automatically on Podman when SELinux is active
