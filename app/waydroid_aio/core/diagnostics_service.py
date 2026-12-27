@@ -43,6 +43,26 @@ def _check_binder() -> DiagnosticCheck:
     )
 
 
+def _resolve_bwrap() -> str | None:
+    appdir = os.environ.get("WAYDROID_AIO_APPDIR") or os.environ.get("APPDIR")
+    if appdir:
+        candidate = Path(appdir) / "bin" / "bwrap"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which("bwrap")
+
+
+def _check_bwrap() -> DiagnosticCheck:
+    bwrap = _resolve_bwrap()
+    if bwrap:
+        return DiagnosticCheck("Extension Sandbox (bwrap)", "ok", f"Available: {bwrap}")
+    return DiagnosticCheck(
+        "Extension Sandbox (bwrap)",
+        "warn",
+        "bubblewrap (bwrap) not found; extension package builds require bwrap and will fail closed",
+    )
+
+
 def _check_tools() -> DiagnosticCheck:
     found = [t for t in ("adb", "pkexec", "bwrap") if shutil.which(t)]
     missing = [t for t in ("adb", "pkexec") if not shutil.which(t)]
@@ -71,6 +91,7 @@ def collect_diagnostics_summary(aio_home: Path | None = None) -> dict[str, Any]:
     store = InstanceStore(aio_home=home)
     checks = [
         _check_binder(),
+        _check_bwrap(),
         _check_tools(),
         _check_base_images(store),
     ]

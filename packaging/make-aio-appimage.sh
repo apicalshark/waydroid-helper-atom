@@ -261,6 +261,9 @@ prepare_base_appdir() {
 	if [ -x /usr/bin/12to11 ]; then
 		set -- "$@" /usr/bin/12to11
 	fi
+	if [ -x /usr/bin/bwrap ]; then
+		set -- "$@" /usr/bin/bwrap
+	fi
 
 	for tool in $fakeroot_tools; do
 		if [ -x "/usr/bin/$tool" ]; then

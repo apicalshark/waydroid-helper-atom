@@ -57,6 +57,9 @@ class ExtensionView(Adw.PreferencesPage):
         self._managers: dict[str, ExtensionManager] = {}
         self._active_manager: ExtensionManager | None = None
         self._ext_rows: list[Gtk.Widget] = []
+        self._row_action_buttons: list[Gtk.Button] = []
+        self._rebuild_idle_id: int = 0
+        self._suppress_instance_signal: bool = False
 
         # Target Android Instance selector group
         selector_group = Adw.PreferencesGroup(
@@ -92,9 +95,19 @@ class ExtensionView(Adw.PreferencesPage):
         self.progress_group = Adw.PreferencesGroup(title=_("Operation Progress"), visible=False)
         progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
 
-        self.op_status_label = Gtk.Label(label="", wrap=True, xalign=0)
+        status_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.op_status_label = Gtk.Label(label="", wrap=True, xalign=0, hexpand=True)
         self.op_status_label.add_css_class("dimmed")
-        progress_box.append(self.op_status_label)
+        status_row.append(self.op_status_label)
+
+        self.op_cancel_btn = Gtk.Button(
+            label=_("Cancel"),
+            valign=Gtk.Align.CENTER,
+            visible=False,
+        )
+        self.op_cancel_btn.connect("clicked", self._on_cancel_op_clicked)
+        status_row.append(self.op_cancel_btn)
+        progress_box.append(status_row)
 
         self.op_progress = Gtk.ProgressBar(show_text=True, text="")
         progress_box.append(self.op_progress)
@@ -148,31 +161,87 @@ class ExtensionView(Adw.PreferencesPage):
     def active_manager(self) -> ExtensionManager | None:
         return self._active_manager
 
+    def _display_name(self, mgr: ExtensionManager | None, ext_id: str) -> str:
+        if mgr is not None:
+            ext = mgr.get_extension(ext_id)
+            if ext is not None and ext.name:
+                return ext.name
+            inst = mgr.get_installed(ext_id)
+            if inst is not None and inst.package_name:
+                return inst.package_name
+        return ext_id
+
+    def _schedule_rebuild(self) -> None:
+        if self._rebuild_idle_id:
+            return
+
+        def _run() -> bool:
+            self._rebuild_idle_id = 0
+            self._rebuild_extension_rows()
+            return GLib.SOURCE_REMOVE
+
+        self._rebuild_idle_id = GLib.idle_add(_run)
+
+    def _set_row_buttons_sensitive(self, sensitive: bool) -> None:
+        for btn in self._row_action_buttons:
+            if getattr(btn, "_ext_always_disabled", False):
+                btn.set_sensitive(False)
+            else:
+                btn.set_sensitive(sensitive)
+
+    def _sync_op_panel(self, mgr: ExtensionManager) -> None:
+        op_state = mgr.operation_state
+        if op_state is not None:
+            self.progress_group.set_visible(True)
+            self.op_status_label.set_label(f"{op_state.extension_name}: {op_state.message}")
+            clamped = max(0.0, min(1.0, float(op_state.fraction)))
+            self.op_progress.set_fraction(clamped)
+            self.op_progress.set_text(f"{clamped * 100:.0f}%")
+            self.op_cancel_btn.set_visible(op_state.cancellable)
+            self.op_cancel_btn.set_sensitive(op_state.cancellable and not op_state.cancel_requested)
+        else:
+            self.op_cancel_btn.set_visible(False)
+
+    def _on_cancel_op_clicked(self, _button: Gtk.Button) -> None:
+        mgr = self._active_manager
+        if mgr is not None and mgr.request_cancel():
+            self.op_cancel_btn.set_sensitive(False)
+            self.op_status_label.set_label(_("Cancelling extension operation…"))
+
     def refresh_instances(self) -> None:
         previous_id = self._selected_instance.id if self._selected_instance else None
         self._instances = self.store.list_instances()
         labels = [f"{inst.name} ({inst.id} · slot {inst.slot})" for inst in self._instances]
-        self.instance_combo.set_model(Gtk.StringList.new(labels))
-        if not self._instances:
-            self._selected_instance = None
-            self._active_manager = None
-            self.overlay_path_row.set_subtitle("")
-            self._rebuild_extension_rows()
-            return
+        self._suppress_instance_signal = True
+        try:
+            self.instance_combo.set_model(Gtk.StringList.new(labels))
+            if not self._instances:
+                self._selected_instance = None
+                self._active_manager = None
+                self.overlay_path_row.set_subtitle("")
+                self._schedule_rebuild()
+                return
 
-        selected_idx = 0
-        if previous_id:
-            for idx, inst in enumerate(self._instances):
-                if inst.id == previous_id:
-                    selected_idx = idx
-                    break
-        self.instance_combo.set_selected(selected_idx)
+            selected_idx = 0
+            if previous_id:
+                for idx, inst in enumerate(self._instances):
+                    if inst.id == previous_id:
+                        selected_idx = idx
+                        break
+            self.instance_combo.set_selected(selected_idx)
+        finally:
+            self._suppress_instance_signal = False
         self._select_instance(self._instances[selected_idx])
 
     def _on_instance_selected(self, combo: Adw.ComboRow, _pspec) -> None:
+        if self._suppress_instance_signal:
+            return
         idx = int(combo.get_selected())
         if 0 <= idx < len(self._instances):
-            self._select_instance(self._instances[idx])
+            chosen = self._instances[idx]
+            if self._selected_instance is not None and chosen.id == self._selected_instance.id:
+                return
+            self._select_instance(chosen)
 
     def _get_or_create_manager(self, instance: InstanceConfig) -> ExtensionManager:
         mgr = self._managers.get(instance.id)
@@ -220,7 +289,8 @@ class ExtensionView(Adw.PreferencesPage):
 
         mgr = self._get_or_create_manager(instance)
         self._active_manager = mgr
-        self._rebuild_extension_rows()
+        self._sync_op_panel(mgr)
+        self._schedule_rebuild()
 
         if mgr.state == ExtensionManagerState.UNINITIALIZED:
             GLib.idle_add(self._schedule_init, mgr)
@@ -237,7 +307,7 @@ class ExtensionView(Adw.PreferencesPage):
             self.catalog_row.set_subtitle(_("Loading extension catalog…"))
         await mgr.initialize()
         if mgr is self._active_manager:
-            self._rebuild_extension_rows()
+            self._schedule_rebuild()
 
     def _on_refresh_clicked(self, _button: Gtk.Button) -> None:
         mgr = self._active_manager
@@ -261,33 +331,37 @@ class ExtensionView(Adw.PreferencesPage):
         finally:
             self.refresh_btn.set_sensitive(True)
             if mgr is self._active_manager:
-                self._rebuild_extension_rows()
+                self._schedule_rebuild()
 
     def _on_manager_updated(self, mgr: ExtensionManager) -> None:
         if mgr is self._active_manager:
-            self._rebuild_extension_rows()
+            self._schedule_rebuild()
 
     def _on_op_started(self, mgr: ExtensionManager, ext_id: str, kind: str) -> None:
         if mgr is self._active_manager:
+            ext_name = self._display_name(mgr, ext_id)
             self.progress_group.set_visible(True)
             self.op_log_buffer.set_text("")
             self.op_progress.set_fraction(0.0)
-            self.op_progress.set_text(f"{kind} {ext_id}…")
+            self.op_progress.set_text(f"{kind} {ext_name}…")
             self.op_status_label.set_label(
-                _("Running {kind} for '{ext}'…").format(kind=kind, ext=ext_id)
+                _("Running {kind} for '{ext}'…").format(kind=kind, ext=ext_name)
             )
-            self._rebuild_extension_rows()
+            self._sync_op_panel(mgr)
+            self._set_row_buttons_sensitive(False)
 
     def _on_op_progress(
         self, mgr: ExtensionManager, ext_id: str, message: str, fraction: float
     ) -> None:
         if mgr is self._active_manager:
+            ext_name = self._display_name(mgr, ext_id)
             self.progress_group.set_visible(True)
-            self.catalog_row.set_subtitle(f"{ext_id}: {message}")
-            self.op_status_label.set_label(f"{ext_id}: {message}")
+            self.catalog_row.set_subtitle(f"{ext_name}: {message}")
+            self.op_status_label.set_label(f"{ext_name}: {message}")
             clamped = max(0.0, min(1.0, float(fraction)))
             self.op_progress.set_fraction(clamped)
             self.op_progress.set_text(f"{clamped * 100:.0f}%")
+            self._sync_op_panel(mgr)
 
     def _on_op_log(self, mgr: ExtensionManager, line: str) -> None:
         if mgr is self._active_manager:
@@ -299,14 +373,16 @@ class ExtensionView(Adw.PreferencesPage):
     def _on_op_completed(
         self, mgr: ExtensionManager, ext_id: str, kind: str, notices: object = None
     ) -> None:
+        ext_name = self._display_name(mgr, ext_id)
         if mgr is self._active_manager:
+            self.op_cancel_btn.set_visible(False)
             self.op_progress.set_fraction(1.0)
             self.op_progress.set_text(_("Completed"))
             self.op_status_label.set_label(
-                _("Extension '{ext}' {kind} completed.").format(ext=ext_id, kind=kind)
+                _("Extension '{ext}' {kind} completed.").format(ext=ext_name, kind=kind)
             )
-            self._rebuild_extension_rows()
-        self._emit_toast(_("Extension '{ext}' {kind} completed").format(ext=ext_id, kind=kind))
+            self._schedule_rebuild()
+        self._emit_toast(_("Extension '{ext}' {kind} completed").format(ext=ext_name, kind=kind))
         if notices:
             notice_list = (
                 [str(n).strip() for n in notices if str(n).strip()]
@@ -315,7 +391,7 @@ class ExtensionView(Adw.PreferencesPage):
             )
             if notice_list:
                 dialog = Adw.AlertDialog.new(
-                    _("Extension Notice — {ext}").format(ext=ext_id),
+                    _("Extension Notice — {ext}").format(ext=ext_name),
                     "\n\n".join(notice_list),
                 )
                 dialog.add_response("ok", _("OK"))
@@ -324,20 +400,23 @@ class ExtensionView(Adw.PreferencesPage):
                 dialog.present(self._present_parent())
 
     def _on_op_failed(self, mgr: ExtensionManager, ext_id: str, error: str) -> None:
+        ext_name = self._display_name(mgr, ext_id)
         if mgr is self._active_manager:
+            self.op_cancel_btn.set_visible(False)
             self.progress_group.set_visible(True)
             self.op_progress.set_text(_("Failed"))
             self.op_status_label.set_label(
-                _("Extension '{ext}' failed: {error}").format(ext=ext_id, error=error)
+                _("Extension '{ext}' failed: {error}").format(ext=ext_name, error=error)
             )
             self.op_log_expander.set_expanded(True)
-            self._rebuild_extension_rows()
-        self._emit_toast(_("Extension '{ext}' failed: {error}").format(ext=ext_id, error=error))
+            self._set_row_buttons_sensitive(True)
+        self._emit_toast(_("Extension '{ext}' failed: {error}").format(ext=ext_name, error=error))
 
     def _clear_ext_rows(self) -> None:
         for row in self._ext_rows:
             self.ext_group.remove(row)
         self._ext_rows.clear()
+        self._row_action_buttons.clear()
 
     def _rebuild_extension_rows(self) -> None:
         self._clear_ext_rows()
@@ -427,6 +506,8 @@ class ExtensionView(Adw.PreferencesPage):
         installed = mgr.get_installed(ext.id)
         update_rel = mgr.find_update(ext.id) if installed else None
         recommended = mgr.recommend_release(ext)
+        fallback_rel = recommended or (ext.releases[0] if ext.releases else None)
+        compat = mgr.check_compatibility(fallback_rel) if fallback_rel is not None else None
 
         subtitle_parts: list[str] = []
         if ext.summary:
@@ -435,6 +516,10 @@ class ExtensionView(Adw.PreferencesPage):
             subtitle_parts.append(_("Installed v{ver}").format(ver=installed.version))
         elif recommended:
             subtitle_parts.append(f"v{recommended.version}")
+        elif compat is not None and not compat.compatible and compat.reasons:
+            subtitle_parts.append(
+                _("Incompatible: {reason}").format(reason="; ".join(compat.reasons))
+            )
 
         row = Adw.ActionRow(
             title=ext.name,
@@ -458,24 +543,34 @@ class ExtensionView(Adw.PreferencesPage):
                     lambda _b, eid=ext.id, rid=update_rel.id: self._trigger_install(eid, rid),
                 )
                 btn_box.append(upd_btn)
+                self._row_action_buttons.append(upd_btn)
 
             rm_btn = Gtk.Button(label=_("Uninstall"), sensitive=not busy)
             rm_btn.add_css_class("destructive-action")
             rm_btn.connect("clicked", lambda _b, eid=ext.id: self._confirm_uninstall(eid))
             btn_box.append(rm_btn)
+            self._row_action_buttons.append(rm_btn)
         else:
-            target_rel = recommended or (ext.releases[0] if ext.releases else None)
+            target_rel = fallback_rel
+            can_install = target_rel is not None and (compat is None or compat.compatible)
             inst_btn = Gtk.Button(
                 label=_("Install"),
-                sensitive=(target_rel is not None and not busy),
+                sensitive=(can_install and not busy),
             )
             inst_btn.add_css_class("suggested-action")
-            if target_rel is not None:
+            if not can_install:
+                inst_btn._ext_always_disabled = True  # type: ignore[attr-defined]
+                if compat is not None and compat.reasons:
+                    inst_btn.set_tooltip_text("; ".join(compat.reasons))
+                else:
+                    inst_btn.set_tooltip_text(_("No compatible release available."))
+            if target_rel is not None and can_install:
                 inst_btn.connect(
                     "clicked",
                     lambda _b, eid=ext.id, rid=target_rel.id: self._trigger_install(eid, rid),
                 )
             btn_box.append(inst_btn)
+            self._row_action_buttons.append(inst_btn)
 
         row.add_suffix(btn_box)
         return row

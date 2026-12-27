@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from gettext import gettext as _
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -83,6 +84,64 @@ _SYSCALL_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 _PACKAGE_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 EventCallback = Callable[..., Any]
 
+_SAFE_BUILD_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TMPDIR",
+        "LD_LIBRARY_PATH",
+        "CARCH",
+        "SDK",
+        "startdir",
+        "srcdir",
+        "pkgdir",
+        "archive",
+        "HOME",
+        "WAYDROID_AIO_APPDIR",
+        "APPDIR",
+    }
+)
+
+
+class ExtensionCancelledError(RuntimeError):
+    """Raised when an extension operation is cancelled during a safe stage."""
+
+
+@dataclass(frozen=True, slots=True)
+class ExtensionOperationState:
+    """Typed per-instance operation state for extension install/upgrade/uninstall."""
+
+    extension_id: str
+    extension_name: str
+    release_id: str
+    kind: str
+    stage: str
+    message: str
+    fraction: float
+    cancellable: bool = False
+    cancel_requested: bool = False
+
+
+def resolve_bwrap_binary(appdir: Path | None = None) -> str | None:
+    """Resolve bundled `$APPDIR/bin/bwrap` before falling back to host `PATH`."""
+    candidates: list[Path] = []
+    if appdir is not None:
+        candidates.append(appdir / "bin" / "bwrap")
+    env_appdir = os.environ.get("WAYDROID_AIO_APPDIR") or os.environ.get("APPDIR")
+    if env_appdir:
+        candidates.append(Path(env_appdir) / "bin" / "bwrap")
+    for candidate in candidates:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return shutil.which("bwrap")
+
+
+def build_sandbox_env(raw_env: dict[str, str]) -> dict[str, str]:
+    """Filter environment variables to a strict allowlist for bwrap extension builds."""
+    return {k: v for k, v in raw_env.items() if k in _SAFE_BUILD_ENV_KEYS}
+
 
 def detect_host_arch() -> str:
     """Detect host CPU architecture string compatible with the v2 extension catalog."""
@@ -115,6 +174,7 @@ def _validate_jailed_rel_path(
     context: str,
     *,
     checked_ancestors: set[Path] | None = None,
+    base_resolved: Path | None = None,
 ) -> Path:
     """Reject empty, absolute, NUL-containing, `..`-traversing, or symlink-escaping paths."""
     if not isinstance(raw_path, str) or not raw_path.strip():
@@ -130,39 +190,46 @@ def _validate_jailed_rel_path(
     if ".." in posix.parts:
         raise ValueError(f"{context}: path traversal ('..') not allowed: {raw_path!r}")
 
-    base_resolved = base.resolve()
-    normalized = Path(os.path.normpath(base_resolved / raw_path))
-    if normalized == base_resolved or not normalized.is_relative_to(base_resolved):
-        raise ValueError(f"{context}: path escapes {base_resolved}: {raw_path!r}")
+    root_resolved = base_resolved if base_resolved is not None else base.resolve()
+    normalized = Path(os.path.normpath(root_resolved / raw_path))
+    if normalized == root_resolved or not normalized.is_relative_to(root_resolved):
+        raise ValueError(f"{context}: path escapes {root_resolved}: {raw_path!r}")
 
     # Check the deepest existing ancestor directory to block symlink escapes (cached per parent).
     parent = normalized.parent
     if checked_ancestors is not None and parent in checked_ancestors:
         return normalized
     ancestor = parent
-    while ancestor != base_resolved and not ancestor.exists() and not ancestor.is_symlink():
+    while ancestor != root_resolved and not ancestor.exists() and not ancestor.is_symlink():
         if ancestor == ancestor.parent:
             break
         ancestor = ancestor.parent
     if ancestor.exists() or ancestor.is_symlink():
         resolved_ancestor = ancestor.resolve()
-        if not resolved_ancestor.is_relative_to(base_resolved):
-            raise ValueError(f"{context}: symlink ancestor escapes {base_resolved}: {raw_path!r}")
+        if not resolved_ancestor.is_relative_to(root_resolved):
+            raise ValueError(f"{context}: symlink ancestor escapes {root_resolved}: {raw_path!r}")
     if checked_ancestors is not None:
         checked_ancestors.add(parent)
     return normalized
 
 
-def _validate_tar_link_target(base: Path, member_path: Path, linkname: str, context: str) -> None:
+def _validate_tar_link_target(
+    base: Path,
+    member_path: Path,
+    linkname: str,
+    context: str,
+    *,
+    base_resolved: Path | None = None,
+) -> None:
     """Ensure a tar symlink or hardlink target cannot escape `base`."""
     if not linkname or "\x00" in linkname:
         raise ValueError(f"{context}: invalid link target {linkname!r}")
     if linkname.startswith("/") or PurePosixPath(linkname).is_absolute():
         raise ValueError(f"{context}: absolute link target rejected: {linkname!r}")
     target = Path(os.path.normpath(member_path.parent / linkname))
-    base_resolved = base.resolve()
-    if target != base_resolved and not target.is_relative_to(base_resolved):
-        raise ValueError(f"{context}: link target escapes {base_resolved}: {linkname!r}")
+    root_resolved = base_resolved if base_resolved is not None else base.resolve()
+    if target != root_resolved and not target.is_relative_to(root_resolved):
+        raise ValueError(f"{context}: link target escapes {root_resolved}: {linkname!r}")
 
 
 def validate_tx_plan_paths(
@@ -215,7 +282,11 @@ def validate_tx_plan_paths(
                 raise ValueError(f"Step {idx} ({action}): 'files' must be a list")
             for rel in files:
                 _validate_jailed_rel_path(
-                    overlay_dir, rel, f"step {idx} ({action})", checked_ancestors=checked_overlay
+                    overlay_dir,
+                    rel,
+                    f"step {idx} ({action})",
+                    checked_ancestors=checked_overlay,
+                    base_resolved=overlay_dir,
                 )
 
         elif action == "extract_overlay":
@@ -245,6 +316,7 @@ def validate_tx_plan_paths(
                             name,
                             f"step {idx} (extract_overlay member)",
                             checked_ancestors=checked_overlay,
+                            base_resolved=overlay_dir,
                         )
                         member_paths.append(norm_member)
                         if member.issym():
@@ -253,6 +325,7 @@ def validate_tx_plan_paths(
                                 norm_member,
                                 member.linkname,
                                 f"step {idx} (extract_overlay symlink)",
+                                base_resolved=overlay_dir,
                             )
                             symlink_paths.add(norm_member)
                         if member.islnk() and member.linkname:
@@ -261,6 +334,7 @@ def validate_tx_plan_paths(
                                 member.linkname,
                                 f"step {idx} (extract_overlay hardlink)",
                                 checked_ancestors=checked_overlay,
+                                base_resolved=overlay_dir,
                             )
                     if symlink_paths:
                         for norm_member in member_paths:
@@ -390,6 +464,13 @@ class ExtensionManager:
         self._fetch_lock = asyncio.Lock()
         self._lock = asyncio.Lock()
         self._active_op: tuple[str, str, str] | None = None
+        self._op_state: ExtensionOperationState | None = None
+        self._cancel_requested: bool = False
+        self._active_build_proc: asyncio.subprocess.Process | None = None
+        self._android_ver_cache_key: (
+            tuple[tuple[int, int] | None, tuple[int, int] | None] | None
+        ) = None
+        self._android_ver_cache_val: str = ""
         self._last_progress: dict[str, tuple[str, str, float]] = {}
         self._operation_logs: dict[str, list[str]] = {}
         self._listeners: dict[str, list[EventCallback]] = {}
@@ -415,24 +496,76 @@ class ExtensionManager:
 
     # --- Properties & status ---
 
+    def _prop_stat_key(self) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+        def _stat_one(p: Path) -> tuple[int, int] | None:
+            try:
+                st = p.stat()
+                return (st.st_mtime_ns, st.st_size)
+            except OSError:
+                return None
+
+        return (
+            _stat_one(self.instance_dir / "waydroid.prop"),
+            _stat_one(self.instance_dir / "waydroid_base.prop"),
+        )
+
     @property
     def current_android_version(self) -> str:
         if self.instance_service is None:
             return ""
+        stat_key = self._prop_stat_key()
+        if self._android_ver_cache_key == stat_key:
+            return self._android_ver_cache_val
         getter = getattr(self.instance_service, "get_android_version", None)
         if callable(getter):
             try:
-                return str(getter() or "")
+                val = str(getter() or "")
             except Exception:
-                return ""
-        return ""
+                val = ""
+        else:
+            val = ""
+        self._android_ver_cache_key = stat_key
+        self._android_ver_cache_val = val
+        return val
 
     @property
     def active_operation(self) -> tuple[str, str, str] | None:
         return self._active_op
 
+    @property
+    def operation_state(self) -> ExtensionOperationState | None:
+        return self._op_state
+
     def is_busy(self) -> bool:
         return self._active_op is not None
+
+    def request_cancel(self) -> bool:
+        """Request cooperative cancellation during safe (pre-commit) stages."""
+        if self._op_state is None or not self._op_state.cancellable:
+            return False
+        self._cancel_requested = True
+        self._op_state = ExtensionOperationState(
+            extension_id=self._op_state.extension_id,
+            extension_name=self._op_state.extension_name,
+            release_id=self._op_state.release_id,
+            kind=self._op_state.kind,
+            stage=self._op_state.stage,
+            message=_("Cancelling…"),
+            fraction=self._op_state.fraction,
+            cancellable=False,
+            cancel_requested=True,
+        )
+        proc = self._active_build_proc
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        return True
+
+    def _check_safe_cancel(self) -> None:
+        if self._cancel_requested:
+            raise ExtensionCancelledError(_("Extension operation cancelled."))
 
     def get_operation_logs(self, extension_id: str) -> list[str]:
         return list(self._operation_logs.get(extension_id, []))
@@ -658,9 +791,28 @@ class ExtensionManager:
         stage: str,
         message: str,
         fraction: float,
+        *,
+        cancellable: bool | None = None,
     ) -> None:
         clamped = max(0.0, min(1.0, fraction))
         self._last_progress[extension_id] = (stage, message, clamped)
+        if self._op_state is not None and self._op_state.extension_id == extension_id:
+            is_cancellable = (
+                cancellable
+                if cancellable is not None
+                else (stage in ("downloading", "building") and not self._cancel_requested)
+            )
+            self._op_state = ExtensionOperationState(
+                extension_id=extension_id,
+                extension_name=self._op_state.extension_name,
+                release_id=release_id,
+                kind=self._op_state.kind,
+                stage=stage,
+                message=message,
+                fraction=clamped,
+                cancellable=is_cancellable,
+                cancel_requested=self._cancel_requested,
+            )
         self._emit("operation-progress", extension_id, release_id, stage, message, clamped)
 
     def _emit_log(self, extension_id: str, line: str) -> None:
@@ -673,14 +825,23 @@ class ExtensionManager:
     def _fail_operation(self, extension_id: str, release_id: str, error: Exception) -> None:
         self._emit_log(extension_id, f"ERROR: {error}")
         last = self.get_last_progress(extension_id)
+        stage = "cancelled" if isinstance(error, ExtensionCancelledError) else "failed"
+        msg = (
+            str(error)
+            if isinstance(error, ExtensionCancelledError)
+            else _("Operation failed: {0}").format(error)
+        )
         self._emit_progress(
             extension_id,
             release_id,
-            "failed",
-            _("Operation failed: {0}").format(error),
+            stage,
+            msg,
             last[2] if last else 0.0,
+            cancellable=False,
         )
         self._active_op = None
+        self._op_state = None
+        self._cancel_requested = False
         self._emit("operation-failed", extension_id, release_id, str(error))
 
     async def _build_package_fakeroot(
@@ -690,10 +851,20 @@ class ExtensionManager:
         package_name: str,
         version: str,
     ) -> tuple[Path, list[str]]:
-        """Build an extension recipe in an unprivileged fakeroot environment."""
+        """Build an extension recipe in a fail-closed bwrap + fakeroot sandbox."""
+        bwrap_bin = resolve_bwrap_binary(self.bridge.appdir)
+        if not bwrap_bin:
+            raise RuntimeError(
+                _(
+                    "Bubblewrap (bwrap) is required to build extensions safely. "
+                    "Install bubblewrap on your host or use the official AppImage."
+                )
+            )
+
         srcdir = startdir / "src"
         pkgdir = startdir / "pkg"
-        archive_name = f"{package_name}-{version}.tar.gz"
+        # Use uncompressed .tar for ephemeral local staging to eliminate gzip CPU overhead.
+        archive_name = f"{package_name}-{version}.tar"
         archive_path = startdir / archive_name
         manifest_path = startdir / "manifest.json"
 
@@ -710,12 +881,12 @@ class ExtensionManager:
             "    prepare\n"
             "fi\n"
             "package\n"
-            'tar -czpf "$archive" -C "$pkgdir" .\n'
+            'tar -cpf "$archive" -C "$pkgdir" .\n'
         )
 
         sandbox_home = startdir / ".sandbox-home"
         sandbox_home.mkdir(parents=True, exist_ok=True)
-        env = bundled_environment(
+        base_env = bundled_environment(
             {
                 "CARCH": self.arch,
                 "SDK": self.android_version_to_sdk(self.current_android_version),
@@ -732,17 +903,17 @@ class ExtensionManager:
             fakeroot_candidates = [str(bundled_fakeroot)]
         else:
             fakeroot_candidates = ["fakeroot"]
-            if shutil.which("fakeroot-sysv", path=env.get("PATH", "")):
+            if shutil.which("fakeroot-sysv", path=base_env.get("PATH", "")):
                 fakeroot_candidates.append("fakeroot-sysv")
 
-        bwrap_bin = shutil.which("bwrap")
-
         def _wrap_bwrap(cmd: list[str]) -> list[str]:
-            if not bwrap_bin:
-                return cmd
             bwrap_cmd = [
                 bwrap_bin,
                 "--unshare-net",
+                "--unshare-pid",
+                "--unshare-ipc",
+                "--unshare-uts",
+                "--new-session",
                 "--die-with-parent",
                 "--proc",
                 "/proc",
@@ -762,27 +933,37 @@ class ExtensionManager:
 
         last_rc = 1
         for fakeroot_bin in fakeroot_candidates:
+            self._check_safe_cancel()
             inner_argv = [fakeroot_bin, "bash", "-c", build_script]
             argv = _wrap_bwrap(inner_argv)
             self._emit_log(
                 extension_id,
-                f"$ {'bwrap ' if bwrap_bin else ''}{fakeroot_bin} bash -c <EXTENSION build>",
+                f"$ {bwrap_bin} {fakeroot_bin} bash -c <EXTENSION build>",
+            )
+            raw_env = (
+                base_env
+                if fakeroot_bin == str(bundled_fakeroot)
+                else host_environment(base_env, system_path=True)
             )
             proc = await asyncio.create_subprocess_exec(
                 *argv,
+                stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env=env
-                if fakeroot_bin == str(bundled_fakeroot)
-                else host_environment(env, system_path=True),
+                env=build_sandbox_env(raw_env),
             )
-            assert proc.stdout is not None
-            async for raw_line in proc.stdout:
-                self._emit_log(
-                    extension_id,
-                    raw_line.decode("utf-8", errors="replace").rstrip("\r\n"),
-                )
-            last_rc = await proc.wait()
+            self._active_build_proc = proc
+            try:
+                assert proc.stdout is not None
+                async for raw_line in proc.stdout:
+                    self._emit_log(
+                        extension_id,
+                        raw_line.decode("utf-8", errors="replace").rstrip("\r\n"),
+                    )
+                last_rc = await proc.wait()
+            finally:
+                self._active_build_proc = None
+            self._check_safe_cancel()
             if last_rc == 0:
                 break
             shutil.rmtree(srcdir, ignore_errors=True)
@@ -917,18 +1098,31 @@ class ExtensionManager:
                 for c in plan.conflicts_to_remove
                 if c.extension_id in self.installed
             ]
+            self._cancel_requested = False
             self._active_op = (extension_id, release.id, plan.kind.value)
+            self._op_state = ExtensionOperationState(
+                extension_id=extension_id,
+                extension_name=plan.extension.name,
+                release_id=release.id,
+                kind=plan.kind.value,
+                stage="downloading",
+                message=_("Starting {0}…").format(plan.extension.name),
+                fraction=0.0,
+                cancellable=True,
+            )
             self._operation_logs[extension_id] = []
             self._emit("operation-started", extension_id, release.id, plan.kind.value)
 
             work_dir = None
             try:
+                self._check_safe_cancel()
                 self._emit_progress(
                     extension_id,
                     release.id,
                     "downloading",
                     _("Downloading {0} {1}...").format(plan.extension.name, release.version),
                     0.02,
+                    cancellable=True,
                 )
                 self._emit_log(
                     extension_id,
@@ -936,6 +1130,7 @@ class ExtensionManager:
                 )
 
                 def on_dl_progress(fname: str, downloaded: int, total: int) -> None:
+                    self._check_safe_cancel()
                     if total > 0:
                         ratio = downloaded / total
                         mb_done = downloaded / (1024 * 1024)
@@ -948,7 +1143,9 @@ class ExtensionManager:
                         mb_done = downloaded / (1024 * 1024)
                         msg = _("Downloading {0} ({1:.1f} MB)").format(fname, mb_done)
                         frac = 0.20
-                    self._emit_progress(extension_id, release.id, "downloading", msg, frac)
+                    self._emit_progress(
+                        extension_id, release.id, "downloading", msg, frac, cancellable=True
+                    )
 
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
                 work_dir = tempfile.TemporaryDirectory(
@@ -958,20 +1155,32 @@ class ExtensionManager:
                 await self.downloader.download_release(
                     extension_id, release, self.arch, startdir, on_progress=on_dl_progress
                 )
+                self._check_safe_cancel()
                 self._emit_log(extension_id, f"Downloaded release assets to {startdir}")
 
                 self._emit_progress(
                     extension_id,
                     release.id,
                     "building",
-                    _("Building package in fakeroot..."),
+                    _("Building package in sandbox…"),
                     0.38,
+                    cancellable=True,
                 )
                 archive_path, installed_files = await self._build_package_fakeroot(
                     extension_id,
                     startdir,
                     release.package_name,
                     release.version,
+                )
+                self._check_safe_cancel()
+
+                self._emit_progress(
+                    extension_id,
+                    release.id,
+                    "applying",
+                    _("Applying changes via Host Bridge…"),
+                    0.55,
+                    cancellable=False,
                 )
 
                 exec_plan = build_install_execution_plan(
@@ -1011,16 +1220,20 @@ class ExtensionManager:
                     host_progress_range=(0.55, 0.97),
                 )
 
-                self._emit_progress(extension_id, release.id, "completed", _("Completed"), 1.0)
+                self._emit_progress(
+                    extension_id, release.id, "completed", _("Completed"), 1.0, cancellable=False
+                )
                 self._emit_log(extension_id, f"Successfully completed {plan.kind.value}.")
                 self._active_op = None
+                self._op_state = None
+                self._cancel_requested = False
                 self._emit("installed-changed")
                 self._emit(
                     "operation-completed",
                     extension_id,
                     release.id,
                     plan.kind.value,
-                    json.dumps(list(plan.notices), ensure_ascii=False),
+                    tuple(plan.notices),
                 )
                 return plan
             except Exception as exc:
@@ -1029,6 +1242,8 @@ class ExtensionManager:
                 raise
             finally:
                 self._active_op = None
+                self._op_state = None
+                self._cancel_requested = False
                 if work_dir is not None:
                     work_dir.cleanup()
 
@@ -1043,7 +1258,18 @@ class ExtensionManager:
                 inst, restore_seccomp=self._confirmed_seccomp_restore(plan, restore_seccomp)
             )
 
+            self._cancel_requested = False
             self._active_op = (extension_id, inst.release_id, OperationKind.UNINSTALL.value)
+            self._op_state = ExtensionOperationState(
+                extension_id=extension_id,
+                extension_name=plan.extension.name,
+                release_id=inst.release_id,
+                kind=OperationKind.UNINSTALL.value,
+                stage="uninstalling",
+                message=_("Uninstalling {0}…").format(plan.extension.name),
+                fraction=0.10,
+                cancellable=False,
+            )
             self._operation_logs[extension_id] = []
             self._emit(
                 "operation-started",
@@ -1059,6 +1285,7 @@ class ExtensionManager:
                     "uninstalling",
                     _("Uninstalling {0}...").format(plan.extension.name),
                     0.10,
+                    cancellable=False,
                 )
                 self._emit_log(
                     extension_id,
@@ -1074,16 +1301,24 @@ class ExtensionManager:
                     host_progress_range=(0.20, 0.85),
                 )
 
-                self._emit_progress(extension_id, inst.release_id, "completed", _("Completed"), 1.0)
+                self._emit_progress(
+                    extension_id,
+                    inst.release_id,
+                    "completed",
+                    _("Completed"),
+                    1.0,
+                    cancellable=False,
+                )
                 self._emit_log(extension_id, "Successfully completed uninstall.")
                 self._active_op = None
+                self._op_state = None
                 self._emit("installed-changed")
                 self._emit(
                     "operation-completed",
                     extension_id,
                     inst.release_id,
                     OperationKind.UNINSTALL.value,
-                    json.dumps(list(plan.notices), ensure_ascii=False),
+                    tuple(plan.notices),
                 )
                 return plan
             except Exception as exc:
@@ -1092,3 +1327,4 @@ class ExtensionManager:
                 raise
             finally:
                 self._active_op = None
+                self._op_state = None
