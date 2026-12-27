@@ -219,7 +219,9 @@ class MappingProfilesDialog(EmulatorPreferences):
             option(
                 _("Open file location"),
                 "folder-open-symbolic",
-                lambda key: Gio.AppInfo.launch_default_for_uri(lib.folder.as_uri(), None),
+                lambda key: Gtk.FileLauncher.new(Gio.File.new_for_path(str(lib.folder))).launch(
+                    self, None, None, None
+                ),
             )
             option(_("Delete"), "user-trash-symbolic", self.delete)
 

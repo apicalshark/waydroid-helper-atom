@@ -70,7 +70,7 @@ class GamepadPreview(Adw.PreferencesPage):
     @staticmethod
     def _reading(group, title):
         row = Adw.ActionRow(title=title)
-        label = Gtk.Label(css_classes=["numeric", "dim-label"])
+        label = Gtk.Label(css_classes=["numeric", "dimmed"])
         row.add_suffix(label)
         group.add(row)
         return label

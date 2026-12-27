@@ -49,7 +49,7 @@ class TriggerThresholds(ConfigItem):
 
         def draw(area, cr, width, height):
             y = height / 2
-            color = area.get_style_context().get_color()
+            color = area.get_color()
             cr.set_source_rgba(color.red, color.green, color.blue, 0.35)
             cr.set_line_width(3)
             cr.move_to(8, y)

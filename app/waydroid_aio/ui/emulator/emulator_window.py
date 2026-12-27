@@ -734,9 +734,10 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
     def _on_shortcut(self, _controller, keyval, _keycode, state) -> bool:
         if hasattr(self, "get_visible_dialog") and self.get_visible_dialog():
             return False
+        mods = state & Gtk.accelerator_get_default_mod_mask()
         if self.profiles.edit:
             if keyval == Gdk.KEY_Menu or (
-                keyval == Gdk.KEY_F10 and state & Gdk.ModifierType.SHIFT_MASK
+                keyval == Gdk.KEY_F10 and mods & Gdk.ModifierType.SHIFT_MASK
             ):
                 width, height = self.screen_geometry.get_host_resolution()
                 self._show_widget_creation_menu(width // 2, height // 2)
@@ -748,7 +749,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             return False
         if (
             not self.key_mapping_handler.ime_visible
-            and state & Gdk.ModifierType.CONTROL_MASK
+            and mods & Gdk.ModifierType.CONTROL_MASK
             and keyval in (Gdk.KEY_bracketleft, Gdk.KEY_bracketright)
         ):
             self.cycle_profile(1 if keyval == Gdk.KEY_bracketright else -1)
@@ -756,10 +757,10 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         if keyval == Gdk.KEY_F9:
             self.tools.screenshot()
             return True
-        if keyval == Gdk.KEY_0 and state & Gdk.ModifierType.CONTROL_MASK:
+        if keyval == Gdk.KEY_0 and mods & Gdk.ModifierType.CONTROL_MASK:
             self.toolbar.volume.popup()
             return True
-        if keyval in (Gdk.KEY_g, Gdk.KEY_G) and state == Gdk.ModifierType.ALT_MASK:
+        if keyval in (Gdk.KEY_g, Gdk.KEY_G) and mods == Gdk.ModifierType.ALT_MASK:
             self.toggle_mini()
             return True
         if keyval == Gdk.KEY_F11:
@@ -935,8 +936,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         if self.location_window is None or self.location_window.closed:
             win = VirtualLocationWindow(self, location_service)
             self.location_window = win
-            win.connect("unrealize", lambda *_: setattr(self, "location_window", None))
-        self.location_window.present()
+            win.connect("closed", lambda *_: setattr(self, "location_window", None))
+        self.location_window.present(self)
 
     def open_media_manager(self) -> None:
         serial = getattr(self.scrcpy_lifecycle.adb_helper, "serial", None)

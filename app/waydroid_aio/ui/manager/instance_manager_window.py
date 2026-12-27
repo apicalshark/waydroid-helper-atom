@@ -23,6 +23,7 @@ from waydroid_aio.core.host import bundled_tool_path
 from waydroid_aio.core.instance_service import InstanceService, SessionState
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
 from waydroid_aio.core.log import logger
+from waydroid_aio.ui.diagnostics_dialog import DiagnosticsDialog
 
 from .base_image_dialog import BaseImageDialog
 from .extension_view import ExtensionView
@@ -102,6 +103,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             ("download-images", lambda *_: self.open_base_image_dialog()),
             ("refresh", lambda *_: asyncio.create_task(self.probe_all_status())),
             ("retrieve-gsf", lambda *_: self.open_gsf_dialog()),
+            ("diagnostics", lambda *_: self.open_diagnostics()),
             ("about", lambda *_: self.open_about_dialog()),
         ):
             act = Gio.SimpleAction.new(name, None)
@@ -109,14 +111,20 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             group.add_action(act)
         self.insert_action_group("manager", group)
 
+        app = self.get_application()
+        if app is not None:
+            app.set_accels_for_action("manager.new-instance", ["<Control>n"])
+            app.set_accels_for_action("manager.refresh", ["F5", "<Control>r"])
+            app.set_accels_for_action("manager.diagnostics", ["<Control><Shift>d"])
+
     # --- UI construction ---
 
     def _build_ui(self) -> None:
         self.toast_overlay = Adw.ToastOverlay()
         toolbar_view = Adw.ToolbarView()
 
-        # Header bar (always show Minimize, Maximize, Close)
-        header = Adw.HeaderBar(decoration_layout=":minimize,maximize,close")
+        # Header bar (respect user desktop window button layout)
+        header = Adw.HeaderBar()
         self.view_stack = Adw.ViewStack()
 
         switcher = Adw.ViewSwitcher(
@@ -215,6 +223,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 ),
                 None,
                 ("dialog-password-symbolic", _("Retrieve GSF ID…"), self.open_gsf_dialog),
+                ("utilities-system-monitor-symbolic", _("Diagnostics…"), self.open_diagnostics),
                 ("help-about-symbolic", _("About Waydroid AIO"), self.open_about_dialog),
             ],
         )
@@ -246,6 +255,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             "search-mode-enabled",
             GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE,
         )
+        self.view_stack.connect("notify::visible-child-name", self._on_tab_changed)
         toolbar_view.add_top_bar(self.search_bar)
 
         # Missing Base Image Pool banner
@@ -387,7 +397,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         action_bar.append(spacer)
 
         self.pool_summary = Gtk.Label(valign=Gtk.Align.CENTER)
-        self.pool_summary.add_css_class("dim-label")
+        self.pool_summary.add_css_class("dimmed")
         self.pool_summary.add_css_class("caption")
         action_bar.append(self.pool_summary)
 
@@ -576,7 +586,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             xalign=0,
             selectable=True,
         )
-        remove_note.add_css_class("dim-label")
+        remove_note.add_css_class("dimmed")
         remove_note.add_css_class("caption")
         body.append(remove_note)
 
@@ -1270,6 +1280,16 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                     break
 
         dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def _on_tab_changed(self, stack: Adw.ViewStack, _pspec) -> None:
+        on_instances = stack.get_visible_child_name() == "instances"
+        self.search_bar.set_key_capture_widget(self if on_instances else None)
+        if not on_instances and self.search_toggle.get_active():
+            self.search_toggle.set_active(False)
+
+    def open_diagnostics(self) -> None:
+        dialog = DiagnosticsDialog(self, aio_home=self.store.aio_home)
         dialog.present(self)
 
     def open_about_dialog(self) -> None:

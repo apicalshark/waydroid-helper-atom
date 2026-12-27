@@ -62,18 +62,25 @@ async def search_places(query: str) -> list[Place]:
     return results
 
 
-class VirtualLocationWindow(Adw.Window):
-    """Pure-Libadwaita window for setting or clearing virtual GPS coordinates."""
+def validate_coordinates(latitude: float, longitude: float) -> tuple[float, float]:
+    """Validate WGS84 latitude [-90, 90] and longitude [-180, 180]."""
+    if not (-90.0 <= latitude <= 90.0):
+        raise ValueError(_("Latitude must be between -90 and 90 degrees."))
+    if not (-180.0 <= longitude <= 180.0):
+        raise ValueError(_("Longitude must be between -180 and 180 degrees."))
+    return latitude, longitude
+
+
+class VirtualLocationWindow(Adw.Dialog):
+    """Pure-Libadwaita Adw.Dialog for setting or clearing virtual GPS coordinates."""
 
     def __init__(self, parent: Gtk.Window, service) -> None:
         super().__init__(
-            application=parent.get_application(),
-            transient_for=parent,
-            destroy_with_parent=True,
             title=_("Virtual Location"),
-            default_width=760,
-            default_height=540,
+            content_width=760,
+            content_height=540,
         )
+        self._parent = parent
         self.service = service
         self.selection: Place | None = None
         self.search_task: asyncio.Task | None = None
@@ -83,11 +90,10 @@ class VirtualLocationWindow(Adw.Window):
         self.marker = None
         self.press = None
 
-        self.connect("close-request", lambda *_: self.busy)
-        self.connect("unrealize", self._dismissed)
+        self.connect("closed", self._dismissed)
 
         self.toasts = Adw.ToastOverlay()
-        self.set_content(self.toasts)
+        self.set_child(self.toasts)
         view = Adw.ToolbarView()
         self.toasts.set_child(view)
 
@@ -362,6 +368,11 @@ class VirtualLocationWindow(Adw.Window):
             return
         place = self.selection
         if enable and place is not None:
+            try:
+                validate_coordinates(place.latitude, place.longitude)
+            except ValueError as err:
+                self._toast(str(err))
+                return
             place = replace(
                 place,
                 altitude=self.alt.get_value(),
