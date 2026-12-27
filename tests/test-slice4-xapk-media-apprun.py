@@ -236,3 +236,123 @@ def test_apprun_dbus_policy_matches_rendered_username(tmp_path: Path):
     assert _run_match(installed_other, "alice") != 0
     assert _run_match(installed_raw, "alice") != 0
     assert _run_match(tmp_path / "missing.conf", "alice") != 0
+
+
+def test_xapk_prefilter_extracts_only_selected_members_and_stages_in_aio_home(
+    tmp_path, monkeypatch
+):
+    mod = _load_xapk_module()
+    aio_home = tmp_path / "aio"
+    monkeypatch.setenv("WAYDROID_AIO_HOME", str(aio_home))
+
+    xapk = tmp_path / "prefilter.xapk"
+    manifest = {
+        "package_name": "com.example.prefilter",
+        "split_apks": [
+            {"file": "base.apk", "id": "base"},
+            {"file": "config.x86_64.apk", "id": "x86_64"},
+            {"file": "config.armeabi_v7a.apk", "id": "armv7"},
+        ],
+    }
+    with zipfile.ZipFile(xapk, "w") as zf:
+        zf.writestr("manifest.json", json.dumps(manifest))
+        zf.writestr("base.apk", b"BASE")
+        zf.writestr("config.x86_64.apk", b"X86_64")
+        zf.writestr("config.armeabi_v7a.apk", b"ARMV7_SHOULD_NOT_EXTRACT")
+        zf.writestr("unused_extra.bin", b"EXTRA")
+
+    extract_dir = tmp_path / "extract"
+    plan = mod.plan_install(
+        xapk, "192.168.240.112:5555", extract_dir=extract_dir, target_abis=["x86_64"]
+    )
+    assert [p.name for p in plan.apk_files] == ["base.apk", "config.x86_64.apk"]
+    assert (extract_dir / "base.apk").is_file()
+    assert (extract_dir / "config.x86_64.apk").is_file()
+    # Unselected split, unused files, and manifest.json must NOT be extracted
+    assert not (extract_dir / "config.armeabi_v7a.apk").exists()
+    assert not (extract_dir / "unused_extra.bin").exists()
+    assert not (extract_dir / "manifest.json").exists()
+
+    # Staging cache dir resolves under WAYDROID_AIO_HOME/cache
+    assert mod._staging_cache_dir() == aio_home / "cache"
+
+
+def test_media_service_uses_single_batched_find_stat_command(monkeypatch):
+    from waydroid_aio.core.media_service import MediaService
+
+    svc = MediaService("192.168.240.112:5555")
+    captured_scripts: list[str] = []
+
+    async def fake_cmd(*args, **kwargs):
+        captured_scripts.append(str(args[1]))
+        return (
+            b"directory\t4096\t/sdcard/Pictures/Screenshots\n"
+            b"regular file\t102400\t/sdcard/Pictures/photo 1.jpg\n"
+        )
+
+    monkeypatch.setattr(svc._adb, "device_command", fake_cmd)
+    entries = asyncio.run(svc.list_dir("/sdcard/Pictures"))
+    assert len(captured_scripts) == 1
+    assert "find" in captured_scripts[0]
+    assert "stat -L" in captured_scripts[0]
+    assert "wc -c" not in captured_scripts[0]
+    assert len(entries) == 2
+    assert entries[0].name == "Screenshots" and entries[0].is_dir and entries[0].size == 0
+    assert entries[1].name == "photo 1.jpg" and not entries[1].is_dir and entries[1].size == 102400
+
+
+def test_transfer_coordinator_lifecycle_retry_and_breadcrumbs(tmp_path):
+    from waydroid_aio.core.transfer_coordinator import TransferCoordinator, build_breadcrumbs
+
+    assert build_breadcrumbs("/sdcard/Pictures", "/sdcard/Pictures/2026/Vacation") == [
+        ("Pictures", "/sdcard/Pictures"),
+        ("2026", "/sdcard/Pictures/2026"),
+        ("Vacation", "/sdcard/Pictures/2026/Vacation"),
+    ]
+
+    attempts = {"count": 0}
+
+    class FakeMedia:
+        def __init__(self, serial: str):
+            self.serial = serial
+
+        async def push(self, local_path: Path, remote_dir: str) -> None:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("transient adb error")
+
+        async def pull(self, remote_path: str, local_dir: Path) -> Path:
+            return local_dir / Path(remote_path).name
+
+    async def _run():
+        coord = TransferCoordinator(
+            lambda: "192.168.240.112:5555",
+            media_service_factory=FakeMedia,
+        )
+        sample = tmp_path / "pic.png"
+        sample.write_bytes(b"PNG")
+        t1 = coord.enqueue_push(sample, "/sdcard/Pictures")
+        await asyncio.sleep(0.05)
+        assert t1.status == "failed"
+        assert "transient" in t1.error
+
+        t2 = coord.retry_task(t1.id)
+        assert t2 is not None
+        await asyncio.sleep(0.05)
+        assert t2.status == "completed"
+
+    asyncio.run(_run())
+
+
+def test_cold_launch_open_files_hooks_present():
+    mgr_text = (
+        APP_DIR / "waydroid_aio" / "ui" / "manager" / "instance_manager_window.py"
+    ).read_text(encoding="utf-8")
+    emu_text = (APP_DIR / "waydroid_aio" / "ui" / "emulator" / "emulator_window.py").read_text(
+        encoding="utf-8"
+    )
+    assert "_initial_probe_done" in mgr_text
+    assert "_pending_open_packages" in mgr_text
+    assert "_launch_emulator_with_packages" in mgr_text
+    assert "def handle_open_files(" in emu_text
+    assert "_pending_open_packages" in emu_text

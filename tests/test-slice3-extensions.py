@@ -255,3 +255,129 @@ def test_bridge_run_ext_tx_uses_single_fd_and_tar_filter():
     assert 'getattr(os, "O_NOFOLLOW", 0)' in text
     assert "Copy source escapes staging cache" in text
     assert "extract_overlay: archive escapes staging cache" in text
+
+
+def _make_ext_manager(tmp_path: Path):
+    from waydroid_aio.core.bridge_client import BridgeClient
+    from waydroid_aio.core.extensions.manager import ExtensionManager
+    from waydroid_aio.core.instance_service import InstanceService
+    from waydroid_aio.core.instance_store import InstanceConfig
+
+    aio_home = tmp_path / "aio"
+    cfg = InstanceConfig(id="default", name="Default", slot=0)
+    inst_dir = cfg.instance_dir(aio_home)
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    bridge = BridgeClient(aio_home=aio_home)
+    inst_svc = InstanceService(inst_dir)
+    return ExtensionManager(cfg, aio_home, bridge, instance_service=inst_svc), inst_dir
+
+
+def test_bwrap_resolution_prefers_appdir_and_fails_closed(tmp_path, monkeypatch):
+    from waydroid_aio.core.extensions import manager as ext_mgr
+
+    appdir = tmp_path / "appdir"
+    bin_dir = appdir / "bin"
+    bin_dir.mkdir(parents=True)
+    bundled_bwrap = bin_dir / "bwrap"
+    bundled_bwrap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    bundled_bwrap.chmod(0o755)
+
+    monkeypatch.setenv("APPDIR", str(appdir))
+    assert ext_mgr.resolve_bwrap_binary() == str(bundled_bwrap)
+
+    # Without APPDIR or PATH bwrap, resolve_bwrap_binary returns None and build fails closed
+    monkeypatch.delenv("APPDIR", raising=False)
+    monkeypatch.delenv("WAYDROID_AIO_APPDIR", raising=False)
+    monkeypatch.setattr(ext_mgr.shutil, "which", lambda _name: None)
+    assert ext_mgr.resolve_bwrap_binary() is None
+
+    mgr, _inst_dir = _make_ext_manager(tmp_path)
+    stage_dir = tmp_path / "stage"
+    stage_dir.mkdir()
+    (stage_dir / "EXTENSION").write_text("package() { :; }\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="bwrap|bubblewrap"):
+        asyncio.run(mgr._build_package_fakeroot("demo", stage_dir, "demo", "1.0.0"))
+
+
+def test_build_sandbox_env_allowlist(tmp_path):
+    from waydroid_aio.core.extensions.manager import build_sandbox_env
+
+    raw = {
+        "AWS_SECRET_ACCESS_KEY": "super-secret",
+        "GITHUB_TOKEN": "ghp_secret",
+        "LANG": "C.UTF-8",
+        "HOME": str(tmp_path),
+        "TMPDIR": str(tmp_path),
+        "CARCH": "x86_64",
+    }
+    env = build_sandbox_env(raw)
+    assert "AWS_SECRET_ACCESS_KEY" not in env
+    assert "GITHUB_TOKEN" not in env
+    assert env["CARCH"] == "x86_64"
+    assert env["HOME"] == str(tmp_path)
+    assert env["TMPDIR"] == str(tmp_path)
+    assert env["LANG"] == "C.UTF-8"
+
+
+def test_extension_manager_caches_android_version_with_mtime_invalidation(tmp_path):
+    mgr, inst_dir = _make_ext_manager(tmp_path)
+    (inst_dir / "waydroid_base.prop").write_text("ro.build.version.release=13\n", encoding="utf-8")
+
+    assert mgr.current_android_version == "13"
+    # Second access hits cache
+    assert mgr.current_android_version == "13"
+
+    # Writing waydroid.prop invalidates cache via mtime_ns + size
+    (inst_dir / "waydroid.prop").write_text("ro.build.version.release=14\n", encoding="utf-8")
+    assert mgr.current_android_version == "14"
+
+
+def test_extension_operation_state_and_cooperative_cancel(tmp_path):
+    from waydroid_aio.core.extensions.manager import (
+        ExtensionCancelledError,
+        ExtensionOperationState,
+    )
+
+    mgr, _inst_dir = _make_ext_manager(tmp_path)
+    assert mgr.operation_state is None
+    assert not mgr.request_cancel()
+
+    mgr._op_state = ExtensionOperationState(
+        extension_id="demo",
+        extension_name="Demo",
+        release_id="demo:1.0",
+        kind="install",
+        stage="downloading",
+        message="Downloading...",
+        fraction=0.2,
+        cancellable=True,
+    )
+    assert mgr.request_cancel()
+    assert mgr._cancel_requested
+    with pytest.raises(ExtensionCancelledError):
+        mgr._check_safe_cancel()
+
+
+def test_diagnostics_surfaces_bwrap_status(monkeypatch):
+    from waydroid_aio.core import diagnostics_service as diag_mod
+
+    monkeypatch.setattr(diag_mod, "_resolve_bwrap", lambda: None)
+    missing = diag_mod._check_bwrap()
+    assert "bwrap" in missing.name.lower()
+    assert missing.status in ("warn", "error")
+
+    monkeypatch.setattr(diag_mod, "_resolve_bwrap", lambda: "/usr/bin/bwrap")
+    present = diag_mod._check_bwrap()
+    assert "bwrap" in present.name.lower()
+    assert present.status == "ok"
+
+
+def test_extension_view_has_coalesced_rebuild_and_cancel_controls():
+    text = (APP_DIR / "waydroid_aio" / "ui" / "manager" / "extension_view.py").read_text(
+        encoding="utf-8"
+    )
+    assert "_schedule_rebuild" in text
+    assert "_suppress_instance_signal" in text
+    assert "_set_row_buttons_sensitive" in text
+    assert "op_cancel_btn" in text
+    assert "_display_name" in text

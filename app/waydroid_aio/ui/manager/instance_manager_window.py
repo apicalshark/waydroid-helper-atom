@@ -64,11 +64,28 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
 
         self._install_actions()
         self._build_ui()
+        self._restore_window_geometry()
         self.refresh_instances()
         GLib.idle_add(self._schedule_startup_tasks)
         self._status_poll_id = GLib.timeout_add_seconds(3, self._on_status_poll_tick)
         self.connect("notify::is-active", self._on_window_active_changed)
         self.connect("close-request", self._on_close_request)
+
+    def _restore_window_geometry(self) -> None:
+        prefs = self._read_prefs()
+        width = prefs.get("window_width")
+        height = prefs.get("window_height")
+        if isinstance(width, int) and isinstance(height, int) and width >= 480 and height >= 360:
+            self.set_default_size(width, height)
+        if bool(prefs.get("window_maximized", False)):
+            self.maximize()
+
+    def _save_window_geometry(self) -> None:
+        w, h = self.get_default_size()
+        if w >= 480 and h >= 360:
+            self._write_pref("window_width", int(w))
+            self._write_pref("window_height", int(h))
+        self._write_pref("window_maximized", bool(self.is_maximized()))
 
     # --- Lightweight local preferences (SELinux banner dismissal) ---
 
@@ -104,6 +121,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             ("refresh", lambda *_: asyncio.create_task(self.probe_all_status())),
             ("retrieve-gsf", lambda *_: self.open_gsf_dialog()),
             ("diagnostics", lambda *_: self.open_diagnostics()),
+            ("shortcuts", lambda *_: self.open_shortcuts_dialog()),
             ("about", lambda *_: self.open_about_dialog()),
         ):
             act = Gio.SimpleAction.new(name, None)
@@ -116,6 +134,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             app.set_accels_for_action("manager.new-instance", ["<Control>n"])
             app.set_accels_for_action("manager.refresh", ["F5", "<Control>r"])
             app.set_accels_for_action("manager.diagnostics", ["<Control><Shift>d"])
+            app.set_accels_for_action("manager.shortcuts", ["<Control>question"])
 
     # --- UI construction ---
 
@@ -138,6 +157,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             label=_("File"),
             items=[
                 ("list-add-symbolic", _("New Android Instance…"), self.open_new_instance_dialog),
+                ("document-open-symbolic", _("Restore Backup…"), self.open_restore_backup_dialog),
                 ("folder-download-symbolic", _("Base Image Pool…"), self.open_base_image_dialog),
                 None,
                 (
@@ -224,6 +244,11 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 None,
                 ("dialog-password-symbolic", _("Retrieve GSF ID…"), self.open_gsf_dialog),
                 ("utilities-system-monitor-symbolic", _("Diagnostics…"), self.open_diagnostics),
+                (
+                    "preferences-desktop-keyboard-shortcuts-symbolic",
+                    _("Keyboard Shortcuts"),
+                    self.open_shortcuts_dialog,
+                ),
                 ("help-about-symbolic", _("About Waydroid AIO"), self.open_about_dialog),
             ],
         )
@@ -280,6 +305,18 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         self.selinux_banner.connect("button-clicked", lambda *_: self.open_selinux_binder_dialog())
         toolbar_view.add_top_bar(self.selinux_banner)
 
+        # Startup binder preflight banner
+        binder_present = Path("/dev/binderfs").exists() or Path("/dev/binder").exists()
+        self.binder_banner = Adw.Banner(
+            title=_(
+                "Linux binder kernel support was not detected — Android Instances require binder_linux."
+            ),
+            button_label=_("Diagnostics"),
+            revealed=not binder_present,
+        )
+        self.binder_banner.connect("button-clicked", lambda *_: self.open_diagnostics())
+        toolbar_view.add_top_bar(self.binder_banner)
+
         # Page 1: Instances
         instances_page = self._build_instances_page()
         page_inst = self.view_stack.add_titled(instances_page, "instances", _("Instances"))
@@ -298,6 +335,31 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         pool_page = self._build_image_pool_page()
         page_pool = self.view_stack.add_titled(pool_page, "pool", _("Base Image Pool"))
         page_pool.set_icon_name("drive-harddisk-symbolic")
+
+        # Contextual bottom batch selection bar
+        self.batch_bar = Gtk.ActionBar(revealed=False)
+        self._batch_count_label = Gtk.Label(xalign=0)
+        self.batch_bar.pack_start(self._batch_count_label)
+        batch_start_bottom = Gtk.Button(label=_("Start Selected"))
+        batch_start_bottom.add_css_class("suggested-action")
+        batch_start_bottom.set_action_name("manager.batch-start")
+        batch_stop_bottom = Gtk.Button(label=_("Stop Selected"))
+        batch_stop_bottom.set_action_name("manager.batch-stop")
+        batch_delete_bottom = Gtk.Button(label=_("Delete Selected"))
+        batch_delete_bottom.add_css_class("destructive-action")
+        batch_delete_bottom.set_action_name("manager.batch-delete")
+        self.batch_bar.pack_end(batch_delete_bottom)
+        self.batch_bar.pack_end(batch_stop_bottom)
+        self.batch_bar.pack_end(batch_start_bottom)
+        toolbar_view.add_bottom_bar(self.batch_bar)
+
+        # Adaptive bottom view switcher bar for narrow widths
+        self.switcher_bar = Adw.ViewSwitcherBar(stack=self.view_stack, reveal=False)
+        toolbar_view.add_bottom_bar(self.switcher_bar)
+        narrow = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 680sp"))
+        narrow.add_setter(self.switcher_bar, "reveal", True)
+        narrow.add_setter(switcher, "visible", False)
+        self.add_breakpoint(narrow)
 
         toolbar_view.set_content(self.view_stack)
         self.toast_overlay.set_child(toolbar_view)
@@ -681,6 +743,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         self.batch_start_btn.set_label(
             _("Batch Start ({n})").format(n=count) if count > 0 else _("Batch Start")
         )
+        if hasattr(self, "batch_bar"):
+            self._batch_count_label.set_label(_("{n} selected").format(n=count))
+            self.batch_bar.set_revealed(count > 0)
 
     # --- Status probing (unprivileged, zero pkexec) ---
 
@@ -692,6 +757,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     def _on_close_request(self, *_args) -> bool:
+        self._save_window_geometry()
         if self._status_poll_id:
             GLib.source_remove(self._status_poll_id)
             self._status_poll_id = 0
@@ -740,6 +806,12 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 row = self._rows.get(cfg.id)
                 if row is not None:
                     row.set_runtime_state(running=running, ip_address=ip)
+            self._initial_probe_done = True
+            pending = getattr(self, "_pending_open_packages", None)
+            if pending:
+                queued = list(pending)
+                pending.clear()
+                self._dispatch_open_packages(queued)
         finally:
             self._probing_status = False
 
@@ -1215,17 +1287,36 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             self.show_toast(_("No Android Instance available"))
             return
         service = InstanceService(instance_id=target.id, slot=target.slot)
-        dialog = GsfDialog(self, service)
+        all_instances = [
+            (f"{cfg.name} (slot {cfg.slot})", InstanceService(instance_id=cfg.id, slot=cfg.slot))
+            for cfg in self.store.list_instances()
+        ]
+        dialog = GsfDialog(self, service, instances=all_instances)
         dialog.present(self)
 
     def handle_open_files(self, paths: list[Path]) -> None:
         """Handle App Package files opened via CLI or desktop file association."""
-        from waydroid_aio.core.xapk_service import install_app_package, is_supported_package
+        from waydroid_aio.core.xapk_service import is_supported_package
 
         packages = [p for p in paths if is_supported_package(p) and p.is_file()]
         if not packages:
             self.show_toast(_("Unsupported file type. Open .apk, .apks, .apkm, or .xapk files."))
             return
+
+        if not getattr(self, "_initial_probe_done", False):
+            pending = getattr(self, "_pending_open_packages", None)
+            if pending is None:
+                self._pending_open_packages = []
+                pending = self._pending_open_packages
+            pending.extend(packages)
+            self.show_toast(_("Checking running Android Instances before installing…"))
+            self._schedule_status_probe()
+            return
+
+        self._dispatch_open_packages(packages)
+
+    def _dispatch_open_packages(self, packages: list[Path]) -> None:
+        from waydroid_aio.core.xapk_service import install_app_package
 
         running = [
             (cfg, ip)
@@ -1234,10 +1325,34 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             if is_run and ip
         ]
         if not running:
+            instances = self.store.list_instances()
             names = ", ".join(p.name for p in packages)
-            self.show_toast(
-                _("Start an Android Instance first, then install: {names}").format(names=names)
+            if not instances:
+                self.show_toast(
+                    _("Create and start an Android Instance first, then install: {names}").format(
+                        names=names
+                    )
+                )
+                return
+            target_cfg = instances[0]
+            dialog = Adw.AlertDialog(
+                heading=_("No Running Android Instance"),
+                body=_("Start '{name}' to install {pkgs}?").format(
+                    name=target_cfg.name, pkgs=names
+                ),
             )
+            dialog.add_response("cancel", _("Cancel"))
+            dialog.add_response("start", _("Start & Install"))
+            dialog.set_response_appearance("start", Adw.ResponseAppearance.SUGGESTED)
+            dialog.set_default_response("start")
+            dialog.set_close_response("cancel")
+
+            def on_start_response(_dlg: Adw.AlertDialog, response: str) -> None:
+                if response == "start":
+                    self._launch_emulator_with_packages(target_cfg, packages)
+
+            dialog.connect("response", on_start_response)
+            dialog.present(self)
             return
 
         async def _install_all(serial: str, inst_name: str) -> None:
@@ -1282,6 +1397,22 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         dialog.connect("response", on_response)
         dialog.present(self)
 
+    def _launch_emulator_with_packages(self, cfg: InstanceConfig, packages: list[Path]) -> None:
+        """Start a stopped Android Instance and pass queued App Packages to its Emulator Window."""
+        from waydroid_aio.entrypoint import clean_owned_graphics_env
+
+        launcher_bin = bundled_tool_path("waydroid-aio")
+        base_argv = [launcher_bin] if launcher_bin else [sys.executable, sys.argv[0]]
+        argv = [*base_argv, "--instance", cfg.id, *(str(p) for p in packages)]
+        try:
+            launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
+            clean_env = clean_owned_graphics_env()
+            launcher.set_environ([f"{k}={v}" for k, v in clean_env.items()])
+            launcher.spawnv(argv)
+            self.show_toast(_("Starting '{name}' to install App Packages…").format(name=cfg.name))
+        except Exception as exc:
+            self.show_toast(_("Could not launch '{name}': {err}").format(name=cfg.name, err=exc))
+
     def _on_tab_changed(self, stack: Adw.ViewStack, _pspec) -> None:
         on_instances = stack.get_visible_child_name() == "instances"
         self.search_bar.set_key_capture_widget(self if on_instances else None)
@@ -1291,6 +1422,38 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
     def open_diagnostics(self) -> None:
         dialog = DiagnosticsDialog(self, aio_home=self.store.aio_home)
         dialog.present(self)
+
+    def open_shortcuts_dialog(self) -> None:
+        if hasattr(Adw, "ShortcutsDialog"):
+            dialog = Adw.ShortcutsDialog()
+            sec_mgr = Adw.ShortcutsSection(title=_("Instance Manager"))
+            for title, accel in (
+                (_("New Android Instance"), "<Control>n"),
+                (_("Refresh Status"), "F5"),
+                (_("Open Diagnostics"), "<Control><Shift>d"),
+                (_("Keyboard Shortcuts"), "<Control>question"),
+            ):
+                sec_mgr.add(Adw.ShortcutsItem(title=title, accelerator=accel))
+            dialog.add(sec_mgr)
+            sec_emu = Adw.ShortcutsSection(title=_("Emulator Window"))
+            for title, accel in (
+                (_("Key Mapping"), "F1"),
+                (_("Screenshot"), "F9"),
+                (_("Start / Stop Screen Recording"), "<Shift>F9"),
+                (_("Toggle Fullscreen"), "F11"),
+                (_("Toggle Control Hints"), "F12"),
+                (_("Toggle Mini Mode"), "<Alt>g"),
+                (_("Volume"), "<Control>0"),
+            ):
+                sec_emu.add(Adw.ShortcutsItem(title=title, accelerator=accel))
+            dialog.add(sec_emu)
+            dialog.present(self)
+        else:
+            self.show_toast(
+                _(
+                    "Shortcuts: Ctrl+N New, F5 Refresh, F11 Fullscreen, F9 Screenshot, Shift+F9 Record"
+                )
+            )
 
     def open_about_dialog(self) -> None:
         about = Adw.AboutDialog(

@@ -9,7 +9,7 @@ on:
       draft:
         description: "Create GitHub Release as a draft"
         type: boolean
-        default: false
+        default: true
       prerelease:
         description: "Mark GitHub Release as a prerelease"
         type: boolean
@@ -26,38 +26,50 @@ jobs:
   verify:
     name: Verify Release Candidate
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tag_name: ${{ steps.version.outputs.tag_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Extract and verify version against tag
+      - name: Extract version, verify tag parity, and reject existing release
         id: version
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           meson_version=$(awk -F"'" '/version:/ {print $2; exit}' app/meson.build)
           if [ -z "$meson_version" ]; then
             echo "ERROR: Could not parse version from app/meson.build" >&2
             exit 1
           fi
-          echo "version=$meson_version" >> "$GITHUB_OUTPUT"
-          if [ "$REF_TYPE" = "tag" ]; then
-            expected_tag="v${meson_version}"
-            if [ "$REF_NAME" != "$expected_tag" ]; then
-              echo "ERROR: Tag '$REF_NAME' does not match app/meson.build version '$meson_version' (expected '$expected_tag')" >&2
-              exit 1
-            fi
+          expected_tag="v${meson_version}"
+          if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "$expected_tag" ]; then
+            echo "ERROR: Tag '$REF_NAME' does not match app/meson.build version '$meson_version' (expected '$expected_tag')" >&2
+            exit 1
           fi
+          tag_name="${expected_tag}"
+          if gh api "repos/${REPO}/releases/tags/${tag_name}" >/dev/null 2>&1; then
+            echo "ERROR: GitHub Release for tag '${tag_name}' already exists; refusing to overwrite assets." >&2
+            exit 1
+          fi
+          echo "version=${meson_version}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${tag_name}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python 3.12
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: pyproject.toml
+          cache-dependency-path: |
+            requirements-test.txt
+            requirements-lint.txt
 
       - name: Cache Ruff and Mypy analysis caches
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -65,14 +77,14 @@ jobs:
           path: |
             .ruff_cache
             .mypy_cache
-          key: lint-caches-${{ runner.os }}-py3.12-${{ hashFiles('pyproject.toml', 'app/waydroid_aio/**/*.py', 'tests/**/*.py') }}
+          key: lint-caches-${{ runner.os }}-py3.12-${{ hashFiles('pyproject.toml', 'requirements-lint.txt', 'app/waydroid_aio/**/*.py', 'tests/**/*.py') }}
           restore-keys: |
-            lint-caches-${{ runner.os }}-py3.12-${{ hashFiles('pyproject.toml') }}-
+            lint-caches-${{ runner.os }}-py3.12-${{ hashFiles('pyproject.toml', 'requirements-lint.txt') }}-
             lint-caches-${{ runner.os }}-py3.12-
 
-      - name: Install verification tools
+      - name: Install pinned verification tools
         run: |
-          python -m pip install pytest ruff mypy
+          python -m pip install -r requirements-test.txt -r requirements-lint.txt
           if ! command -v shellcheck >/dev/null 2>&1; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq shellcheck
@@ -99,17 +111,18 @@ jobs:
           bash -n runtime/waydroid-aio-bridge tests/test-fs-guard.sh
           gcc -Wall -Wextra -fsyntax-only packaging/fakeroot-wrap.c
 
-  release:
-    name: Build, Attest & Publish AppImage
+  build:
+    name: Build Release AppImage (Read-Only Credentials)
     needs: verify
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     permissions:
-      contents: write
-      id-token: write
-      attestations: write
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -126,8 +139,8 @@ jobs:
             type=gha
           cache-to: type=gha,mode=max,scope=arch-builder
 
-      - name: Build full release AppImage with smoke test
-        run: ./docker/build-in-docker.sh
+      - name: Build full release AppImage with read-only workspace mount
+        run: WORKSPACE_RO=1 ./docker/build-in-docker.sh
 
       - name: Verify generated AppImage checksums
         run: |
@@ -137,17 +150,55 @@ jobs:
             sha256sum -c "$f"
           done
 
-      - name: Generate SLSA build provenance attestation
+      - name: Upload built release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist-${{ needs.verify.outputs.version }}
+          path: |
+            dist/*.AppImage
+            dist/*.AppImage.sha256
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Attest & Publish GitHub Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download built release artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: release-dist-${{ needs.verify.outputs.version }}
+          path: dist
+
+      - name: Re-verify SHA-256 checksums before attesting
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          for f in *.AppImage.sha256; do
+            sha256sum -c "$f"
+          done
+
+      - name: Generate SLSA build provenance attestations
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: "dist/*.AppImage"
+          subject-path: |
+            dist/*.AppImage
+            dist/SHA256SUMS
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', needs.verify.outputs.version) }}
-          draft: ${{ inputs.draft || false }}
+          tag_name: ${{ needs.verify.outputs.tag_name }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
           prerelease: ${{ inputs.prerelease || false }}
+          overwrite_files: false
           generate_release_notes: true
           files: |
             dist/*.AppImage

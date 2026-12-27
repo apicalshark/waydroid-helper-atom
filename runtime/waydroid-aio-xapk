@@ -16,6 +16,8 @@ import os
 import posixpath
 import re
 import shlex
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,6 +27,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 SUPPORTED_EXTENSIONS = (".apk", ".apks", ".apkm", ".xapk")
+MAX_EXTRACT_BYTES = int(os.environ.get("WAYDROID_AIO_XAPK_MAX_BYTES", str(8 * 1024 * 1024 * 1024)))
 
 DEFAULT_ABI_PRIORITY = ("x86_64", "arm64-v8a", "armeabi-v7a", "x86", "armeabi")
 
@@ -202,15 +205,67 @@ def select_split_apks(
     return base_apks + selected_abi_apks + other_splits
 
 
-def safe_extract_zip(archive_path: Path, extract_dir: Path) -> None:
-    """Extract a zip archive into extract_dir while guarding against zip-slip paths."""
+def _is_zip_symlink(member: zipfile.ZipInfo) -> bool:
+    mode = member.external_attr >> 16
+    return stat.S_ISLNK(mode)
+
+
+def _validate_zip_member_path(root: Path, filename: str) -> Path:
+    if not filename or "\x00" in filename:
+        raise ValueError(f"Unsafe zip member path: {filename!r}")
+    member_path = (root / filename).resolve()
+    if root != member_path and root not in member_path.parents:
+        raise ValueError(f"Unsafe zip member path: {filename}")
+    return member_path
+
+
+def _extract_selected_members(
+    zf: zipfile.ZipFile,
+    extract_dir: Path,
+    members: Sequence[zipfile.ZipInfo],
+    *,
+    max_bytes: int = MAX_EXTRACT_BYTES,
+) -> None:
+    """Extract only pre-validated `members` into `extract_dir`, guarding symlinks and total size."""
+    root = extract_dir.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    total_bytes = 0
+    for member in members:
+        if _is_zip_symlink(member):
+            raise ValueError(f"Symlink zip member rejected: {member.filename}")
+        dest = _validate_zip_member_path(root, member.filename)
+        if member.is_dir():
+            continue
+        if member.file_size > max_bytes:
+            raise ValueError(
+                f"Zip member {member.filename} exceeds extraction size limit ({max_bytes} bytes)"
+            )
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(member, "r") as src, dest.open("wb") as dst:
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > max_bytes:
+                    raise ValueError(
+                        f"Extracted archive content exceeds size limit ({max_bytes} bytes)"
+                    )
+                dst.write(chunk)
+
+
+def safe_extract_zip(
+    archive_path: Path, extract_dir: Path, *, max_bytes: int = MAX_EXTRACT_BYTES
+) -> None:
+    """Extract a zip archive into extract_dir while guarding against zip-slip, symlinks, and bombs."""
     root = extract_dir.resolve()
     with zipfile.ZipFile(archive_path, "r") as zf:
-        for member in zf.infolist():
-            member_path = (root / member.filename).resolve()
-            if root != member_path and root not in member_path.parents:
-                raise ValueError(f"Unsafe zip member path: {member.filename}")
-        zf.extractall(root)
+        members = zf.infolist()
+        for member in members:
+            if _is_zip_symlink(member):
+                raise ValueError(f"Symlink zip member rejected: {member.filename}")
+            _validate_zip_member_path(root, member.filename)
+        _extract_selected_members(zf, root, members, max_bytes=max_bytes)
 
 
 def parse_xapk_manifest(extract_dir: Path) -> dict:
@@ -225,19 +280,55 @@ def parse_xapk_manifest(extract_dir: Path) -> dict:
     return data
 
 
-def _discover_apks(extract_dir: Path) -> list[Path]:
-    found: list[Path] = []
-    for path in extract_dir.rglob("*.apk"):
-        if "__MACOSX" in path.parts:
+def _parse_xapk_manifest_from_zip(
+    zf: zipfile.ZipFile, member_map: dict[str, zipfile.ZipInfo]
+) -> dict:
+    """Read and parse manifest.json directly from the ZIP archive in memory."""
+    info = member_map.get("manifest.json")
+    if info is None:
+        return {}
+    if info.file_size > 16 * 1024 * 1024:
+        raise ValueError("XAPK manifest.json is unexpectedly large")
+    raw = zf.read(info)
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("XAPK manifest.json must be a JSON object")
+    return data
+
+
+def _index_zip_members(zf: zipfile.ZipFile, extract_dir: Path) -> dict[str, zipfile.ZipInfo]:
+    """Validate all ZIP members against zip-slip/symlinks and return normalized relative path map."""
+    root = extract_dir.resolve()
+    members: dict[str, zipfile.ZipInfo] = {}
+    for info in zf.infolist():
+        if _is_zip_symlink(info):
+            raise ValueError(f"Symlink zip member rejected: {info.filename}")
+        dest = _validate_zip_member_path(root, info.filename)
+        if info.is_dir():
             continue
-        if path.is_file():
-            found.append(path)
-    return sorted(found)
+        rel = dest.relative_to(root).as_posix()
+        if "__MACOSX" in Path(rel).parts:
+            continue
+        members[rel] = info
+    return members
 
 
-def _discover_xapk_obbs(extract_dir: Path, manifest: dict) -> list[tuple[Path, str]]:
-    """Collect (local_obb_path, remote_sdcard_path) pairs from manifest expansions & Android/obb/."""
-    obbs: list[tuple[Path, str]] = []
+def _discover_apks_from_members(
+    extract_dir: Path, member_map: dict[str, zipfile.ZipInfo]
+) -> list[Path]:
+    root = extract_dir.resolve()
+    found = [root / rel for rel in sorted(member_map) if rel.lower().endswith(".apk")]
+    return found
+
+
+def _discover_xapk_obbs_from_members(
+    extract_dir: Path,
+    manifest: dict,
+    member_map: dict[str, zipfile.ZipInfo],
+) -> list[tuple[Path, str, zipfile.ZipInfo]]:
+    """Collect (local_obb_path, remote_sdcard_path, zip_info) pairs from manifest & Android/obb/."""
+    root = extract_dir.resolve()
+    obbs: list[tuple[Path, str, zipfile.ZipInfo]] = []
     seen_remote: set[str] = set()
     package_name = manifest.get("package_name")
 
@@ -249,8 +340,10 @@ def _discover_xapk_obbs(extract_dir: Path, manifest: dict) -> list[tuple[Path, s
             rel_file = entry.get("file")
             if not rel_file:
                 continue
-            local_path = _validate_extract_member(extract_dir, str(rel_file), "expansion")
-            if not local_path.is_file():
+            local_path = _validate_extract_member(root, str(rel_file), "expansion")
+            rel_key = local_path.relative_to(root).as_posix()
+            zinfo = member_map.get(rel_key)
+            if zinfo is None:
                 continue
             install_path = entry.get("install_path")
             if install_path:
@@ -266,21 +359,38 @@ def _discover_xapk_obbs(extract_dir: Path, manifest: dict) -> list[tuple[Path, s
                 )
             if remote_path not in seen_remote:
                 seen_remote.add(remote_path)
-                obbs.append((local_path, remote_path))
+                obbs.append((local_path, remote_path, zinfo))
 
-    # Fallback scan for Android/obb/<pkg>/*.obb files not explicitly listed in expansions
-    obb_root = extract_dir / "Android" / "obb"
-    if obb_root.is_dir():
-        for obb_path in sorted(obb_root.rglob("*.obb")):
-            if not obb_path.is_file():
-                continue
-            rel = obb_path.relative_to(extract_dir).as_posix()
+    # Fallback scan for Android/obb/<pkg>/*.obb entries in the archive
+    for rel, zinfo in sorted(member_map.items()):
+        if rel.startswith("Android/obb/") and rel.lower().endswith(".obb"):
+            local_path = root / rel
             remote_path = _validate_remote_obb_path(posixpath.join("/sdcard", rel))
             if remote_path not in seen_remote:
                 seen_remote.add(remote_path)
-                obbs.append((obb_path, remote_path))
+                obbs.append((local_path, remote_path, zinfo))
 
     return obbs
+
+
+def _staging_cache_dir() -> Path:
+    """Resolve `WAYDROID_AIO_HOME/cache` for portable XAPK staging with symlink protection."""
+    aio_home_env = os.environ.get("WAYDROID_AIO_HOME")
+    if aio_home_env:
+        base = Path(aio_home_env).expanduser()
+    else:
+        xdg_data = os.environ.get("XDG_DATA_HOME")
+        if xdg_data:
+            base = Path(xdg_data).expanduser() / "waydroid-aio"
+        else:
+            base = Path.home() / ".local" / "share" / "waydroid-aio"
+    cache_dir = base / "cache"
+    if cache_dir.is_symlink():
+        raise ValueError(f"Refusing to stage XAPK in symlinked cache directory: {cache_dir}")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    if cache_dir.is_symlink():
+        raise ValueError(f"Refusing to stage XAPK in symlinked cache directory: {cache_dir}")
+    return cache_dir
 
 
 def _build_apk_install_cmd(adb_bin: str, serial: str, apk_files: Sequence[Path]) -> list[str]:
@@ -311,7 +421,7 @@ def plan_install(
     target_abis: Sequence[str] | None = None,
     adb_bin: str = "adb",
 ) -> InstallPlan:
-    """Inspect an App Package (.apk/.apks/.apkm/.xapk) and build the ADB command plan."""
+    """Inspect an App Package (.apk/.apks/.apkm/.xapk), pre-filter in memory, and extract only selected entries."""
     pkg = Path(package_path)
     if not pkg.is_file():
         raise FileNotFoundError(f"Package file not found: {pkg}")
@@ -335,56 +445,66 @@ def plan_install(
     if extract_dir is None:
         raise ValueError("extract_dir is required for archive packages (.apks, .apkm, .xapk)")
 
-    safe_extract_zip(pkg, extract_dir)
+    root = extract_dir.resolve()
+    with zipfile.ZipFile(pkg, "r") as zf:
+        member_map = _index_zip_members(zf, root)
 
-    if ext in (".apks", ".apkm"):
-        raw_apks = _discover_apks(extract_dir)
-        selected_apks = select_split_apks(raw_apks, target_abis)
-        if not selected_apks:
-            raise ValueError(f"No .apk files found inside {pkg.name}")
-        cmd = _build_apk_install_cmd(adb_bin, serial, selected_apks)
-        return InstallPlan(
-            package_type=ext.lstrip("."),
-            package_name=None,
-            apk_files=selected_apks,
-            obb_files=[],
-            adb_commands=[cmd],
+        if ext in (".apks", ".apkm"):
+            raw_apks = _discover_apks_from_members(root, member_map)
+            selected_apks = select_split_apks(raw_apks, target_abis)
+            if not selected_apks:
+                raise ValueError(f"No .apk files found inside {pkg.name}")
+            selected_members = [member_map[p.relative_to(root).as_posix()] for p in selected_apks]
+            _extract_selected_members(zf, root, selected_members)
+            cmd = _build_apk_install_cmd(adb_bin, serial, selected_apks)
+            return InstallPlan(
+                package_type=ext.lstrip("."),
+                package_name=None,
+                apk_files=selected_apks,
+                obb_files=[],
+                adb_commands=[cmd],
+            )
+
+        # .xapk handling: parse manifest.json in memory, pre-filter splits and OBBs, extract only selected
+        manifest = _parse_xapk_manifest_from_zip(zf, member_map)
+        package_name = (
+            manifest.get("package_name") if isinstance(manifest.get("package_name"), str) else None
         )
 
-    # .xapk handling
-    manifest = parse_xapk_manifest(extract_dir)
-    package_name = (
-        manifest.get("package_name") if isinstance(manifest.get("package_name"), str) else None
-    )
+        candidate_apks: list[Path] = []
+        split_apks = manifest.get("split_apks")
+        if isinstance(split_apks, list) and split_apks:
+            for entry in split_apks:
+                if isinstance(entry, dict) and entry.get("file"):
+                    apk_path = _validate_extract_member(root, str(entry["file"]), "split_apk")
+                    rel_key = apk_path.relative_to(root).as_posix()
+                    if rel_key in member_map:
+                        candidate_apks.append(apk_path)
 
-    candidate_apks: list[Path] = []
-    split_apks = manifest.get("split_apks")
-    if isinstance(split_apks, list) and split_apks:
-        for entry in split_apks:
-            if isinstance(entry, dict) and entry.get("file"):
-                apk_path = _validate_extract_member(extract_dir, str(entry["file"]), "split_apk")
-                if apk_path.is_file():
-                    candidate_apks.append(apk_path)
+        if not candidate_apks:
+            candidate_apks = _discover_apks_from_members(root, member_map)
 
-    if not candidate_apks:
-        candidate_apks = _discover_apks(extract_dir)
+        selected_apks = select_split_apks(candidate_apks, target_abis)
+        if not selected_apks:
+            raise ValueError(f"No installable .apk files found inside XAPK archive {pkg.name}")
 
-    selected_apks = select_split_apks(candidate_apks, target_abis)
-    if not selected_apks:
-        raise ValueError(f"No installable .apk files found inside XAPK archive {pkg.name}")
+        obb_triples = _discover_xapk_obbs_from_members(root, manifest, member_map)
+        members_to_extract = [member_map[p.relative_to(root).as_posix()] for p in selected_apks] + [
+            zinfo for _lp, _rp, zinfo in obb_triples
+        ]
+        _extract_selected_members(zf, root, members_to_extract)
 
-    obb_files = _discover_xapk_obbs(extract_dir, manifest)
+        obb_files = [(local_path, remote_path) for local_path, remote_path, _zinfo in obb_triples]
+        adb_commands = [_build_apk_install_cmd(adb_bin, serial, selected_apks)]
+        adb_commands.extend(_build_obb_commands(adb_bin, serial, obb_files))
 
-    adb_commands = [_build_apk_install_cmd(adb_bin, serial, selected_apks)]
-    adb_commands.extend(_build_obb_commands(adb_bin, serial, obb_files))
-
-    return InstallPlan(
-        package_type="xapk",
-        package_name=package_name,
-        apk_files=selected_apks,
-        obb_files=obb_files,
-        adb_commands=adb_commands,
-    )
+        return InstallPlan(
+            package_type="xapk",
+            package_name=package_name,
+            apk_files=selected_apks,
+            obb_files=obb_files,
+            adb_commands=adb_commands,
+        )
 
 
 def install_package(
@@ -406,11 +526,17 @@ def install_package(
     else:
         target_abis = list(DEFAULT_ABI_PRIORITY)
 
-    with tempfile.TemporaryDirectory(prefix="waydroid-aio-xapk-") as tmpdir:
+    staging_parent = _staging_cache_dir() if ext != ".apk" else None
+    tmpdir_path = (
+        Path(tempfile.mkdtemp(prefix="xapk-", dir=str(staging_parent)))
+        if staging_parent is not None
+        else None
+    )
+    try:
         plan = plan_install(
             package_path=pkg,
             serial=serial,
-            extract_dir=Path(tmpdir) if ext != ".apk" else None,
+            extract_dir=tmpdir_path,
             target_abis=target_abis,
             adb_bin=adb_bin,
         )
@@ -453,6 +579,9 @@ def install_package(
                     pushed_obbs.append(cmd[5])
 
         return plan
+    finally:
+        if tmpdir_path is not None:
+            shutil.rmtree(tmpdir_path, ignore_errors=True)
 
 
 def _rollback_partial_install(

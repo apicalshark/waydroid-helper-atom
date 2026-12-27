@@ -76,21 +76,18 @@ class GamepadDiagram(Gtk.Widget):
         self.queue_draw()
 
     def _palette(self):
-        context = self.get_style_context()
-        foreground = self.get_color() if hasattr(self, "get_color") else context.get_color()
-        _, background = context.lookup_color("view_bg_color")
+        foreground = self.get_color()
         manager = self._style_manager or Adw.StyleManager.get_for_display(self.get_display())
+        dark = manager.get_dark()
+        bg_rgb = (0.14, 0.14, 0.16) if dark else (0.98, 0.98, 0.98)
         if hasattr(manager, "get_accent_color_rgba"):
             accent = manager.get_accent_color_rgba()
         else:
-            # libadwaita before 1.6 exposes its accent through named CSS colors.
-            found, accent = context.lookup_color("accent_bg_color")
-            if not found:
-                accent = foreground
+            accent = foreground
         return ArtworkPalette(
             foreground.to_string(),
             accent.to_string(),
-            (background.red, background.green, background.blue),
+            bg_rgb,
             (foreground.red, foreground.green, foreground.blue),
             manager.get_high_contrast(),
         )

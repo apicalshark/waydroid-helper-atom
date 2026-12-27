@@ -70,6 +70,10 @@ class InstanceRow(Adw.ActionRow):
             tooltip_text=_("Launch Android Instance"),
         )
         self.start_btn.add_css_class("flat")
+        self.start_btn.update_property(
+            [Gtk.AccessibleProperty.LABEL],
+            [_("Launch {name}").format(name=config.name)],
+        )
         self.start_btn.connect("clicked", lambda *_: on_start(self.config))
         actions.append(self.start_btn)
 
@@ -78,6 +82,10 @@ class InstanceRow(Adw.ActionRow):
             tooltip_text=_("Open Emulator Window"),
         )
         self.window_btn.add_css_class("flat")
+        self.window_btn.update_property(
+            [Gtk.AccessibleProperty.LABEL],
+            [_("Open Emulator Window for {name}").format(name=config.name)],
+        )
         self.window_btn.connect("clicked", lambda *_: on_open_window(self.config))
         actions.append(self.window_btn)
 
@@ -86,6 +94,10 @@ class InstanceRow(Adw.ActionRow):
             tooltip_text=_("Stop Android Instance"),
         )
         self.stop_btn.add_css_class("flat")
+        self.stop_btn.update_property(
+            [Gtk.AccessibleProperty.LABEL],
+            [_("Stop {name}").format(name=config.name)],
+        )
         self.stop_btn.connect("clicked", lambda *_: on_stop(self.config))
         actions.append(self.stop_btn)
 
@@ -94,6 +106,10 @@ class InstanceRow(Adw.ActionRow):
             tooltip_text=_("Clone Android Instance"),
         )
         self.clone_btn.add_css_class("flat")
+        self.clone_btn.update_property(
+            [Gtk.AccessibleProperty.LABEL],
+            [_("Clone {name}").format(name=config.name)],
+        )
         self.clone_btn.connect("clicked", lambda *_: on_clone(self.config))
         actions.append(self.clone_btn)
 
@@ -104,6 +120,10 @@ class InstanceRow(Adw.ActionRow):
                 tooltip_text=_("Back Up Android Instance…"),
             )
             self.backup_btn.add_css_class("flat")
+            self.backup_btn.update_property(
+                [Gtk.AccessibleProperty.LABEL],
+                [_("Back Up {name}").format(name=config.name)],
+            )
             self.backup_btn.connect("clicked", lambda *_: on_backup(self.config))
             actions.append(self.backup_btn)
 
@@ -112,6 +132,10 @@ class InstanceRow(Adw.ActionRow):
             tooltip_text=_("Instance Settings"),
         )
         self.settings_btn.add_css_class("flat")
+        self.settings_btn.update_property(
+            [Gtk.AccessibleProperty.LABEL],
+            [_("Settings for {name}").format(name=config.name)],
+        )
         self.settings_btn.connect("clicked", lambda *_: on_settings(self.config))
         actions.append(self.settings_btn)
 
@@ -120,6 +144,10 @@ class InstanceRow(Adw.ActionRow):
             tooltip_text=_("Delete Android Instance"),
         )
         self.delete_btn.add_css_class("flat")
+        self.delete_btn.update_property(
+            [Gtk.AccessibleProperty.LABEL],
+            [_("Delete {name}").format(name=config.name)],
+        )
         self.delete_btn.set_visible(config.id != "default")
         self.delete_btn.connect("clicked", lambda *_: on_delete(self.config))
         actions.append(self.delete_btn)

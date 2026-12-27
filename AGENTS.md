@@ -42,6 +42,9 @@ Key architectural decisions are recorded in [docs/adr/](./docs/adr/) (`0001`–`
 Run tests, linting, type checks, and syntax checks before completing changes (matching `.github/workflows/ci.yml`):
 
 ```sh
+# Install pinned test and lint tools (matching CI)
+pip install -r requirements-test.txt -r requirements-lint.txt
+
 # Unit, integration, and static guard tests
 pytest tests/
 bash tests/test-fs-guard.sh

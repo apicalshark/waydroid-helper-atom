@@ -8,15 +8,13 @@ from waydroid_aio.engine.emulator_preferences import add_switch_row
 from waydroid_aio.engine.gamepad_preview import GamepadPreview
 
 
-class GamepadSettingsWindow(Adw.PreferencesWindow):
+class GamepadSettingsWindow(Adw.PreferencesDialog):
     def __init__(self, parent, pad):
         super().__init__(
             title=pad.name,
-            transient_for=parent,
-            modal=True,
-            destroy_with_parent=True,
             search_enabled=False,
         )
+        self._parent = parent
         self.pad = pad
         page = Adw.PreferencesPage()
         self.add(page)
@@ -49,6 +47,9 @@ class GamepadSettingsWindow(Adw.PreferencesWindow):
         test.add_suffix(start)
         test.set_activatable_widget(start)
         advanced.add(test)
+
+    def present(self, parent=None):
+        super().present(parent or self._parent)
 
     def _rename(self, entry):
         name = entry.get_text().strip()

@@ -53,16 +53,20 @@ class EmulatorTabs:
 
         self.view = Adw.TabView(visible=False)
         if hasattr(self.view, "set_shortcuts"):
-            self.view.set_shortcuts(Adw.TabViewShortcuts(0))
+            self.view.set_shortcuts(
+                Adw.TabViewShortcuts.CONTROL_TAB
+                | Adw.TabViewShortcuts.CONTROL_SHIFT_TAB
+                | Adw.TabViewShortcuts.CONTROL_PAGE_UP
+                | Adw.TabViewShortcuts.CONTROL_PAGE_DOWN
+            )
 
-        self.home_page = self.view.append(Gtk.Box())
+        self.home_page = self.view.append_pinned(Gtk.Box())
         self.home_page.set_title("Waydroid")
         self.home_page.set_tooltip(_("Android Home"))
         self.home_page.set_icon(Gio.ThemedIcon.new_from_names(["waydroid", APP_ID]))
 
         self.tab_bar = Adw.TabBar(view=self.view, autohide=False, expand_tabs=False, hexpand=True)
         self.tab_bar.add_css_class("inline")
-        self._hide_home_close_button(self.tab_bar)
 
         self.bar = Gtk.Box(spacing=2, hexpand=True)
         self.bar.append(self.view)

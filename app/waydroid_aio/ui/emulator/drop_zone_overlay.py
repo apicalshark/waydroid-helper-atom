@@ -9,9 +9,8 @@ from pathlib import Path
 
 from gi.repository import Gdk, Gtk
 
-from waydroid_aio.core.log import logger
-from waydroid_aio.core.media_service import MediaService
-from waydroid_aio.core.xapk_service import install_app_package, is_supported_package
+from waydroid_aio.core.transfer_coordinator import TransferCoordinator, TransferTask
+from waydroid_aio.core.xapk_service import is_supported_package
 
 
 class DropZoneOverlay(Gtk.Box):
@@ -22,6 +21,7 @@ class DropZoneOverlay(Gtk.Box):
         *,
         get_serial: Callable[[], str | None],
         notify: Callable[[str], None],
+        coordinator: TransferCoordinator | None = None,
     ) -> None:
         super().__init__(
             orientation=Gtk.Orientation.VERTICAL,
@@ -33,6 +33,9 @@ class DropZoneOverlay(Gtk.Box):
         )
         self._get_serial = get_serial
         self._notify = notify
+        self.coordinator = coordinator or TransferCoordinator(get_serial)
+        self.coordinator.on("completed", self._on_transfer_completed)
+        self.coordinator.on("failed", self._on_transfer_failed)
 
         card = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
@@ -107,6 +110,17 @@ class DropZoneOverlay(Gtk.Box):
             asyncio.create_task(self.push_media_files(media_files))
         return bool(packages or media_files)
 
+    def _on_transfer_completed(self, task: TransferTask) -> None:
+        if task.kind == "install_pkg":
+            self._notify(_("Installed {name}").format(name=Path(task.source).name))
+        elif task.kind == "push":
+            self._notify(
+                _("Sent {name} to {dst}").format(name=Path(task.source).name, dst=task.destination)
+            )
+
+    def _on_transfer_failed(self, task: TransferTask) -> None:
+        self._notify(_("{label} failed: {err}").format(label=task.label, err=task.error))
+
     async def install_packages(self, packages: list[Path]) -> None:
         serial = self._get_serial()
         if not serial:
@@ -114,24 +128,13 @@ class DropZoneOverlay(Gtk.Box):
             return
         for pkg in packages:
             self._notify(_("Installing {name}…").format(name=pkg.name))
-            try:
-                await install_app_package(serial, pkg)
-                self._notify(_("Installed {name}").format(name=pkg.name))
-            except Exception as exc:
-                logger.exception("Failed installing App Package %s", pkg)
-                self._notify(_("Install failed ({name}): {err}").format(name=pkg.name, err=exc))
+            self.coordinator.enqueue_install(pkg)
 
     async def push_media_files(self, files: list[Path]) -> None:
         serial = self._get_serial()
         if not serial:
             self._notify(_("Android Instance is not connected over ADB."))
             return
-        service = MediaService(serial)
         for path in files:
             self._notify(_("Sending {name} to /sdcard/Download…").format(name=path.name))
-            try:
-                await service.push(path, "/sdcard/Download")
-                self._notify(_("Sent {name} to /sdcard/Download").format(name=path.name))
-            except Exception as exc:
-                logger.exception("Failed pushing dropped file %s", path)
-                self._notify(_("Transfer failed ({name}): {err}").format(name=path.name, err=exc))
+            self.coordinator.enqueue_push(path, "/sdcard/Download")

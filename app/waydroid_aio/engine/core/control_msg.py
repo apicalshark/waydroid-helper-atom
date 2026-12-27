@@ -210,3 +210,43 @@ class InjectScrollEventMsg(ControlMsg):
             vscroll_fixed,
             self.buttons,
         )
+
+
+@dataclass
+class GetClipboardMsg(ControlMsg):
+    """scrcpy GET_CLIPBOARD control message (type 8)."""
+
+    copy_key: int = 0  # 0=none, 1=copy, 2=cut
+
+    @property
+    def msg_type(self) -> ControlMsgType:
+        return ControlMsgType.GET_CLIPBOARD
+
+    def pack(self) -> bytes:
+        return struct.pack(">BB", self.msg_type, self.copy_key & 0xFF)
+
+
+@dataclass
+class SetClipboardMsg(ControlMsg):
+    """scrcpy SET_CLIPBOARD control message (type 9)."""
+
+    text: str
+    sequence: int = 0
+    paste: bool = False
+
+    @property
+    def msg_type(self) -> ControlMsgType:
+        return ControlMsgType.SET_CLIPBOARD
+
+    def pack(self) -> bytes:
+        text_bytes = self.text.encode("utf-8")
+        return (
+            struct.pack(
+                ">BQBI",
+                self.msg_type,
+                self.sequence & 0xFFFFFFFFFFFFFFFF,
+                1 if self.paste else 0,
+                len(text_bytes),
+            )
+            + text_bytes
+        )

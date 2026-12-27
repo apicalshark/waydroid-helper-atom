@@ -1,9 +1,24 @@
 # Dependabot configuration for Waydroid AIO Desktop.
-# Note: `pip` is intentionally omitted because pyproject.toml only configures
-# lint/test/type tools (no [project.dependencies] or requirements*.txt);
-# runtime Python dependencies are managed via Arch pacman in docker/Dockerfile.arch-builder.
+# Runtime Python dependencies are managed via Arch pacman in docker/Dockerfile.arch-builder;
+# CI lint/test/typecheck tools are pinned in requirements-test.txt and requirements-lint.txt.
 version: 2
 updates:
+  - package-ecosystem: "pip"
+    directory: "/"
+    target-branch: "atomic"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci(deps)"
+    groups:
+      python-ci-tools:
+        patterns:
+          - "*"
+
   - package-ecosystem: "github-actions"
     directory: "/"
     target-branch: "atomic"

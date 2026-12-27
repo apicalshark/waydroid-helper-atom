@@ -6,6 +6,7 @@ import asyncio
 import os
 import sys
 from gettext import gettext as _
+from pathlib import Path
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
@@ -20,7 +21,7 @@ from waydroid_aio.core.log import logger
 from waydroid_aio.core.macro_store import MacroEntry, MacroStore
 from waydroid_aio.engine.android.input import AKeyEventAction
 from waydroid_aio.engine.android.keycodes import AKeyCode
-from waydroid_aio.engine.core.control_msg import InjectKeycodeMsg
+from waydroid_aio.engine.core.control_msg import InjectKeycodeMsg, SetClipboardMsg
 from waydroid_aio.engine.core.event_bus import Event, EventType
 from waydroid_aio.engine.core.handler.mapping.key_mapping_event_handler import (
     TextInputMappingHandler,
@@ -236,13 +237,36 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         frame.add_overlay(self.status_box)
 
         self.perf_hud = PerfHudOverlay(
-            self.viewport, instance_slot=self.slot, initial_mode=HudMode.HIDDEN
+            self.viewport,
+            instance_slot=self.slot,
+            initial_mode=HudMode.HIDDEN,
+            get_adb_client=lambda: self.scrcpy_lifecycle.adb_helper,
         )
         frame.add_overlay(self.perf_hud)
 
+        self._eco_mode = False
+        self._clipboard_sync_enabled = bool(
+            self.instance_config.clipboard_sync if self.instance_config is not None else True
+        )
+        self._last_synced_clipboard: str = ""
+        self._host_clipboard_handler: int = 0
+        self.event_bus.subscribe(
+            EventType.DEVICE_CLIPBOARD, self._on_device_clipboard, subscriber=self
+        )
+        self._attach_host_clipboard()
+        self.tools.on_recording_changed = self._on_capture_state_changed
+        self.recorder.on_state_changed = self._on_capture_state_changed
+
+        from waydroid_aio.core.transfer_coordinator import TransferCoordinator
+
+        self._pending_open_packages: list[Path] = []
+        self.transfer_coordinator = TransferCoordinator(
+            get_serial=lambda: getattr(self.scrcpy_lifecycle.adb_helper, "serial", None)
+        )
         self.drop_zone = DropZoneOverlay(
             get_serial=lambda: getattr(self.scrcpy_lifecycle.adb_helper, "serial", None),
             notify=self.show_notification,
+            coordinator=self.transfer_coordinator,
         )
         self.drop_zone.attach_to(frame)
         frame.add_overlay(self.drop_zone)
@@ -491,8 +515,9 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         observer = None
         gps_task: asyncio.Task[None] | None = None
         try:
-            self.boot_state.transition(BootPhase.WAITING_ANDROID)
+            self.boot_state.transition(BootPhase.STARTING_BRIDGE)
             status = await self.session.status()
+            self.boot_state.transition(BootPhase.WAITING_ANDROID)
             if (
                 status.state == SessionState.RUNNING
                 and status.wayland_display != self.session.socket
@@ -511,6 +536,10 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 raise RuntimeError(_("Could not connect the Android input controls over ADB."))
             await asyncio.wait_for(self.server.connected_event.wait(), 20)
             self.boot_state.transition(BootPhase.READY)
+            if self._pending_open_packages:
+                queued = list(self._pending_open_packages)
+                self._pending_open_packages.clear()
+                asyncio.create_task(self.drop_zone.install_packages(queued))
             self.fixed.set_visible(self.server.connected_event.is_set())
             self.viewport.set_mapping_input(self.server.connected_event.is_set())
             self._set_active_display_mode(mode)
@@ -742,6 +771,12 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 width, height = self.screen_geometry.get_host_resolution()
                 self._show_widget_creation_menu(width // 2, height // 2)
                 return True
+            if keyval in (Gdk.KEY_z, Gdk.KEY_Z) and mods & Gdk.ModifierType.CONTROL_MASK:
+                if mods & Gdk.ModifierType.SHIFT_MASK:
+                    self.redo_profile_edit()
+                else:
+                    self.undo_profile_edit()
+                return True
             self.queue_editor_refresh()
             if keyval == Gdk.KEY_Escape:
                 self.clear_all_selections()
@@ -755,7 +790,10 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             self.cycle_profile(1 if keyval == Gdk.KEY_bracketright else -1)
             return True
         if keyval == Gdk.KEY_F9:
-            self.tools.screenshot()
+            if mods & Gdk.ModifierType.SHIFT_MASK:
+                self.tools.toggle_record()
+            else:
+                self.tools.screenshot()
             return True
         if keyval == Gdk.KEY_0 and mods & Gdk.ModifierType.CONTROL_MASK:
             self.toolbar.volume.popup()
@@ -764,6 +802,9 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             self.toggle_mini()
             return True
         if keyval == Gdk.KEY_F11:
+            self.toggle_fullscreen()
+            return True
+        if keyval == Gdk.KEY_Escape and self.is_fullscreen():
             self.toggle_fullscreen()
             return True
         return False
@@ -924,13 +965,146 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
     def open_device_settings(self, page: str | None = None) -> None:
         if self.device_settings is None:
-            dialog = DeviceSettingsDialog(self, self.preferences, restart=self.restart_now)
+            dialog = DeviceSettingsDialog(
+                self,
+                self.preferences,
+                restart=self.restart_now,
+                instance_cfg=self.instance_config,
+                store=self.store,
+                bridge=self.bridge,
+                on_display_mode_saved=self._persist_display_mode_to_store,
+                on_clipboard_sync_changed=self._set_clipboard_sync_enabled,
+            )
             self.device_settings = dialog
             dialog.connect("closed", lambda *_: setattr(self, "device_settings", None))
             self._sync_display_settings()
         if page:
             self.device_settings.stack.set_visible_child_name(page)
         self.device_settings.present(self)
+
+    def _persist_display_mode_to_store(self, mode) -> None:
+        if self.instance_config is not None:
+            try:
+                self.instance_config = self.store.update_instance(
+                    self.instance_id,
+                    width=mode.width,
+                    height=mode.height,
+                    dpi=mode.dpi,
+                )
+            except Exception as exc:
+                logger.warning("Could not persist display mode to InstanceStore: %s", exc)
+
+    def _set_clipboard_sync_enabled(self, enabled: bool) -> None:
+        self._clipboard_sync_enabled = bool(enabled)
+
+    def _attach_host_clipboard(self) -> None:
+        display = self.get_display()
+        if display is None:
+            return
+        clipboard = display.get_clipboard()
+        self._host_clipboard_handler = clipboard.connect("changed", self._on_host_clipboard_changed)
+
+    def _on_host_clipboard_changed(self, clipboard: Gdk.Clipboard) -> None:
+        if not self._clipboard_sync_enabled or not self.server.connected_event.is_set():
+            return
+        clipboard.read_text_async(None, self._on_host_clipboard_text_ready)
+
+    def _on_host_clipboard_text_ready(self, clipboard: Gdk.Clipboard, result) -> None:
+        try:
+            text = clipboard.read_text_finish(result)
+        except Exception:
+            return
+        if not text or text == self._last_synced_clipboard:
+            return
+        self._last_synced_clipboard = text
+        self.event_bus.emit(Event(EventType.CONTROL_MSG, self, SetClipboardMsg(text)))
+
+    def _on_device_clipboard(self, event: Event) -> None:
+        if not self._clipboard_sync_enabled:
+            return
+        text = str(event.data or "")
+        if not text or text == self._last_synced_clipboard:
+            return
+        self._last_synced_clipboard = text
+        display = self.get_display()
+        if display is not None:
+            display.get_clipboard().set(text)
+
+    async def set_eco_mode(self, enabled: bool) -> None:
+        self._eco_mode = bool(enabled)
+        try:
+            await self.bridge.apply_limits(
+                self.slot,
+                cpu_cores=(
+                    self.instance_config.cpu_cores if self.instance_config is not None else None
+                ),
+                ram_mb=(
+                    self.instance_config.ram_limit_mb if self.instance_config is not None else None
+                ),
+                eco=self._eco_mode,
+            )
+        except Exception as exc:
+            logger.debug("Bridge apply_limits for Eco Mode failed: %s", exc)
+        if self.server.connected_event.is_set():
+            self.send_key(AKeyCode.AKEYCODE_VOLUME_MUTE)
+        self.show_notification(
+            _("Eco Mode enabled (CPU throttled & audio muted)")
+            if self._eco_mode
+            else _("Eco Mode disabled")
+        )
+
+    def _on_capture_state_changed(self, *_args) -> None:
+        if not hasattr(self, "toolbar"):
+            return
+        active = self.tools.is_recording or self.recorder.is_recording or self.recorder.is_playing
+        if self.tools.is_recording:
+            self.toolbar.record_pill.set_label(_("Stop Screen Recording"))
+        elif self.recorder.is_recording:
+            self.toolbar.record_pill.set_label(_("Stop Macro Recording"))
+        elif self.recorder.is_playing:
+            self.toolbar.record_pill.set_label(_("Stop Macro"))
+        self.toolbar.record_pill.set_visible(active)
+
+    def stop_active_capture(self) -> None:
+        if self.tools.is_recording:
+            self.tools.toggle_record()
+        if self.recorder.is_recording or self.recorder.is_playing:
+            self.recorder.stop()
+
+    def undo_profile_edit(self) -> None:
+        if self.profiles.undo():
+            self.toolbar.sync_mode()
+
+    def redo_profile_edit(self) -> None:
+        if self.profiles.redo():
+            self.toolbar.sync_mode()
+
+    def request_cancel_profile(self) -> None:
+        if not self.profiles.edit:
+            return
+        if not self.profiles.dirty():
+            self.finish_profile(False)
+            return
+        dialog = Adw.AlertDialog(
+            heading=_("Discard Unsaved Profile Changes?"),
+            body=_("Your edits to this Input Profile have not been saved."),
+        )
+        dialog.add_response("keep", _("Keep Editing"))
+        dialog.add_response("discard", _("Discard"))
+        dialog.add_response("save", _("Save"))
+        dialog.set_response_appearance("discard", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("keep")
+        dialog.set_close_response("keep")
+
+        def _respond(_dlg, response: str) -> None:
+            if response == "discard":
+                self.finish_profile(False)
+            elif response == "save":
+                self.finish_profile(True)
+
+        dialog.connect("response", _respond)
+        dialog.present(self)
 
     def open_virtual_location(self, location_service) -> None:
         if self.location_window is None or self.location_window.closed:
@@ -947,9 +1121,33 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         dialog = MediaManagerDialog(
             self,
             serial=serial,
+            instance_name=(
+                self.instance_config.name if self.instance_config is not None else self.instance_id
+            ),
             notify=self.show_notification,
+            coordinator=self.transfer_coordinator,
         )
         dialog.present(self)
+
+    def handle_open_files(self, paths: list[Path]) -> None:
+        """Install opened App Packages immediately when READY or queue until BootPhase.READY."""
+        from waydroid_aio.core.xapk_service import is_supported_package
+
+        packages = [p for p in paths if is_supported_package(p) and p.is_file()]
+        if not packages:
+            self.show_notification(
+                _("Unsupported file type. Open .apk, .apks, .apkm, or .xapk files.")
+            )
+            return
+        serial = getattr(self.scrcpy_lifecycle.adb_helper, "serial", None)
+        if self.boot_state.state.phase == BootPhase.READY and serial:
+            asyncio.create_task(self.drop_zone.install_packages(packages))
+            return
+        self._pending_open_packages.extend(packages)
+        names = ", ".join(p.name for p in packages)
+        self.show_notification(
+            _("Queued {names} — will install once Android Instance is ready.").format(names=names)
+        )
 
     def open_gsf_dialog(self) -> None:
         dialog = GsfDialog(self, self.session.service)
@@ -996,15 +1194,44 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self.request_shutdown()
 
     def open_diagnostics(self) -> None:
-        dialog = DiagnosticsDialog(self, aio_home=self.store.aio_home)
+        serial = getattr(self.scrcpy_lifecycle.adb_helper, "serial", None)
+        dialog = DiagnosticsDialog(self, aio_home=self.store.aio_home, serial=serial)
         dialog.present(self)
 
     def open_macro_library(self) -> None:
         def _play(entry: MacroEntry) -> None:
-            self.event_bus.emit(Event(EventType.PLAY_RECORDING, self, list(entry.commands)))
+            if entry.recording:
+                self.recorder.recording = entry.recording
+                self.run_device_action(
+                    lambda: self.recorder.play(
+                        repeat_count=entry.repeat_count,
+                        infinite=entry.infinite_loop,
+                        interval_ms=entry.interval_ms,
+                        speed=entry.speed,
+                    )
+                )
+            else:
+                self.event_bus.emit(Event(EventType.PLAY_RECORDING, self, list(entry.commands)))
 
         dialog = MacroLibraryDialog(self, self.macro_store, on_play=_play)
         dialog.present(self)
+
+    def save_recording_to_library(self) -> None:
+        if not self.recorder.recording:
+            self.show_notification(_("Record or import a macro first."))
+            return
+        from datetime import datetime
+
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        name = _("Macro {ts}").format(ts=datetime.now().strftime("%H:%M:%S"))
+        entry = MacroEntry(
+            id=f"macro-{stamp}",
+            name=name,
+            commands=(),
+            recording=self.recorder.recording,
+        )
+        self.macro_store.save_macro(entry)
+        self.show_notification(_("Saved '{name}' to Macro Library").format(name=name))
 
     def selected_display_mode(self):
         mode = startup_display_mode(self.preferences)
@@ -1103,8 +1330,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 self.start_android()
         except Exception as error:
             logger.exception("Could not restart embedded Waydroid")
-            self.status.set_label(str(error))
-            self.status_box.set_visible(True)
+            self.boot_state.fail(str(error) or _("Could not restart Android Instance."))
         finally:
             self.restarting = False
 

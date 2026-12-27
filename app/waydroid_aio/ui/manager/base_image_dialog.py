@@ -102,6 +102,44 @@ class BaseImageDialog(Adw.Dialog):
         vanilla_row.add_prefix(self.vanilla_radio)
         vanilla_row.set_activatable_widget(self.vanilla_radio)
         variant_group.add(vanilla_row)
+
+        self._sys_versions: list[str] = ["Latest"]
+        self._vnd_versions: list[str] = ["Latest"]
+
+        ota_expander = Adw.ExpanderRow(
+            title=_("Custom OTA & Version"),
+            subtitle=_("Optional HTTPS manifest overrides and build version selection."),
+        )
+        self.sys_ota_entry = Adw.EntryRow(title=_("System OTA URL (HTTPS)"))
+        self.vnd_ota_entry = Adw.EntryRow(title=_("Vendor OTA URL (HTTPS)"))
+        ota_expander.add_row(self.sys_ota_entry)
+        ota_expander.add_row(self.vnd_ota_entry)
+
+        fetch_row = Adw.ActionRow(
+            title=_("Manifest Versions"),
+            subtitle=_("Query available builds from the selected OTA manifests."),
+        )
+        self.fetch_versions_btn = Gtk.Button(label=_("Fetch Versions"), valign=Gtk.Align.CENTER)
+        self.fetch_versions_btn.connect(
+            "clicked", lambda *_: asyncio.create_task(self._fetch_versions())
+        )
+        fetch_row.add_suffix(self.fetch_versions_btn)
+        ota_expander.add_row(fetch_row)
+
+        self.sys_version_model = Gtk.StringList.new(self._sys_versions)
+        self.sys_version_combo = Adw.ComboRow(
+            title=_("System Version"),
+            model=self.sys_version_model,
+        )
+        ota_expander.add_row(self.sys_version_combo)
+
+        self.vnd_version_model = Gtk.StringList.new(self._vnd_versions)
+        self.vnd_version_combo = Adw.ComboRow(
+            title=_("Vendor Version"),
+            model=self.vnd_version_model,
+        )
+        ota_expander.add_row(self.vnd_version_combo)
+        variant_group.add(ota_expander)
         page.add(variant_group)
 
         # Local import group
@@ -210,6 +248,11 @@ class BaseImageDialog(Adw.Dialog):
         self.import_folder_btn.set_sensitive(not busy)
         self.gapps_radio.set_sensitive(not busy)
         self.vanilla_radio.set_sensitive(not busy)
+        self.sys_ota_entry.set_sensitive(not busy)
+        self.vnd_ota_entry.set_sensitive(not busy)
+        self.fetch_versions_btn.set_sensitive(not busy)
+        self.sys_version_combo.set_sensitive(not busy)
+        self.vnd_version_combo.set_sensitive(not busy)
         self.close_btn.set_label(_("Cancel") if busy else _("Close"))
 
     def _on_progress_from_thread(self, prog: ImageProgress) -> None:
@@ -229,6 +272,50 @@ class BaseImageDialog(Adw.Dialog):
 
         GLib.idle_add(_apply)
 
+    def _selected_ota_options(self) -> tuple[str | None, str | None, str | None, str | None]:
+        sys_url = self.sys_ota_entry.get_text().strip() or None
+        vnd_url = self.vnd_ota_entry.get_text().strip() or None
+        sys_idx = int(self.sys_version_combo.get_selected())
+        vnd_idx = int(self.vnd_version_combo.get_selected())
+        sys_ver = self._sys_versions[sys_idx] if 0 < sys_idx < len(self._sys_versions) else None
+        vnd_ver = self._vnd_versions[vnd_idx] if 0 < vnd_idx < len(self._vnd_versions) else None
+        return sys_url, vnd_url, sys_ver, vnd_ver
+
+    async def _fetch_versions(self) -> None:
+        if self._downloading:
+            return
+        sys_url = self.sys_ota_entry.get_text().strip() or None
+        vnd_url = self.vnd_ota_entry.get_text().strip() or None
+        self.fetch_versions_btn.set_sensitive(False)
+        self.status_label.set_label(_("Fetching available OTA manifest versions…"))
+        try:
+            sys_entries, vnd_entries = await asyncio.to_thread(
+                self._image_service.fetch_manifest_versions,
+                self._system_type,
+                system_ota_url=sys_url,
+                vendor_ota_url=vnd_url,
+            )
+            self._sys_versions = ["Latest"] + [e.version or e.filename for e in sys_entries]
+            self._vnd_versions = ["Latest"] + [e.version or e.filename for e in vnd_entries]
+            self.sys_version_model = Gtk.StringList.new(self._sys_versions)
+            self.sys_version_combo.set_model(self.sys_version_model)
+            self.sys_version_combo.set_selected(0)
+            self.vnd_version_model = Gtk.StringList.new(self._vnd_versions)
+            self.vnd_version_combo.set_model(self.vnd_version_model)
+            self.vnd_version_combo.set_selected(0)
+            self.status_label.set_label(
+                _("Found {sys_n} system and {vnd_n} vendor builds.").format(
+                    sys_n=len(sys_entries), vnd_n=len(vnd_entries)
+                )
+            )
+        except Exception as exc:
+            self.status_label.set_label(
+                _("Failed to fetch manifest versions: {err}").format(err=exc)
+            )
+            self._append_log(f"[ERROR] {exc}\n")
+        finally:
+            self.fetch_versions_btn.set_sensitive(not self._downloading)
+
     async def _start_download(self) -> None:
         if self._downloading:
             return
@@ -244,6 +331,7 @@ class BaseImageDialog(Adw.Dialog):
         )
         self._start_pulse()
         target_images_dir = self._target_images_dir()
+        sys_url, vnd_url, sys_ver, vnd_ver = self._selected_ota_options()
 
         try:
             await asyncio.to_thread(
@@ -253,6 +341,10 @@ class BaseImageDialog(Adw.Dialog):
                 progress_cb=self._on_progress_from_thread,
                 log_cb=self._on_log_from_thread,
                 cancel_event=self._cancel_event,
+                system_ota_url=sys_url,
+                vendor_ota_url=vnd_url,
+                system_version=sys_ver,
+                vendor_version=vnd_ver,
             )
             self._stop_pulse()
             self.progress.set_fraction(1.0)

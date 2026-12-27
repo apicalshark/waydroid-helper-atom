@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import posixpath
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,6 +21,36 @@ class MediaEntry:
     size: int = 0
 
 
+def _parse_list_dir_output(raw: bytes, remote_dir: str) -> list[MediaEntry]:
+    """Parse batched `stat -L -c '%F\\t%s\\t%n'` or legacy `f/d\\t<size>\\t<name>` output."""
+    base = remote_dir.rstrip("/") or "/"
+    entries: list[MediaEntry] = []
+    seen: set[str] = set()
+    for line in raw.decode(errors="replace").splitlines():
+        if not line:
+            continue
+        parts = line.split("\t", 2)
+        if len(parts) != 3:
+            continue
+        ftype, raw_size, raw_name = parts
+        name = posixpath.basename(raw_name.rstrip("/"))
+        if not name or name in (".", "..") or name in seen:
+            continue
+        seen.add(name)
+        ftype_lower = ftype.strip().lower()
+        is_dir = ftype_lower == "d" or "directory" in ftype_lower
+        if is_dir:
+            size = 0
+        else:
+            try:
+                size = int(raw_size.strip())
+            except ValueError:
+                size = 0
+        full_path = f"{base}/{name}" if base != "/" else f"/{name}"
+        entries.append(MediaEntry(name=name, path=full_path, is_dir=is_dir, size=size))
+    return entries
+
+
 class MediaService:
     """Two-way media browser and transfer service over ADB."""
 
@@ -28,40 +59,17 @@ class MediaService:
         self._adb = AdbClient(serial=serial)
 
     async def list_dir(self, remote_dir: str) -> list[MediaEntry]:
-        """List files and subdirectories in `remote_dir` safely (preserving spaces/special chars)."""
+        """List files and subdirectories in `remote_dir` with one batched `find`/`stat` call."""
         quoted = shlex.quote(remote_dir)
-        # Emit tab-delimited "<type>\t<size>\t<name>" lines without splitting filenames on spaces.
+        # Single batched Android toybox-compatible invocation: follows symlinks (`stat -L`),
+        # preserves spaces/special chars via tab-delimited fields, and avoids per-file forks.
         script = (
             f"d={quoted}; "
             'if [ ! -d "$d" ]; then exit 1; fi; '
-            'for f in "$d"/* "$d"/.[!.]* "$d"/..?*; do '
-            '[ -e "$f" ] || continue; '
-            "n=${f##*/}; "
-            'if [ -d "$f" ]; then t=d; s=0; '
-            'else t=f; s=$(stat -c %s "$f" 2>/dev/null || wc -c < "$f" 2>/dev/null || echo 0); fi; '
-            'printf "%s\\t%s\\t%s\\n" "$t" "$s" "$n"; '
-            "done"
+            "find \"$d\" -mindepth 1 -maxdepth 1 -exec stat -L -c '%F\t%s\t%n' {} + 2>/dev/null"
         )
         raw = await self._adb.device_command("shell", script, timeout=30)
-        base = remote_dir.rstrip("/") or "/"
-        entries: list[MediaEntry] = []
-        for line in raw.decode(errors="replace").splitlines():
-            if not line:
-                continue
-            parts = line.split("\t", 2)
-            if len(parts) != 3:
-                continue
-            ftype, raw_size, name = parts
-            if not name or name in (".", ".."):
-                continue
-            is_dir = ftype == "d"
-            try:
-                size = int(raw_size.strip())
-            except ValueError:
-                size = 0
-            full_path = f"{base}/{name}" if base != "/" else f"/{name}"
-            entries.append(MediaEntry(name=name, path=full_path, is_dir=is_dir, size=size))
-        return entries
+        return _parse_list_dir_output(raw, remote_dir)
 
     async def push(self, local_path: Path, remote_dir: str) -> None:
         """Push a local host file to `remote_dir` and best-effort notify Android MediaScanner."""

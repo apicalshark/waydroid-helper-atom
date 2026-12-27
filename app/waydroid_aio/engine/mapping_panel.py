@@ -142,6 +142,18 @@ class MappingEditorBar:
         self.title = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         self.widget.pack_start(self.title)
         self.tools = []
+        self.undo_btn = Gtk.Button(icon_name="edit-undo-symbolic", tooltip_text=_("Undo (Ctrl+Z)"))
+        self.undo_btn.add_css_class("flat")
+        self.undo_btn.connect("clicked", lambda *_: window.undo_profile_edit())
+        actions.append(self.undo_btn)
+
+        self.redo_btn = Gtk.Button(
+            icon_name="edit-redo-symbolic", tooltip_text=_("Redo (Ctrl+Shift+Z)")
+        )
+        self.redo_btn.add_css_class("flat")
+        self.redo_btn.connect("clicked", lambda *_: window.redo_profile_edit())
+        actions.append(self.redo_btn)
+
         for label, icon, callback in [
             (_("Tutorial"), "help-browser-symbolic", self.tutorial),
             (_("Rename"), "document-edit-symbolic", self.rename),
@@ -158,7 +170,7 @@ class MappingEditorBar:
             button.connect("clicked", lambda _, f=callback: f())
             actions.append(button)
         cancel = Gtk.Button(label=_("Cancel"))
-        cancel.connect("clicked", lambda *_: window.finish_profile(False))
+        cancel.connect("clicked", lambda *_: window.request_cancel_profile())
         actions.append(cancel)
         self.save = Gtk.Button(label=_("Save"))
         self.save.add_css_class("suggested-action")
@@ -168,8 +180,16 @@ class MappingEditorBar:
     def sync(self):
         edit = self.window.profiles.edit
         if edit:
-            self.title.set_text(_("Editing profile · %s") % edit.name)
+            dupes = self.window.key_mapping_manager.find_duplicates()
+            if dupes:
+                self.title.set_text(
+                    _("Editing · %s (%d duplicate key(s))") % (edit.name, len(dupes))
+                )
+            else:
+                self.title.set_text(_("Editing profile · %s") % edit.name)
             self.save.set_sensitive(self.window.profiles.dirty())
+            self.undo_btn.set_sensitive(self.window.profiles.can_undo())
+            self.redo_btn.set_sensitive(self.window.profiles.can_redo())
 
     def compact(self, value):
         for label in self.tools:

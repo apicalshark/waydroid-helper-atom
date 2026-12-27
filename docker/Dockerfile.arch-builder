@@ -22,6 +22,7 @@ RUN set -eu; \
     pacman_retry -Syu --needed --noconfirm \
         # Core build & packaging tools \
         base-devel \
+        bubblewrap \
         curl \
         desktop-file-utils \
         fakeroot \

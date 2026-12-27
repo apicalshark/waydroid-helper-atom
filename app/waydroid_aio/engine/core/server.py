@@ -1,9 +1,15 @@
 import asyncio
+import struct
 from collections.abc import Callable
 
 from waydroid_aio.core.log import logger
 from waydroid_aio.engine.core.control_msg import ControlMsg
 from waydroid_aio.engine.core.event_bus import Event, EventBus, EventType
+
+_DEVICE_MSG_TYPE_CLIPBOARD = 0
+_DEVICE_MSG_TYPE_ACK_CLIPBOARD = 1
+_DEVICE_MSG_TYPE_UHID_OUTPUT = 2
+_MAX_CLIPBOARD_BYTES = 4 * 1024 * 1024
 
 
 class Server:
@@ -72,11 +78,30 @@ class Server:
             writer.write(item)
             await writer.drain()
 
-    async def _read_device_messages(self, reader):
-        # This controller uses only host-to-device messages. Drain unsolicited
-        # clipboard updates until EOF so the peer's write buffer cannot fill.
-        while await reader.read(4096):
-            pass
+    async def _read_device_messages(self, reader: asyncio.StreamReader) -> None:
+        """Parse incoming scrcpy device messages (clipboard updates, acks, UHID output)."""
+        while True:
+            header = await reader.readexactly(1)
+            msg_type = header[0]
+            if msg_type == _DEVICE_MSG_TYPE_CLIPBOARD:
+                (length,) = struct.unpack(">I", await reader.readexactly(4))
+                if length > _MAX_CLIPBOARD_BYTES:
+                    logger.warning("Dropping oversized device clipboard frame (%d bytes)", length)
+                    return
+                payload = await reader.readexactly(length) if length > 0 else b""
+                text = payload.decode("utf-8", errors="replace")
+                self.event_bus.emit(Event(EventType.DEVICE_CLIPBOARD, self, text))
+            elif msg_type == _DEVICE_MSG_TYPE_ACK_CLIPBOARD:
+                await reader.readexactly(8)
+            elif msg_type == _DEVICE_MSG_TYPE_UHID_OUTPUT:
+                _uhid_id, size = struct.unpack(">HH", await reader.readexactly(4))
+                if size > 0:
+                    await reader.readexactly(size)
+            else:
+                logger.debug("Unknown scrcpy device message type %d; draining stream", msg_type)
+                while await reader.read(4096):
+                    pass
+                return
 
     async def start_server(self):
         try:

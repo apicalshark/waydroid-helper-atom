@@ -13,8 +13,14 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gdk, Gtk
 
-from waydroid_aio.core.gsf_service import clear_google_services, retrieve_gsf_id
-from waydroid_aio.core.instance_service import InstanceService, SessionState
+from waydroid_aio.core.gsf_service import (
+    GsfError,
+    GsfErrorKind,
+    clear_google_services,
+    prepare_gsf_instance,
+    retrieve_gsf_id,
+)
+from waydroid_aio.core.instance_service import InstanceService
 from waydroid_aio.core.log import logger
 
 UNCERTIFIED_REGISTRATION_URL = "https://www.google.com/android/uncertified/"
@@ -23,14 +29,21 @@ UNCERTIFIED_REGISTRATION_URL = "https://www.google.com/android/uncertified/"
 class GsfDialog(Adw.Dialog):
     """Native Adw.Dialog for GSF ID retrieval, clipboard copy, registration, and GMS cache clear."""
 
-    def __init__(self, parent: Gtk.Window, service: InstanceService) -> None:
+    def __init__(
+        self,
+        parent: Gtk.Window,
+        service: InstanceService,
+        *,
+        instances: list[tuple[str, InstanceService]] | None = None,
+    ) -> None:
         super().__init__(
             title=_("Retrieve GSF ID"),
             content_width=460,
-            content_height=380,
+            content_height=400,
         )
         self._parent = parent
         self.service = service
+        self._instances = instances or []
         self.gsf_id: str | None = None
         self._current_task: asyncio.Task[None] | None = None
 
@@ -56,14 +69,52 @@ class GsfDialog(Adw.Dialog):
         self.connect("closed", self._on_closed)
 
     def _build_start_page(self) -> Gtk.Widget:
-        page = Adw.StatusPage(
+        self._start_page = Adw.StatusPage(
             icon_name="security-high-symbolic",
             title=_("Google Play Certification"),
             description=_(
-                "Retrieve the Google Services Framework (GSF) Android ID for instance "
+                "Retrieve the Google Services Framework (GSF) Android ID for Android Instance "
                 "'{instance}' so you can register it with Google."
             ).format(instance=self.service.instance_id),
         )
+        outer = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            halign=Gtk.Align.CENTER,
+        )
+        if len(self._instances) > 1:
+            picker_group = Adw.PreferencesGroup()
+            labels = [label for label, _svc in self._instances]
+            picker = Adw.ComboRow(
+                title=_("Android Instance"),
+                model=Gtk.StringList.new(labels),
+            )
+            current_idx = next(
+                (
+                    i
+                    for i, (_lbl, svc) in enumerate(self._instances)
+                    if svc.instance_id == self.service.instance_id
+                ),
+                0,
+            )
+            picker.set_selected(current_idx)
+
+            def _on_pick(row: Adw.ComboRow, _pspec) -> None:
+                idx = row.get_selected()
+                if 0 <= idx < len(self._instances):
+                    _label, svc = self._instances[idx]
+                    self.service = svc
+                    self._start_page.set_description(
+                        _(
+                            "Retrieve the Google Services Framework (GSF) Android ID for Android Instance "
+                            "'{instance}' so you can register it with Google."
+                        ).format(instance=self.service.instance_id)
+                    )
+
+            picker.connect("notify::selected", _on_pick)
+            picker_group.add(picker)
+            outer.append(picker_group)
+
         btn_box = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=8,
@@ -79,8 +130,9 @@ class GsfDialog(Adw.Dialog):
         start_btn.connect("clicked", self._on_start_clicked)
         btn_box.append(start_btn)
 
-        page.set_child(btn_box)
-        return page
+        outer.append(btn_box)
+        self._start_page.set_child(outer)
+        return self._start_page
 
     def _build_progress_page(self) -> Gtk.Widget:
         box = Gtk.Box(
@@ -151,9 +203,16 @@ class GsfDialog(Adw.Dialog):
             title=_("Clear Google Services Data"),
             subtitle=_("Resets Google Play Services and Google Play Store cache."),
         )
+        clear_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL, spacing=6, valign=Gtk.Align.CENTER
+        )
+        self._clear_spinner = Adw.Spinner()
+        self._clear_spinner.set_visible(False)
+        clear_box.append(self._clear_spinner)
         self.clear_btn = Gtk.Button(label=_("Clear Data"), valign=Gtk.Align.CENTER)
         self.clear_btn.connect("clicked", self._on_clear_clicked)
-        clear_row.add_suffix(self.clear_btn)
+        clear_box.append(self.clear_btn)
+        clear_row.add_suffix(clear_box)
         clear_row.set_activatable_widget(self.clear_btn)
         actions_group.add(clear_row)
         page.add(actions_group)
@@ -164,10 +223,6 @@ class GsfDialog(Adw.Dialog):
             halign=Gtk.Align.CENTER,
             margin_top=8,
         )
-        copy_text_btn = Gtk.Button(label=_("Copy"))
-        copy_text_btn.connect("clicked", self._on_copy_clicked)
-        done_box.append(copy_text_btn)
-
         done_btn = Gtk.Button(label=_("Done"))
         done_btn.add_css_class("suggested-action")
         done_btn.connect("clicked", lambda *_: self.close())
@@ -212,22 +267,33 @@ class GsfDialog(Adw.Dialog):
         self.stack.set_visible_child_name("progress")
         try:
             self.progress_label.set_label(_("Checking Android Instance session…"))
-            info = await self.service.get_session_info()
-            if info.state != SessionState.RUNNING:
-                self.progress_label.set_label(_("Starting Android Instance session…"))
-                if not await self.service.start_session():
-                    raise RuntimeError(_("Could not start the Android Instance session."))
-                self.progress_label.set_label(_("Waiting for Android Instance to boot…"))
-                await self.service.wait_for_boot(timeout=60)
-
+            await prepare_gsf_instance(
+                self.service,
+                on_status=lambda msg: self.progress_label.set_label(msg),
+            )
             self.progress_label.set_label(_("Querying Google Services Framework database…"))
             self.gsf_id = await retrieve_gsf_id(self.service, timeout=30)
             self.id_display.set_label(self.gsf_id)
             self.stack.set_visible_child_name("complete")
         except asyncio.CancelledError:
             return
+        except GsfError as exc:
+            logger.error("Failed to retrieve GSF ID (%s): %s", exc.kind.value, exc)
+            icon_map = {
+                GsfErrorKind.BRIDGE_UNAVAILABLE: "network-offline-symbolic",
+                GsfErrorKind.SESSION_START_FAILED: "network-offline-symbolic",
+                GsfErrorKind.BOOT_TIMEOUT: "network-offline-symbolic",
+                GsfErrorKind.NO_GAPPS: "dialog-warning-symbolic",
+                GsfErrorKind.GSF_ID_EMPTY: "dialog-warning-symbolic",
+                GsfErrorKind.UNKNOWN: "dialog-error-symbolic",
+            }
+            self.error_page.set_icon_name(icon_map.get(exc.kind, "dialog-error-symbolic"))
+            desc = f"{exc}\n\n{exc.remediation}" if exc.remediation else str(exc)
+            self.error_page.set_description(desc)
+            self.stack.set_visible_child_name("error")
         except Exception as exc:
             logger.error("Failed to retrieve GSF ID: %s", exc)
+            self.error_page.set_icon_name("dialog-error-symbolic")
             self.error_page.set_description(str(exc))
             self.stack.set_visible_child_name("error")
         finally:
@@ -260,6 +326,7 @@ class GsfDialog(Adw.Dialog):
     async def _async_clear_data(self) -> None:
         self.clear_btn.set_sensitive(False)
         self.clear_btn.set_label(_("Clearing…"))
+        self._clear_spinner.set_visible(True)
         try:
             await clear_google_services(self.service)
             self._show_toast(_("Cleared Google Play Services and Play Store data"))
@@ -267,6 +334,7 @@ class GsfDialog(Adw.Dialog):
             logger.error("Failed to clear Google Services data: %s", exc)
             self._show_toast(_("Failed to clear data: {error}").format(error=exc))
         finally:
+            self._clear_spinner.set_visible(False)
             self.clear_btn.set_sensitive(True)
             self.clear_btn.set_label(_("Clear Data"))
             self._current_task = None

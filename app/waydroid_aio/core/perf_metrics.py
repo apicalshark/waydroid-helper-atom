@@ -3,10 +3,52 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+_PARCEL_HEX_RE = re.compile(r"Parcel\(\s*([0-9a-fA-F]{8})")
+
+
+def parse_surfaceflinger_page_flips(raw_output: str) -> int | None:
+    """Parse Android `service call SurfaceFlinger 1013` parcel output into an integer flip count."""
+    if not raw_output:
+        return None
+    match = _PARCEL_HEX_RE.search(raw_output)
+    if not match:
+        return None
+    try:
+        return int(match.group(1), 16)
+    except ValueError:
+        return None
+
+
+class GuestFpsTracker:
+    """Computes guest Android FPS from consecutive SurfaceFlinger page-flip samples."""
+
+    def __init__(self) -> None:
+        self._last_flips: int | None = None
+        self._last_ts: float | None = None
+
+    def reset(self) -> None:
+        self._last_flips = None
+        self._last_ts = None
+
+    def update(self, page_flips: int, now: float | None = None) -> float | None:
+        ts = time.monotonic() if now is None else float(now)
+        if self._last_flips is None or self._last_ts is None:
+            self._last_flips = page_flips
+            self._last_ts = ts
+            return None
+        dt = ts - self._last_ts
+        delta = page_flips - self._last_flips
+        self._last_flips = page_flips
+        self._last_ts = ts
+        if dt <= 0.05 or delta < 0:
+            return None
+        return float(delta) / dt
 
 
 def format_renderer_name(widget: Any = None) -> str | None:

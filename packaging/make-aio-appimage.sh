@@ -136,6 +136,21 @@ QUICK_SHARUN_SHA256=${QUICK_SHARUN_SHA256:-42a8f55991c144a30b627ffe7036c177f4526
 GET_DEBLOATED_URL=${GET_DEBLOATED_URL:-"https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/${ANYLINUX_APPIMAGES_COMMIT}/useful-tools/get-debloated-pkgs.sh"}
 GET_DEBLOATED_SHA256=${GET_DEBLOATED_SHA256:-5c7959999b4240db8c1870372f07888e9518d85b86992f6d2d4cb77d54af2103}
 
+DOWNLOAD_TIMEOUT=${DOWNLOAD_TIMEOUT:-120}
+BUILD_TIMEOUT=${BUILD_TIMEOUT:-900}
+PACK_TIMEOUT=${PACK_TIMEOUT:-600}
+TEST_TIMEOUT=${TEST_TIMEOUT:-180}
+
+run_with_timeout() {
+	secs=$1
+	shift
+	if [ "$secs" -gt 0 ] 2>/dev/null && command -v timeout >/dev/null 2>&1; then
+		timeout --signal=TERM --kill-after=30 "$secs" "$@"
+	else
+		"$@"
+	fi
+}
+
 download_tool() {
 	dst=$1
 	url=$2
@@ -145,9 +160,9 @@ download_tool() {
 	fi
 	mkdir -p "${dst%/*}"
 	if command -v curl >/dev/null 2>&1; then
-		curl --retry-connrefused --retry 30 -fsSL "$url" -o "$dst"
+		run_with_timeout "$DOWNLOAD_TIMEOUT" curl --retry-connrefused --retry 10 --connect-timeout 15 --max-time "$DOWNLOAD_TIMEOUT" -fsSL "$url" -o "$dst"
 	elif command -v wget >/dev/null 2>&1; then
-		wget --retry-connrefused --tries=30 "$url" -O "$dst"
+		run_with_timeout "$DOWNLOAD_TIMEOUT" wget --retry-connrefused --tries=10 --timeout=30 "$url" -O "$dst"
 	else
 		printf '%s\n' "ERROR: curl or wget is required to download $url" >&2
 		exit 1
@@ -216,7 +231,7 @@ prepare_base_appdir() {
 		-Dembedded_window=enabled \
 		-Dgamepad=enabled \
 		"$@"
-	meson compile -C "$MESON_BUILD_DIR"
+	run_with_timeout "$BUILD_TIMEOUT" meson compile -C "$MESON_BUILD_DIR"
 	meson install -C "$MESON_BUILD_DIR" --no-rebuild
 	glib-compile-schemas /usr/share/glib-2.0/schemas
 
@@ -260,6 +275,9 @@ prepare_base_appdir() {
 
 	if [ -x /usr/bin/12to11 ]; then
 		set -- "$@" /usr/bin/12to11
+	fi
+	if [ -x /usr/bin/bwrap ]; then
+		set -- "$@" /usr/bin/bwrap
 	fi
 
 	for tool in $fakeroot_tools; do
@@ -306,7 +324,7 @@ prepare_base_appdir() {
 	done
 
 	printf '%s\n' "==> Running quick-sharun to bundle shared libraries and Python runtime..."
-	"$QUICK_SHARUN" "$@"
+	run_with_timeout "$BUILD_TIMEOUT" "$QUICK_SHARUN" "$@"
 
 	# Configure isolated fakeroot-tools sandbox inside AppDir.
 	printf '%s\n' "==> Configuring isolated fakeroot-tools sandbox..."
@@ -594,7 +612,7 @@ fi
 
 rm -f "$OUTPATH/$OUTNAME" "$OUTPATH/$OUTNAME.zsync"
 ADD_PERMA_ENV_VARS="${ADD_PERMA_ENV_VARS:+$ADD_PERMA_ENV_VARS
-}APPIMAGE_EXTRACT_AND_RUN=1" "$QUICK_SHARUN" --make-appimage
+}APPIMAGE_EXTRACT_AND_RUN=1" run_with_timeout "$PACK_TIMEOUT" "$QUICK_SHARUN" --make-appimage
 
 if ! "$OUTPATH/$OUTNAME" --appimage-envs | grep -Fxq 'APPIMAGE_EXTRACT_AND_RUN=1'; then
 	printf '%s\n' 'ERROR: AppImage is missing its APPIMAGE_EXTRACT_AND_RUN=1 permanent env' >&2
@@ -613,9 +631,9 @@ fi
 
 if [ "${SKIP_APPIMAGE_TEST:-0}" != 1 ]; then
 	if [ -z "${DISPLAY:-}" ] && command -v xvfb-run >/dev/null 2>&1; then
-		xvfb-run -a "$QUICK_SHARUN" --simple-test "$OUTPATH/$OUTNAME"
+		run_with_timeout "$TEST_TIMEOUT" xvfb-run -a "$QUICK_SHARUN" --simple-test "$OUTPATH/$OUTNAME"
 	else
-		"$QUICK_SHARUN" --simple-test "$OUTPATH/$OUTNAME"
+		run_with_timeout "$TEST_TIMEOUT" "$QUICK_SHARUN" --simple-test "$OUTPATH/$OUTNAME"
 	fi
 fi
 
