@@ -277,8 +277,8 @@ if [ -f "$dbus_src" ] && ! cmp -s "$dbus_src" "$dbus_dst" 2>/dev/null; then
     needs_bridge=1
 elif ! "$APPDIR/bin/python3" "$APPDIR/bin/waydroid" status 2>/dev/null | grep -q "Container service:[[:space:]]*RUNNING"; then
     needs_bridge=1
-elif [ ! -f "$WAYDROID_AIO_INSTANCE_DIR/run/container.appdir" ] \
-    || [ "$(cat "$WAYDROID_AIO_INSTANCE_DIR/run/container.appdir" 2>/dev/null || true)" != "$APPDIR" ]; then
+elif [ ! -f "$WAYDROID_AIO_RUNTIME_DIR/container.appdir" ] \
+    || [ "$(cat "$WAYDROID_AIO_RUNTIME_DIR/container.appdir" 2>/dev/null || true)" != "$APPDIR" ]; then
     needs_bridge=1
 fi
 

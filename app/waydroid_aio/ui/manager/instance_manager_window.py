@@ -17,7 +17,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from waydroid_aio.build_features import APP_ID, VERSION
-from waydroid_aio.core.bridge_client import BridgeClient
+from waydroid_aio.core.bridge_client import BridgeClient, BridgeError
 from waydroid_aio.core.host import bundled_tool_path
 from waydroid_aio.core.instance_service import InstanceService, SessionState
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
@@ -517,9 +517,11 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
 
     def open_selinux_binder_dialog(self) -> None:
         fix_cmd = (
+            "cil_dir=$(mktemp -d) && "
             "printf '(allow unconfined_t unconfined_t (binder (call impersonate set_context_mgr transfer)))\\n'"
-            " > /tmp/waydroid-aio-binder.cil\n"
-            "sudo semodule -i /tmp/waydroid-aio-binder.cil"
+            ' > "$cil_dir/waydroid-aio-binder.cil" && '
+            'sudo semodule -i "$cil_dir/waydroid-aio-binder.cil"; '
+            'rm -rf "$cil_dir"'
         )
         dialog = Adw.Dialog(
             title=_("SELinux Enforcing — Binder Policy"),
@@ -668,21 +670,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
     # --- Status probing (unprivileged, zero pkexec) ---
 
     def _schedule_startup_tasks(self) -> bool:
+        """Schedule unprivileged startup status probe (never elevates via pkexec on launch)."""
         self._schedule_status_probe()
-        try:
-            asyncio.create_task(self._init_bridge_session())
-        except RuntimeError:
-            pass
         return GLib.SOURCE_REMOVE
-
-    async def _init_bridge_session(self) -> None:
-        """Elevate once on startup so subsequent instance operations need zero prompts."""
-        try:
-            ok = await self.bridge.start_session()
-            if ok:
-                logger.info("Host Bridge session active at %s", self.bridge.socket_path)
-        except Exception as exc:
-            logger.debug("Host Bridge session not pre-started: %s", exc)
 
     def _on_close_request(self, *_args) -> bool:
         if self._status_poll_id:
@@ -732,6 +722,38 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         except Exception:
             return False, None
 
+    def _show_bridge_error(self, title: str, exc: Exception) -> None:
+        """Surface Host Bridge failures with structured feedback instead of raw toasts."""
+        if isinstance(exc, BridgeError) and exc.cancelled:
+            self.show_toast(exc.summary)
+            return
+        body = exc.summary if isinstance(exc, BridgeError) else str(exc)
+        details = exc.details if isinstance(exc, BridgeError) else ""
+        dialog = Adw.AlertDialog.new(title, body)
+        if details and details != body:
+            expander = Gtk.Expander(label=_("Technical Details"))
+            scroll = Gtk.ScrolledWindow(
+                min_content_height=100,
+                max_content_height=220,
+                hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+            )
+            buf = Gtk.TextBuffer()
+            buf.set_text(details)
+            view = Gtk.TextView(
+                buffer=buf,
+                editable=False,
+                monospace=True,
+                wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            )
+            scroll.set_child(view)
+            expander.set_child(scroll)
+            dialog.set_extra_child(expander)
+        dialog.add_response("close", _("Close"))
+        dialog.set_default_response("close")
+        dialog.set_close_response("close")
+        dialog.present(self)
+
     # --- Lifecycle actions (BridgeClient + InstanceService) ---
 
     async def batch_start_selected(self) -> None:
@@ -764,7 +786,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         try:
             await self.bridge.ensure_instances(instances)
         except Exception as exc:
-            self.show_toast(str(exc))
+            self._show_bridge_error(_("Could Not Start Android Instance"), exc)
             logger.error("Host Bridge ensure-instances failed: %s", exc)
             return
 
@@ -785,7 +807,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             self.show_toast(_("Stopped {name}").format(name=cfg.name))
             return True
         except Exception as exc:
-            self.show_toast(str(exc))
+            self._show_bridge_error(_("Could Not Stop Android Instance"), exc)
             logger.error("Host Bridge stop-instance failed: %s", exc)
             return False
         finally:
@@ -805,7 +827,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             await self.bridge.stop_all()
             self.show_toast(_("Stopped all Android Instances"))
         except Exception as exc:
-            self.show_toast(str(exc))
+            self._show_bridge_error(_("Could Not Stop All Android Instances"), exc)
             logger.error("Host Bridge stop-all failed: %s", exc)
         await self.probe_all_status()
 

@@ -1,0 +1,197 @@
+"""Unit tests for Vertical Slice 1: Host Bridge, privilege boundaries, and D-Bus/Polkit hardening."""
+
+from __future__ import annotations
+
+import asyncio
+import stat
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+APP_DIR = REPO_ROOT / "app"
+if str(APP_DIR) not in sys.path:
+    sys.path.insert(0, str(APP_DIR))
+
+from waydroid_aio.core.bridge_client import BridgeClient, BridgeError
+from waydroid_aio.core.instance_store import InstanceConfig
+
+
+def test_default_socket_path_uses_private_xdg_runtime_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rt_dir = tmp_path / "xdg-rt"
+    rt_dir.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+    sock = BridgeClient.default_socket_path(aio_home=tmp_path / "aio")
+    assert sock == rt_dir / "waydroid-aio" / "bridge.sock"
+    assert stat.S_IMODE(sock.parent.stat().st_mode) == 0o700
+
+
+def test_default_socket_path_falls_back_to_aio_home_when_no_xdg_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    aio_home = tmp_path / "aio"
+    sock = BridgeClient.default_socket_path(aio_home=aio_home)
+    assert sock == aio_home / "run" / "bridge.sock"
+    assert stat.S_IMODE(sock.parent.stat().st_mode) == 0o700
+
+
+def test_bridge_client_delete_instance_argv(tmp_path: Path) -> None:
+    aio_home = tmp_path / "aio"
+    client = BridgeClient(
+        appdir=Path("/opt/waydroid"),
+        aio_home=aio_home,
+    )
+    cfg = InstanceConfig(id="alpha", name="Alpha", slot=1)
+    argv = client.build_argv(
+        "delete-instance",
+        instance=cfg.id,
+        slot=cfg.slot,
+        elevate=False,
+    )
+    assert "delete-instance" in argv
+    assert "--aio-home" in argv
+    assert str(aio_home) in argv
+    assert "--instance" in argv
+    assert "alpha" in argv
+    assert "--slot" in argv
+    assert "1" in argv
+
+
+def test_bridge_client_cancelled_raises_bridge_error_no_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    aio_home = tmp_path / "aio"
+    sock = tmp_path / "run" / "bridge.sock"
+    sock.parent.mkdir(parents=True, mode=0o700)
+    client = BridgeClient(
+        appdir=Path("/opt/app"),
+        aio_home=aio_home,
+        socket_path=sock,
+    )
+
+    class _CancelledProc:
+        returncode = 126
+        stderr = None
+
+        async def wait(self) -> int:
+            return 126
+
+    spawn_calls: list[tuple[object, ...]] = []
+
+    async def _fake_exec(*args, **kwargs):
+        spawn_calls.append(args)
+        return _CancelledProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+
+    async def _run() -> None:
+        with pytest.raises(BridgeError) as exc_info:
+            await client.stop_all()
+        assert exc_info.value.cancelled is True
+        assert exc_info.value.returncode == 126
+        # Must never fall back to a second pkexec invocation
+        assert len(spawn_calls) == 1
+
+    asyncio.run(_run())
+
+
+def test_bridge_client_timeout_raises_bridge_error_no_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    aio_home = tmp_path / "aio"
+    sock = tmp_path / "run" / "bridge.sock"
+    sock.parent.mkdir(parents=True, mode=0o700)
+    client = BridgeClient(
+        appdir=Path("/opt/app"),
+        aio_home=aio_home,
+        socket_path=sock,
+    )
+
+    class _HangingProc:
+        returncode = None
+        stderr = None
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            return -15
+
+    spawn_calls: list[tuple[object, ...]] = []
+
+    async def _fake_exec(*args, **kwargs):
+        spawn_calls.append(args)
+        return _HangingProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock(return_value=None))
+
+    # Advance monotonic clock rapidly so _ensure_session times out immediately
+    t = [0.0]
+
+    def _fast_time() -> float:
+        t[0] += 60.0
+        return t[0]
+
+    async def _run() -> None:
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(loop, "time", _fast_time)
+        with pytest.raises(BridgeError) as exc_info:
+            await client._ensure_session()
+        assert exc_info.value.timed_out is True
+        assert len(spawn_calls) == 1
+
+    asyncio.run(_run())
+
+
+def test_dbus_policy_is_user_scoped() -> None:
+    policy = (REPO_ROOT / "runtime" / "dbus" / "id.waydro.Container.conf").read_text(
+        encoding="utf-8"
+    )
+    assert '<policy context="default">' not in policy
+    assert '<policy user="@WAYDROID_AIO_USER@">' in policy
+
+
+def test_polkit_policy_file_exists_and_is_scoped() -> None:
+    polkit = REPO_ROOT / "packaging" / "io.github.waydroid_aio.Desktop.bridge.policy"
+    assert polkit.is_file()
+    content = polkit.read_text(encoding="utf-8")
+    assert "io.github.waydroid_aio.Desktop" in content
+    assert "org.freedesktop.policykit.exec.path" in content
+    assert "waydroid-aio-bridge" in content
+
+
+def test_dbus_patch_enforces_owner_uid() -> None:
+    patch_text = (
+        REPO_ROOT / "patches" / "waydroid" / "04-multi-instance-dbus-lxc.patch"
+    ).read_text(encoding="utf-8")
+    assert "_authorize_sender" in patch_text
+    assert "WAYDROID_AIO_OWNER_UID" in patch_text
+    assert "get_unix_user" in patch_text
+
+
+def test_bridge_script_hardening_invariants() -> None:
+    bridge = (REPO_ROOT / "runtime" / "waydroid-aio-bridge").read_text(encoding="utf-8")
+    assert "SO_PEERCRED" in bridge
+    assert "/run/waydroid-aio/slot-" in bridge
+    assert "chown -h" in bridge
+    assert "cmd_delete_instance" in bridge
+    assert "cleanup_dbus_policy_if_idle" in bridge
+    assert "_rollback_failed_start" in bridge
+    assert "_pid_matches_cmdline" in bridge
+
+
+def test_manager_window_defers_pkexec_and_avoids_predictable_tmp_cil() -> None:
+    mgr = (
+        REPO_ROOT / "app" / "waydroid_aio" / "ui" / "manager" / "instance_manager_window.py"
+    ).read_text(encoding="utf-8")
+    assert "_init_bridge_session" not in mgr
+    assert "/tmp/waydroid-aio-binder.cil" not in mgr

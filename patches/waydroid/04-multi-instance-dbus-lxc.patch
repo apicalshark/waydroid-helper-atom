@@ -2,7 +2,36 @@ diff --git a/tools/actions/container_manager.py b/tools/actions/container_manage
 index 6e088bb..c276e10 100644
 --- a/tools/actions/container_manager.py
 +++ b/tools/actions/container_manager.py
-@@ -119,7 +119,7 @@ def start(args):
+@@ -45,8 +45,28 @@ class DbusContainerManager(dbus.service.Object):
+         self.args = args
+         dbus.service.Object.__init__(self, bus, object_path)
+ 
+-    @dbus.service.method("id.waydro.ContainerManager", in_signature='a{ss}', out_signature='')
+-    def Start(self, session):
++    def _authorize_sender(self, sender):
++        owner_raw = os.environ.get("WAYDROID_AIO_OWNER_UID", "").strip()
++        if not owner_raw:
++            return
++        try:
++            owner_uid = int(owner_raw)
++        except ValueError:
++            return
++        if not sender:
++            raise dbus.exceptions.DBusException(
++                "id.waydro.ContainerManager.AccessDenied",
++                "Missing D-Bus sender identity",
++            )
++        caller_uid = int(dbus.SystemBus().get_unix_user(sender))
++        if caller_uid not in (0, owner_uid):
++            raise dbus.exceptions.DBusException(
++                "id.waydro.ContainerManager.AccessDenied",
++                f"UID {caller_uid} is not authorized for this Android Instance",
++            )
++
++    @dbus.service.method("id.waydro.ContainerManager", in_signature='a{ss}', out_signature='', sender_keyword="sender")
++    def Start(self, session, sender=None):
++        self._authorize_sender(sender)
+@@ -119,7 +138,7 @@ def start(args):
      _container_manager = DbusContainerManager(mainloop, dbus.SystemBus(), '/ContainerManager', args)
  
      try:
@@ -11,7 +40,7 @@ index 6e088bb..c276e10 100644
      except dbus.exceptions.NameExistsException:
          logging.error("Container service is already running")
          return
-@@ -204,7 +204,7 @@ def do_start(args, session):
+@@ -204,7 +223,7 @@ def do_start(args, session):
      # Create session-specific LXC config file
      helpers.lxc.generate_session_lxc_config(args, session)
      # Backwards compatibility
