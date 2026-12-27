@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from gettext import gettext as _
 
@@ -10,7 +11,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gtk
+from gi.repository import Adw, GLib, Gtk
 
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
 
@@ -41,13 +42,17 @@ class NewInstanceDialog(Adw.Dialog):
         self.clone_source = clone_source
         self._on_created = on_created
         self._instances = store.list_instances()
+        self._busy = False
 
         toolbar_view = Adw.ToolbarView()
         header = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
 
-        cancel_btn = Gtk.Button(label=_("Cancel"))
-        cancel_btn.connect("clicked", lambda *_: self.close())
-        header.pack_start(cancel_btn)
+        self.cancel_btn = Gtk.Button(label=_("Cancel"))
+        self.cancel_btn.connect("clicked", lambda *_: self.close())
+        header.pack_start(self.cancel_btn)
+
+        self.busy_spinner = Adw.Spinner(visible=False)
+        header.pack_end(self.busy_spinner)
 
         self.create_btn = Gtk.Button(label=_("Clone") if clone_source else _("Create"))
         self.create_btn.add_css_class("suggested-action")
@@ -60,7 +65,10 @@ class NewInstanceDialog(Adw.Dialog):
         # Instance Details group
         basic_group = Adw.PreferencesGroup(title=_("Android Instance Details"))
         self.name_row = Adw.EntryRow(title=_("Instance Name"))
-        next_slot = store.allocate_slot()
+        try:
+            next_slot = store.allocate_slot()
+        except ValueError:
+            next_slot = len(self._instances)
         default_name = f"{clone_source.name} Copy" if clone_source else f"Instance {next_slot}"
         self.name_row.set_text(default_name)
         basic_group.add(self.name_row)
@@ -136,6 +144,14 @@ class NewInstanceDialog(Adw.Dialog):
         self.images_path_row.set_text(
             clone_source.images_path if (clone_source and clone_source.images_path) else ""
         )
+        browse_btn = Gtk.Button(
+            icon_name="folder-open-symbolic",
+            tooltip_text=_("Browse for Images Directory"),
+            valign=Gtk.Align.CENTER,
+        )
+        browse_btn.add_css_class("flat")
+        browse_btn.connect("clicked", self._on_browse_images_dir)
+        self.images_path_row.add_suffix(browse_btn)
         self.images_path_row.set_visible(has_custom)
         image_group.add(self.images_path_row)
         page.add(image_group)
@@ -164,13 +180,37 @@ class NewInstanceDialog(Adw.Dialog):
     def _on_override_toggled(self, row: Adw.SwitchRow, _pspec) -> None:
         self.images_path_row.set_visible(row.get_active())
 
+    def _on_browse_images_dir(self, _button: Gtk.Button) -> None:
+        root = self.get_root()
+        parent = root if isinstance(root, Gtk.Window) else None
+        dialog = Gtk.FileDialog(title=_("Select Custom Images Directory"))
+
+        def on_picked(dlg: Gtk.FileDialog, res) -> None:
+            try:
+                gfile = dlg.select_folder_finish(res)
+                if gfile and gfile.get_path():
+                    self.images_path_row.set_text(gfile.get_path())
+            except GLib.Error:
+                return
+
+        dialog.select_folder(parent, None, on_picked)
+
+    def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
+        self.create_btn.set_sensitive(not busy)
+        self.cancel_btn.set_sensitive(not busy)
+        self.busy_spinner.set_visible(busy)
+
     def _on_submit(self, _button: Gtk.Button) -> None:
+        if self._busy:
+            return
         name = self.name_row.get_text().strip()
         if not name:
             self.error_label.set_label(_("Please enter a name for the Android Instance."))
             self.error_label.set_visible(True)
             return
 
+        self.error_label.set_visible(False)
         width = int(self.width_row.get_value())
         height = int(self.height_row.get_value())
         dpi = int(self.dpi_row.get_value())
@@ -179,31 +219,55 @@ class NewInstanceDialog(Adw.Dialog):
         if self.override_switch.get_active():
             custom_images = self.images_path_row.get_text().strip() or None
 
+        if self.mode_row.get_selected() == 1 and self._instances:
+            src_idx = min(int(self.source_row.get_selected()), len(self._instances) - 1)
+            source = self._instances[src_idx]
+            asyncio.create_task(self._do_clone(source.id, name, custom_images, width, height, dpi))
+            return
+
         try:
-            if self.mode_row.get_selected() == 1 and self._instances:
-                src_idx = min(int(self.source_row.get_selected()), len(self._instances) - 1)
-                source = self._instances[src_idx]
-                created = self.store.clone_instance(
-                    source.id,
-                    name,
-                    images_path=custom_images,
-                    width=width,
-                    height=height,
-                    dpi=dpi,
-                )
-            else:
-                created = self.store.create_instance(
-                    name,
-                    width=width,
-                    height=height,
-                    dpi=dpi,
-                    images_path=custom_images,
-                )
+            created = self.store.create_instance(
+                name,
+                width=width,
+                height=height,
+                dpi=dpi,
+                images_path=custom_images,
+            )
         except Exception as exc:
             self.error_label.set_label(str(exc))
             self.error_label.set_visible(True)
             return
 
+        if self._on_created:
+            self._on_created(created)
+        self.close()
+
+    async def _do_clone(
+        self,
+        source_id: str,
+        name: str,
+        custom_images: str | None,
+        width: int,
+        height: int,
+        dpi: int,
+    ) -> None:
+        self._set_busy(True)
+        try:
+            created = await asyncio.to_thread(
+                self.store.clone_instance,
+                source_id,
+                name,
+                images_path=custom_images,
+                width=width,
+                height=height,
+                dpi=dpi,
+            )
+        except Exception as exc:
+            self._set_busy(False)
+            self.error_label.set_label(str(exc))
+            self.error_label.set_visible(True)
+            return
+        self._set_busy(False)
         if self._on_created:
             self._on_created(created)
         self.close()

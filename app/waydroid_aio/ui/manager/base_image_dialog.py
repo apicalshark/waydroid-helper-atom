@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import os
-import re
+import threading
 from collections.abc import Callable
 from gettext import gettext as _
 from pathlib import Path
@@ -14,18 +13,21 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, GLib, Gtk
+from gi.repository import Adw, Gio, GLib, Gtk
 
+from waydroid_aio.core.base_image_service import (
+    BaseImageCancelledError,
+    BaseImageService,
+    ImageProgress,
+    detect_images_in_folder,
+)
 from waydroid_aio.core.bridge_client import BridgeClient
-from waydroid_aio.core.host import host_environment
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
 from waydroid_aio.core.log import logger
 
-_PERCENT_RE = re.compile(r"(\d{1,3}(?:\.\d+)?)\s*%")
-
 
 class BaseImageDialog(Adw.Dialog):
-    """Download GAPPS/VANILLA images via BridgeClient or import local system/vendor images."""
+    """Download GAPPS/VANILLA images unprivileged via BaseImageService or import local images."""
 
     def __init__(
         self,
@@ -36,18 +38,20 @@ class BaseImageDialog(Adw.Dialog):
         target_instance: InstanceConfig | None = None,
         reason: str | None = None,
         on_complete: Callable[[], None] | None = None,
+        image_service: BaseImageService | None = None,
     ) -> None:
         super().__init__(
             title=_("Base Image Pool"),
             content_width=560,
-            content_height=560,
+            content_height=540,
         )
         self._parent = parent
         self.store = store
-        self.bridge = bridge or BridgeClient(aio_home=store.aio_home)
+        self.bridge = bridge
         self.target_instance = target_instance
         self._on_complete = on_complete
-        self._proc: asyncio.subprocess.Process | None = None
+        self._image_service = image_service or BaseImageService()
+        self._cancel_event: threading.Event | None = None
         self._pulse_id: int = 0
         self._downloading: bool = False
         self._system_type: str = "GAPPS"
@@ -71,16 +75,12 @@ class BaseImageDialog(Adw.Dialog):
 
         page = Adw.PreferencesPage()
 
-        # Variant picker group
-        target_dir = (
-            target_instance.effective_images_path(store.aio_home)
-            if target_instance
-            else store.image_pool_dir
-        )
+        target_dir = self._target_images_dir()
         variant_group = Adw.PreferencesGroup(
             title=_("Android Image Variant"),
             description=_(
-                "Images are stored in {path} and shared read-only across Android Instances."
+                "Images are downloaded without administrator privileges into {path} and "
+                "shared read-only across Android Instances."
             ).format(path=target_dir),
         )
 
@@ -106,9 +106,20 @@ class BaseImageDialog(Adw.Dialog):
 
         # Local import group
         local_group = Adw.PreferencesGroup(title=_("Local Import"))
+
+        folder_row = Adw.ActionRow(
+            title=_("Import From Folder"),
+            subtitle=_("Auto-detect system.img and vendor.img inside a local folder."),
+        )
+        self.import_folder_btn = Gtk.Button(label=_("Choose Folder…"), valign=Gtk.Align.CENTER)
+        self.import_folder_btn.connect("clicked", lambda *_: self.pick_local_folder())
+        folder_row.add_suffix(self.import_folder_btn)
+        folder_row.set_activatable_widget(self.import_folder_btn)
+        local_group.add(folder_row)
+
         import_row = Adw.ActionRow(
-            title=_("Import Local Images"),
-            subtitle=_("Copy existing system.img and vendor.img files into the Base Image Pool."),
+            title=_("Import Individual Files"),
+            subtitle=_("Pick system.img and vendor.img separately."),
         )
         self.import_btn = Gtk.Button(label=_("Choose Files…"), valign=Gtk.Align.CENTER)
         self.import_btn.connect("clicked", lambda *_: self.pick_local_images())
@@ -117,7 +128,7 @@ class BaseImageDialog(Adw.Dialog):
         local_group.add(import_row)
         page.add(local_group)
 
-        # Progress and live log group
+        # Progress and expandable log group
         progress_group = Adw.PreferencesGroup(title=_("Progress"))
         progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
 
@@ -126,15 +137,16 @@ class BaseImageDialog(Adw.Dialog):
             wrap=True,
             xalign=0,
         )
-        self.status_label.add_css_class("dim-label")
+        self.status_label.add_css_class("dimmed")
         progress_box.append(self.status_label)
 
         self.progress = Gtk.ProgressBar(show_text=True, text=_("Idle"))
         progress_box.append(self.progress)
 
+        self.log_expander = Gtk.Expander(label=_("Details"), expanded=False)
         log_frame = Gtk.Frame()
         log_scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
-        log_scroll.set_min_content_height(150)
+        log_scroll.set_min_content_height(140)
         self.log_buffer = Gtk.TextBuffer()
         self.log_view = Gtk.TextView(
             buffer=self.log_buffer,
@@ -149,7 +161,8 @@ class BaseImageDialog(Adw.Dialog):
         )
         log_scroll.set_child(self.log_view)
         log_frame.set_child(log_scroll)
-        progress_box.append(log_frame)
+        self.log_expander.set_child(log_frame)
+        progress_box.append(self.log_expander)
 
         progress_group.add(progress_box)
         page.add(progress_group)
@@ -157,6 +170,11 @@ class BaseImageDialog(Adw.Dialog):
         toolbar_view.set_content(page)
         self.set_child(toolbar_view)
         self.connect("closed", self._on_closed)
+
+    def _target_images_dir(self) -> Path:
+        if self.target_instance is not None:
+            return self.target_instance.effective_images_path(self.store.aio_home)
+        return self.store.image_pool_dir
 
     def _on_variant_toggled(self, _btn: Gtk.CheckButton) -> None:
         self._system_type = "GAPPS" if self.gapps_radio.get_active() else "VANILLA"
@@ -189,98 +207,78 @@ class BaseImageDialog(Adw.Dialog):
         self._downloading = busy
         self.download_btn.set_sensitive(not busy)
         self.import_btn.set_sensitive(not busy)
+        self.import_folder_btn.set_sensitive(not busy)
         self.gapps_radio.set_sensitive(not busy)
         self.vanilla_radio.set_sensitive(not busy)
         self.close_btn.set_label(_("Cancel") if busy else _("Close"))
+
+    def _on_progress_from_thread(self, prog: ImageProgress) -> None:
+        def _apply() -> bool:
+            self._stop_pulse()
+            self.progress.set_fraction(max(0.0, min(1.0, prog.fraction)))
+            self.progress.set_text(f"{prog.fraction * 100:.0f}%")
+            self.status_label.set_label(prog.message)
+            return GLib.SOURCE_REMOVE
+
+        GLib.idle_add(_apply)
+
+    def _on_log_from_thread(self, line: str) -> None:
+        def _apply() -> bool:
+            self._append_log(line)
+            return GLib.SOURCE_REMOVE
+
+        GLib.idle_add(_apply)
 
     async def _start_download(self) -> None:
         if self._downloading:
             return
         self._set_busy(True)
+        self._cancel_event = threading.Event()
         self.log_buffer.set_text("")
         self.progress.set_fraction(0.0)
         self.progress.set_text(_("Downloading {variant}…").format(variant=self._system_type))
         self.status_label.set_label(
-            _("Downloading {variant} images via Host Bridge (approx. 700 MB – 1.2 GB)…").format(
-                variant=self._system_type
-            )
+            _(
+                "Downloading and verifying {variant} Android images (approx. 700 MB – 1.2 GB)…"
+            ).format(variant=self._system_type)
         )
         self._start_pulse()
-
-        inst_id = self.target_instance.id if self.target_instance else "default"
-        inst_slot = self.target_instance.slot if self.target_instance else 0
-        target_images_dir = (
-            self.target_instance.effective_images_path(self.store.aio_home)
-            if self.target_instance
-            else self.store.image_pool_dir
-        )
-        custom_images_arg = (
-            target_images_dir
-            if (self.target_instance and self.target_instance.images_path)
-            else None
-        )
-
-        argv = self.bridge.build_argv(
-            "init-images",
-            instance=inst_id,
-            slot=inst_slot,
-            system_type=self._system_type,
-            uid=os.getuid(),
-            gid=os.getgid(),
-            images_path=custom_images_arg,
-        )
-        self._append_log(f"$ {' '.join(argv)}\n")
+        target_images_dir = self._target_images_dir()
 
         try:
-            env = host_environment({"PYTHONUNBUFFERED": "1"}, system_path=True)
-            self._proc = await asyncio.create_subprocess_exec(
-                *argv,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                env=env,
+            await asyncio.to_thread(
+                self._image_service.download_images,
+                self._system_type,
+                target_images_dir,
+                progress_cb=self._on_progress_from_thread,
+                log_cb=self._on_log_from_thread,
+                cancel_event=self._cancel_event,
             )
-            assert self._proc.stdout is not None
-            while raw_line := await self._proc.stdout.readline():
-                text = raw_line.decode(errors="replace")
-                self._append_log(text)
-                match = _PERCENT_RE.search(text)
-                if match:
-                    pct = max(0.0, min(100.0, float(match.group(1))))
-                    self._stop_pulse()
-                    self.progress.set_fraction(pct / 100.0)
-                    self.progress.set_text(f"{pct:.0f}%")
-
-            rc = await self._proc.wait()
-            self._proc = None
             self._stop_pulse()
-
-            if rc == 0 and self.store.has_images_in_dir(target_images_dir):
-                if target_images_dir == self.store.image_pool_dir:
-                    self.store.record_image_variant(self._system_type)
-                self.progress.set_fraction(1.0)
-                self.progress.set_text(_("Completed (100%)"))
-                self.status_label.set_label(
-                    _("Android {variant} images are ready in the Base Image Pool.").format(
-                        variant=self._system_type
-                    )
+            self.progress.set_fraction(1.0)
+            self.progress.set_text(_("Completed (100%)"))
+            self.status_label.set_label(
+                _("Android {variant} images are ready in {path}.").format(
+                    variant=self._system_type, path=target_images_dir
                 )
-                if self._on_complete:
-                    self._on_complete()
-            else:
-                self.progress.set_text(_("Failed"))
-                self.status_label.set_label(
-                    _("Image download failed (exit code {rc}). Check the log above.").format(rc=rc)
-                )
-        except asyncio.CancelledError:
+            )
+            if self._on_complete:
+                self._on_complete()
+        except BaseImageCancelledError:
             self._stop_pulse()
-            raise
+            self.progress.set_text(_("Cancelled"))
+            self.status_label.set_label(_("Image download was cancelled."))
         except Exception as exc:
             self._stop_pulse()
             logger.exception("Base image download failed")
             self._append_log(f"\n[ERROR] {exc}\n")
-            self.progress.set_text(_("Error"))
-            self.status_label.set_label(str(exc))
+            self.log_expander.set_expanded(True)
+            self.progress.set_text(_("Failed"))
+            self.status_label.set_label(
+                _("Image download failed: {err}. Check the details below.").format(err=exc)
+            )
         finally:
+            self._cancel_event = None
             self._set_busy(False)
 
     def _resolve_parent_window(self) -> Gtk.Window | None:
@@ -289,10 +287,54 @@ class BaseImageDialog(Adw.Dialog):
         root = self.get_root()
         return root if isinstance(root, Gtk.Window) else None
 
-    def pick_local_images(self) -> None:
-        """Two-step Gtk.FileDialog to import local system.img and vendor.img."""
+    @staticmethod
+    def _build_img_filters() -> Gio.ListStore:
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        img_filter = Gtk.FileFilter()
+        img_filter.set_name(_("Android Disk Images (*.img)"))
+        img_filter.add_pattern("*.img")
+        filters.append(img_filter)
+        all_filter = Gtk.FileFilter()
+        all_filter.set_name(_("All Files"))
+        all_filter.add_pattern("*")
+        filters.append(all_filter)
+        return filters
+
+    def pick_local_folder(self) -> None:
+        """Select a folder containing both system.img and vendor.img."""
         parent_win = self._resolve_parent_window()
-        sys_dialog = Gtk.FileDialog(title=_("Step 1 of 2: Select system.img"))
+        folder_dialog = Gtk.FileDialog(
+            title=_("Select Folder Containing system.img and vendor.img")
+        )
+
+        def on_picked(dlg: Gtk.FileDialog, res) -> None:
+            try:
+                gfile = dlg.select_folder_finish(res)
+                if not gfile or not gfile.get_path():
+                    return
+                folder = Path(gfile.get_path())
+            except GLib.Error:
+                return
+            detected = detect_images_in_folder(folder)
+            if detected is None:
+                self.status_label.set_label(
+                    _("Both system.img and vendor.img must exist in {folder}.").format(
+                        folder=folder
+                    )
+                )
+                return
+            sys_path, vnd_path = detected
+            asyncio.create_task(self._do_local_import(sys_path, vnd_path))
+
+        folder_dialog.select_folder(parent_win, None, on_picked)
+
+    def pick_local_images(self) -> None:
+        """Two-step Gtk.FileDialog with .img filter to import local system.img and vendor.img."""
+        parent_win = self._resolve_parent_window()
+        sys_dialog = Gtk.FileDialog(
+            title=_("Step 1 of 2: Select system.img"),
+            filters=self._build_img_filters(),
+        )
 
         def on_sys_picked(dlg: Gtk.FileDialog, res) -> None:
             try:
@@ -303,7 +345,10 @@ class BaseImageDialog(Adw.Dialog):
             except GLib.Error:
                 return
 
-            vnd_dialog = Gtk.FileDialog(title=_("Step 2 of 2: Select vendor.img"))
+            vnd_dialog = Gtk.FileDialog(
+                title=_("Step 2 of 2: Select vendor.img"),
+                filters=self._build_img_filters(),
+            )
 
             def on_vnd_picked(vdlg: Gtk.FileDialog, vres) -> None:
                 try:
@@ -321,39 +366,57 @@ class BaseImageDialog(Adw.Dialog):
 
     async def _do_local_import(self, system_path: Path, vendor_path: Path) -> None:
         self._set_busy(True)
+        self._cancel_event = threading.Event()
+        target_dir = self._target_images_dir()
         self.status_label.set_label(
-            _("Copying local system.img and vendor.img into the Base Image Pool…")
+            _("Copying local system.img and vendor.img into {path}…").format(path=target_dir)
         )
         self.progress.set_text(_("Importing…"))
         self._start_pulse()
         try:
-            await asyncio.to_thread(self.store.import_local_images, system_path, vendor_path)
+            await asyncio.to_thread(
+                self._image_service.import_local_images,
+                system_path,
+                vendor_path,
+                target_dir,
+                progress_cb=self._on_progress_from_thread,
+                cancel_event=self._cancel_event,
+            )
             self._stop_pulse()
             self.progress.set_fraction(1.0)
             self.progress.set_text(_("Import complete"))
-            self.status_label.set_label(_("Local images imported into the Base Image Pool."))
-            self._append_log(f"Imported:\n  {system_path}\n  {vendor_path}\n")
+            self.status_label.set_label(
+                _("Local images imported into {path}.").format(path=target_dir)
+            )
+            self._append_log(f"Imported:\n  {system_path}\n  {vendor_path}\n-> {target_dir}\n")
             if self._on_complete:
                 self._on_complete()
+        except BaseImageCancelledError:
+            self._stop_pulse()
+            self.progress.set_text(_("Cancelled"))
+            self.status_label.set_label(_("Local image import was cancelled."))
         except Exception as exc:
             self._stop_pulse()
+            self.log_expander.set_expanded(True)
             self.progress.set_text(_("Import failed"))
-            self.status_label.set_label(str(exc))
+            self.status_label.set_label(
+                _("Import failed: {err}. Check the details below.").format(err=exc)
+            )
             self._append_log(f"[ERROR] {exc}\n")
         finally:
+            self._cancel_event = None
             self._set_busy(False)
 
-    def _cancel_proc(self) -> None:
-        if self._proc is not None and self._proc.returncode is None:
-            try:
-                self._proc.terminate()
-            except Exception:
-                pass
+    def _cancel_active(self) -> None:
+        if self._cancel_event is not None:
+            self._cancel_event.set()
 
     def _on_close_clicked(self, _btn: Gtk.Button) -> None:
-        self._cancel_proc()
+        if self._downloading:
+            self._cancel_active()
+            return
         self.close()
 
     def _on_closed(self, _dialog: Adw.Dialog) -> None:
-        self._cancel_proc()
+        self._cancel_active()
         self._stop_pulse()

@@ -15,6 +15,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -80,6 +81,43 @@ def parse_abi_list(abi_spec: str | Sequence[str] | None) -> list[str]:
     return result or list(DEFAULT_ABI_PRIORITY)
 
 
+def _run_adb(
+    runner: Callable[..., subprocess.CompletedProcess],
+    cmd: list[str],
+    *,
+    timeout: float = 300.0,
+) -> subprocess.CompletedProcess:
+    """Invoke `runner` with timeout when supported (preserving mock runner compatibility)."""
+    try:
+        return runner(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+    except TypeError:
+        return runner(cmd, capture_output=True, text=True, check=False)
+
+
+def _validate_extract_member(extract_dir: Path, rel_file: str, label: str) -> Path:
+    """Ensure a manifest-referenced file stays strictly within `extract_dir`."""
+    if not isinstance(rel_file, str) or not rel_file.strip():
+        raise ValueError(f"Invalid {label} path in manifest: {rel_file!r}")
+    root = extract_dir.resolve()
+    candidate = (root / rel_file).resolve()
+    if candidate == root or root not in candidate.parents:
+        raise ValueError(f"Unsafe {label} path escapes extract directory: {rel_file!r}")
+    return candidate
+
+
+def _validate_remote_obb_path(raw_path: str) -> str:
+    """Normalize and validate an Android OBB destination path strictly under /sdcard/."""
+    if not raw_path or any(c in raw_path for c in ("\x00", "\n", "\r")):
+        raise ValueError(f"Invalid remote OBB path: {raw_path!r}")
+    norm = posixpath.normpath(raw_path)
+    if not norm.startswith("/sdcard/") or norm == "/sdcard":
+        raise ValueError(f"Remote OBB path escapes /sdcard/: {raw_path!r}")
+    parts = [p for p in norm.split("/") if p]
+    if ".." in parts:
+        raise ValueError(f"Remote OBB path contains traversal: {raw_path!r}")
+    return norm
+
+
 def detect_device_abis(
     serial: str,
     adb_bin: str = "adb",
@@ -88,12 +126,12 @@ def detect_device_abis(
     """Query ro.product.cpu.abilist from the target Android Instance via ADB."""
     cmd = [adb_bin, "-s", serial, "shell", "getprop", "ro.product.cpu.abilist"]
     try:
-        proc = runner(cmd, capture_output=True, text=True, check=False)
+        proc = _run_adb(runner, cmd, timeout=30.0)
         if proc.returncode == 0 and proc.stdout:
             abis = parse_abi_list(proc.stdout.strip())
             if abis:
                 return abis
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     return list(DEFAULT_ABI_PRIORITY)
 
@@ -211,17 +249,21 @@ def _discover_xapk_obbs(extract_dir: Path, manifest: dict) -> list[tuple[Path, s
             rel_file = entry.get("file")
             if not rel_file:
                 continue
-            local_path = (extract_dir / rel_file).resolve()
+            local_path = _validate_extract_member(extract_dir, str(rel_file), "expansion")
             if not local_path.is_file():
                 continue
             install_path = entry.get("install_path")
             if install_path:
-                clean_rel = install_path.lstrip("/")
-                remote_path = posixpath.join("/sdcard", clean_rel)
+                clean_rel = str(install_path).lstrip("/")
+                remote_path = _validate_remote_obb_path(posixpath.join("/sdcard", clean_rel))
             elif package_name:
-                remote_path = posixpath.join("/sdcard/Android/obb", package_name, local_path.name)
+                remote_path = _validate_remote_obb_path(
+                    posixpath.join("/sdcard/Android/obb", str(package_name), local_path.name)
+                )
             else:
-                remote_path = posixpath.join("/sdcard", rel_file.lstrip("/"))
+                remote_path = _validate_remote_obb_path(
+                    posixpath.join("/sdcard", str(rel_file).lstrip("/"))
+                )
             if remote_path not in seen_remote:
                 seen_remote.add(remote_path)
                 obbs.append((local_path, remote_path))
@@ -233,7 +275,7 @@ def _discover_xapk_obbs(extract_dir: Path, manifest: dict) -> list[tuple[Path, s
             if not obb_path.is_file():
                 continue
             rel = obb_path.relative_to(extract_dir).as_posix()
-            remote_path = posixpath.join("/sdcard", rel)
+            remote_path = _validate_remote_obb_path(posixpath.join("/sdcard", rel))
             if remote_path not in seen_remote:
                 seen_remote.add(remote_path)
                 obbs.append((obb_path, remote_path))
@@ -253,11 +295,12 @@ def _build_obb_commands(
     cmds: list[list[str]] = []
     created_dirs: set[str] = set()
     for local_path, remote_path in obb_files:
-        remote_dir = posixpath.dirname(remote_path)
+        validated_remote = _validate_remote_obb_path(remote_path)
+        remote_dir = posixpath.dirname(validated_remote)
         if remote_dir not in created_dirs:
             created_dirs.add(remote_dir)
-            cmds.append([adb_bin, "-s", serial, "shell", "mkdir", "-p", remote_dir])
-        cmds.append([adb_bin, "-s", serial, "push", str(local_path), remote_path])
+            cmds.append([adb_bin, "-s", serial, "shell", "mkdir", "-p", shlex.quote(remote_dir)])
+        cmds.append([adb_bin, "-s", serial, "push", str(local_path), validated_remote])
     return cmds
 
 
@@ -319,7 +362,7 @@ def plan_install(
     if isinstance(split_apks, list) and split_apks:
         for entry in split_apks:
             if isinstance(entry, dict) and entry.get("file"):
-                apk_path = (extract_dir / entry["file"]).resolve()
+                apk_path = _validate_extract_member(extract_dir, str(entry["file"]), "split_apk")
                 if apk_path.is_file():
                     candidate_apks.append(apk_path)
 
@@ -373,13 +416,71 @@ def install_package(
         )
 
         if not dry_run:
-            for cmd in plan.adb_commands:
-                proc = runner(cmd, capture_output=True, text=True, check=False)
+            apk_installed = False
+            pushed_obbs: list[str] = []
+            for idx, cmd in enumerate(plan.adb_commands):
+                is_mkdir = len(cmd) >= 5 and cmd[3] == "shell" and cmd[4] == "mkdir"
+                cmd_timeout = 30.0 if is_mkdir else 300.0
+                try:
+                    proc = _run_adb(runner, cmd, timeout=cmd_timeout)
+                except subprocess.TimeoutExpired as exc:
+                    _rollback_partial_install(
+                        runner,
+                        adb_bin,
+                        serial,
+                        plan.package_name if apk_installed else None,
+                        pushed_obbs,
+                    )
+                    raise RuntimeError(
+                        f"ADB command timed out after {int(cmd_timeout)}s ({' '.join(cmd)})"
+                    ) from exc
+
                 if proc.returncode != 0:
+                    if idx > 0:
+                        _rollback_partial_install(
+                            runner,
+                            adb_bin,
+                            serial,
+                            plan.package_name if apk_installed else None,
+                            pushed_obbs,
+                        )
                     err_detail = (proc.stderr or proc.stdout or "").strip()
                     raise RuntimeError(f"ADB command failed ({' '.join(cmd)}): {err_detail}")
 
+                if idx == 0:
+                    apk_installed = True
+                elif len(cmd) >= 6 and cmd[3] == "push":
+                    pushed_obbs.append(cmd[5])
+
         return plan
+
+
+def _rollback_partial_install(
+    runner: Callable[..., subprocess.CompletedProcess],
+    adb_bin: str,
+    serial: str,
+    package_name: str | None,
+    pushed_obbs: Sequence[str],
+) -> None:
+    """Best-effort cleanup of partially pushed OBB files and APK after an OBB failure."""
+    for remote_obb in reversed(pushed_obbs):
+        try:
+            _run_adb(
+                runner,
+                [adb_bin, "-s", serial, "shell", "rm", "-f", shlex.quote(remote_obb)],
+                timeout=30.0,
+            )
+        except Exception:
+            pass
+    if package_name:
+        try:
+            _run_adb(
+                runner,
+                [adb_bin, "-s", serial, "uninstall", package_name],
+                timeout=60.0,
+            )
+        except Exception:
+            pass
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

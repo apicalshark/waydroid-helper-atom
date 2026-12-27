@@ -105,6 +105,30 @@ class InstanceService:
             return None
         return f"{ip}:5555" if ":" not in ip else ip
 
+    def get_android_version(self) -> str:
+        """Read Android version (`ro.build.version.release`) from this instance's prop files."""
+        env = self.instance_env()
+        inst_dir_raw = env.get("WAYDROID_AIO_INSTANCE_DIR")
+        inst_dir = (
+            Path(inst_dir_raw)
+            if inst_dir_raw
+            else (resolve_aio_home() / "instances" / self.instance_id)
+        )
+        for prop_name in ("waydroid.prop", "waydroid_base.prop"):
+            prop_file = inst_dir / prop_name
+            if not prop_file.is_file():
+                continue
+            try:
+                for line in prop_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                    key, sep, val = line.partition("=")
+                    if sep and key.strip() == "ro.build.version.release":
+                        ver = val.strip()
+                        if ver:
+                            return ver
+            except OSError:
+                continue
+        return ""
+
     async def get_session_info(self) -> SessionInfo:
         result = await self._subprocess.submit(
             "waydroid status",

@@ -86,6 +86,9 @@ def host_environment(
                     for entry in value.split(os.pathsep)
                     if entry != appdir and not entry.startswith(app_prefix)
                 )
+            elif key.startswith("WAYDROID_AIO_"):
+                if key == "WAYDROID_AIO_APPDIR":
+                    del env[key]
             elif (
                 key.startswith(("APPIMAGE_", "SHARUN_", "CROSS_LIBC_", "HOST_XDG_", "REAL_XDG_"))
                 or key
@@ -186,3 +189,51 @@ def display_directory() -> Path:
     """Resolve user runtime directory for Wayland sockets without GLib."""
     runtime = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
     return runtime / "app" / APP_ID if FLATPAK else runtime
+
+
+def aio_home_dir() -> Path:
+    """Resolve the active Waydroid AIO home directory."""
+    env_home = os.environ.get("WAYDROID_AIO_HOME")
+    if env_home:
+        return Path(env_home).expanduser().resolve()
+    appimage = os.environ.get("APPIMAGE")
+    if appimage:
+        sibling = Path(appimage).resolve().parent / "waydroid-aio.portable"
+        if sibling.is_dir():
+            return sibling
+    xdg_data = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return (Path(xdg_data) / "waydroid-aio").expanduser().resolve()
+
+
+def aio_cache_dir(aio_home: Path | None = None) -> Path:
+    """Portable cache directory inside WAYDROID_AIO_HOME."""
+    base = (aio_home or aio_home_dir()).expanduser().resolve()
+    path = base / "cache"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def aio_config_dir(aio_home: Path | None = None) -> Path:
+    """Portable config directory inside WAYDROID_AIO_HOME (or active instance helper-config)."""
+    inst_dir = os.environ.get("WAYDROID_AIO_INSTANCE_DIR")
+    if inst_dir and aio_home is None:
+        path = Path(inst_dir).expanduser().resolve() / "helper-config"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    base = (aio_home or aio_home_dir()).expanduser().resolve()
+    path = base / "config"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def aio_shared_dir(instance_id: str | None = None, aio_home: Path | None = None) -> Path:
+    """Host-side shared media/screenshots/recordings folder inside WAYDROID_AIO_HOME."""
+    inst_dir = os.environ.get("WAYDROID_AIO_INSTANCE_DIR")
+    if inst_dir and instance_id is None and aio_home is None:
+        path = Path(inst_dir).expanduser().resolve() / "shared"
+    else:
+        base = (aio_home or aio_home_dir()).expanduser().resolve()
+        inst = instance_id or os.environ.get("WAYDROID_AIO_INSTANCE") or "default"
+        path = base / "instances" / inst / "shared"
+    path.mkdir(parents=True, exist_ok=True)
+    return path

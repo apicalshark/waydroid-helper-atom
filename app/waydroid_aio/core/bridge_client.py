@@ -15,6 +15,34 @@ from .instance_store import InstanceConfig, resolve_aio_home
 from .subprocess_manager import SubprocessError
 
 
+class BridgeError(SubprocessError):
+    """Structured error raised when Host Bridge elevation or execution fails."""
+
+    def __init__(
+        self,
+        returncode: int,
+        stderr: str | bytes,
+        *,
+        title: str = "Host Bridge Error",
+        summary: str | None = None,
+        cancelled: bool = False,
+    ):
+        super().__init__(returncode, stderr)
+        self.title = title
+        self.summary = (
+            (summary or self.stderr.splitlines()[0]) if (summary or self.stderr) else title
+        )
+        self.cancelled = cancelled
+
+    @property
+    def details(self) -> str:
+        return self.stderr
+
+    @property
+    def timed_out(self) -> bool:
+        return self.returncode == 124
+
+
 class BridgeClient:
     """Builds and executes `pkexec waydroid-aio-bridge <subcmd> ...` invocations."""
 
@@ -26,16 +54,25 @@ class BridgeClient:
     ):
         self.appdir: Path = (appdir or self._resolve_default_appdir()).expanduser().resolve()
         self.aio_home: Path = (aio_home or resolve_aio_home()).expanduser().resolve()
-        self.socket_path: Path = socket_path or self.default_socket_path()
+        self.socket_path: Path = socket_path or self.default_socket_path(self.aio_home)
         self._session_proc: asyncio.subprocess.Process | None = None
         self._session_lock: asyncio.Lock | None = None
+        self._session_timed_out: bool = False
 
     @staticmethod
-    def default_socket_path() -> Path:
+    def default_socket_path(aio_home: Path | None = None) -> Path:
         runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
         if runtime_dir:
-            return Path(runtime_dir) / "waydroid-aio-bridge.sock"
-        return Path(f"/tmp/waydroid-aio-bridge-{os.getuid()}.sock")
+            sock_dir = Path(runtime_dir) / "waydroid-aio"
+        else:
+            base = (aio_home or resolve_aio_home()).expanduser().resolve()
+            sock_dir = base / "run"
+        try:
+            sock_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(sock_dir, 0o700)
+        except OSError:
+            pass
+        return sock_dir / "bridge.sock"
 
     @staticmethod
     def _resolve_default_appdir() -> Path:
@@ -134,6 +171,15 @@ class BridgeClient:
                     str(kwargs["plan"]),
                 ]
             )
+        elif subcmd == "delete-instance":
+            argv.extend(
+                [
+                    "--instance",
+                    str(kwargs["instance"]),
+                    "--slot",
+                    str(kwargs["slot"]),
+                ]
+            )
         else:
             raise ValueError(f"Unsupported waydroid-aio-bridge subcommand: {subcmd}")
         return argv
@@ -174,12 +220,19 @@ class BridgeClient:
         if await self.ping_session():
             return True
         pid = parent_pid if parent_pid is not None else os.getpid()
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.socket_path.parent, 0o700)
+        except OSError:
+            pass
         argv = [
             "pkexec",
             self.resolve_bridge_bin(),
             "serve",
             "--appdir",
             str(self.appdir),
+            "--aio-home",
+            str(self.aio_home),
             "--socket",
             str(self.socket_path),
             "--uid",
@@ -195,6 +248,7 @@ class BridgeClient:
             stderr=asyncio.subprocess.PIPE,
             env=host_environment(system_path=True),
         )
+        self._session_timed_out = False
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 60.0
         while loop.time() < deadline:
@@ -203,13 +257,21 @@ class BridgeClient:
             if self._session_proc.returncode is not None:
                 return False
             await asyncio.sleep(0.15)
+        # Timed out waiting for session bridge: terminate process rather than leaking it.
+        self._session_timed_out = True
+        if self._session_proc.returncode is None:
+            try:
+                self._session_proc.kill()
+                await self._session_proc.wait()
+            except Exception:
+                pass
         return False
 
     async def _ensure_session(self) -> bool:
         """Lazily (re)start the root session bridge, serialising concurrent callers.
 
-        Raises `SubprocessError` when the user dismissed / was denied the polkit prompt
-        so callers don't immediately re-prompt with a one-shot `pkexec`.
+        Raises `BridgeError` when authorization is dismissed/denied, fails, or times out
+        so callers never fall back to a second `pkexec` prompt.
         """
         if self._session_lock is None:
             self._session_lock = asyncio.Lock()
@@ -219,12 +281,41 @@ class BridgeClient:
             if await self.start_session():
                 return True
             proc = self._session_proc
+            stderr_text = ""
+            proc_stderr = getattr(proc, "stderr", None) if proc is not None else None
+            if proc is not None and proc_stderr is not None and proc.returncode is not None:
+                try:
+                    raw_err = await asyncio.wait_for(proc_stderr.read(), timeout=0.5)
+                    stderr_text = raw_err.decode(errors="replace").strip()
+                except Exception:
+                    pass
             if proc is not None and proc.returncode in (126, 127):
-                raise SubprocessError(
+                raise BridgeError(
                     proc.returncode,
-                    "Authorization for the Host Bridge was cancelled or denied.",
+                    stderr_text or "Authorization for the Host Bridge was cancelled or denied.",
+                    title="Authorization Cancelled",
+                    summary="Administrator authorization for the Host Bridge was cancelled or denied.",
+                    cancelled=True,
                 )
-            return False
+            if self._session_timed_out:
+                rc = 124
+            else:
+                rc = proc.returncode if (proc is not None and proc.returncode is not None) else 124
+            raise BridgeError(
+                rc,
+                stderr_text or "Timed out waiting for the Host Bridge session to start.",
+                title="Host Bridge Unavailable",
+                summary=(
+                    "The Host Bridge did not respond in time. Ensure Polkit is available "
+                    "and retry the action."
+                    if rc == 124
+                    else (
+                        stderr_text.splitlines()[-1]
+                        if stderr_text
+                        else "Host Bridge failed to start."
+                    )
+                ),
+            )
 
     def stop_session_sync(self) -> None:
         """Best-effort synchronous shutdown of the session bridge on window close."""
@@ -238,12 +329,30 @@ class BridgeClient:
         except OSError:
             pass
 
+    @staticmethod
+    def _strip_pinned_session_args(args: list[str]) -> list[str]:
+        """Strip flags pinned at `serve` startup so RPC callers never send privileged overrides."""
+        pinned = {"--appdir", "--aio-home", "--uid", "--gid"}
+        filtered: list[str] = []
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok in pinned:
+                idx += 2
+                continue
+            if any(tok.startswith(f"{flag}=") for flag in pinned):
+                idx += 1
+                continue
+            filtered.append(tok)
+            idx += 1
+        return filtered
+
     async def _session_call(self, argv: list[str]) -> str:
-        resp = await self._rpc(argv[2], argv[3:])
+        resp = await self._rpc(argv[2], self._strip_pinned_session_args(argv[3:]))
         rc = int(resp.get("rc", 1))
         if rc != 0:
-            err = resp.get("stderr") or resp.get("stdout") or "Bridge command failed"
-            raise SubprocessError(rc, err)
+            err = str(resp.get("stderr") or resp.get("stdout") or "Bridge command failed")
+            raise BridgeError(rc, err)
         return str(resp.get("stdout", ""))
 
     async def _run(self, argv: list[str]) -> str:
@@ -332,5 +441,14 @@ class BridgeClient:
                 instance=instance_id,
                 slot=slot,
                 plan=plan_path,
+            )
+        )
+
+    async def delete_instance(self, cfg: InstanceConfig) -> str:
+        return await self._run(
+            self.build_argv(
+                "delete-instance",
+                instance=cfg.id,
+                slot=cfg.slot,
             )
         )

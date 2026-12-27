@@ -1,4 +1,4 @@
-"""Pure-Libadwaita drag-and-drop App Package (.apk/.apks/.apkm/.xapk) overlay."""
+"""Pure-Libadwaita drag-and-drop App Package & media file overlay."""
 
 from __future__ import annotations
 
@@ -10,11 +10,12 @@ from pathlib import Path
 from gi.repository import Gdk, Gtk
 
 from waydroid_aio.core.log import logger
+from waydroid_aio.core.media_service import MediaService
 from waydroid_aio.core.xapk_service import install_app_package, is_supported_package
 
 
 class DropZoneOverlay(Gtk.Box):
-    """Translucent native `.osd` drop-feedback overlay + Gtk.DropTarget for App Packages."""
+    """Translucent native `.osd` drop-feedback overlay for App Packages and shared files."""
 
     def __init__(
         self,
@@ -61,12 +62,14 @@ class DropZoneOverlay(Gtk.Box):
         icon = Gtk.Image(icon_name="package-x-generic-symbolic", pixel_size=48)
         pill.append(icon)
 
-        title = Gtk.Label(label=_("Drop App Package to Install"))
+        title = Gtk.Label(label=_("Drop App Packages or Files"))
         title.add_css_class("title-3")
         pill.append(title)
 
-        subtitle = Gtk.Label(label=_("Supports .apk, .apks, .apkm, and .xapk (with OBB)"))
-        subtitle.add_css_class("dim-label")
+        subtitle = Gtk.Label(
+            label=_("Installs .apk/.apks/.apkm/.xapk · Sends other files to /sdcard/Download")
+        )
+        subtitle.add_css_class("dimmed")
         subtitle.add_css_class("caption")
         pill.append(subtitle)
 
@@ -93,13 +96,16 @@ class DropZoneOverlay(Gtk.Box):
         if not isinstance(value, Gdk.FileList):
             return False
         files = [Path(gfile.get_path()) for gfile in value.get_files() if gfile.get_path()]
-        packages = [p for p in files if is_supported_package(p)]
-        if not packages:
-            self._notify(_("Unsupported file type. Drop .apk, .apks, .apkm, or .xapk files."))
+        if not files:
             return False
 
-        asyncio.create_task(self.install_packages(packages))
-        return True
+        packages = [p for p in files if is_supported_package(p)]
+        media_files = [p for p in files if not is_supported_package(p) and p.is_file()]
+        if packages:
+            asyncio.create_task(self.install_packages(packages))
+        if media_files:
+            asyncio.create_task(self.push_media_files(media_files))
+        return bool(packages or media_files)
 
     async def install_packages(self, packages: list[Path]) -> None:
         serial = self._get_serial()
@@ -114,3 +120,18 @@ class DropZoneOverlay(Gtk.Box):
             except Exception as exc:
                 logger.exception("Failed installing App Package %s", pkg)
                 self._notify(_("Install failed ({name}): {err}").format(name=pkg.name, err=exc))
+
+    async def push_media_files(self, files: list[Path]) -> None:
+        serial = self._get_serial()
+        if not serial:
+            self._notify(_("Android Instance is not connected over ADB."))
+            return
+        service = MediaService(serial)
+        for path in files:
+            self._notify(_("Sending {name} to /sdcard/Download…").format(name=path.name))
+            try:
+                await service.push(path, "/sdcard/Download")
+                self._notify(_("Sent {name} to /sdcard/Download").format(name=path.name))
+            except Exception as exc:
+                logger.exception("Failed pushing dropped file %s", path)
+                self._notify(_("Transfer failed ({name}): {err}").format(name=path.name, err=exc))

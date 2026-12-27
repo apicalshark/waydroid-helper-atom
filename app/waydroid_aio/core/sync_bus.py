@@ -7,17 +7,29 @@ import inspect
 import json
 import os
 import random
+import socket
+import struct
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .atomic_fs import file_lock
 from .log import logger
+
+_SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
+_MAX_CLIENT_QUEUE = 256
 
 
 def default_sync_socket_path() -> Path:
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
-    return Path(runtime_dir) / "waydroid-aio-sync.sock"
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        base = Path(runtime_dir) / "waydroid-aio"
+    else:
+        base = Path(f"/tmp/waydroid-aio-{os.getuid()}")
+    base.mkdir(parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+    return base / "sync.sock"
 
 
 def normalize_point(x: int, y: int, width: int, height: int) -> tuple[float, float]:
@@ -32,7 +44,20 @@ def denormalize_point(nx: float, ny: float, width: int, height: int) -> tuple[in
     return x, y
 
 
-@dataclass(frozen=True)
+def _peer_uid_matches(writer: asyncio.StreamWriter) -> bool:
+    """Verify the connected Unix peer belongs to the same effective UID via SO_PEERCRED."""
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return False
+    try:
+        raw = sock.getsockopt(socket.SOL_SOCKET, _SO_PEERCRED, struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", raw)
+        return uid == os.geteuid()
+    except OSError:
+        return False
+
+
+@dataclass(frozen=True, slots=True)
 class SyncEvent:
     """Normalized input or control event broadcast across synced instances."""
 
@@ -40,7 +65,7 @@ class SyncEvent:
     payload: dict[str, Any]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class SyncPeer:
     """Metadata describing a peer instance connected to the sync hub."""
 
@@ -49,30 +74,80 @@ class SyncPeer:
     slot: int = 0
 
 
+class _ClientConn:
+    """Per-client bounded write queue so slow followers never stall the hub."""
+
+    __slots__ = ("peer", "writer", "queue", "writer_task")
+
+    def __init__(self, writer: asyncio.StreamWriter) -> None:
+        self.peer: SyncPeer | None = None
+        self.writer = writer
+        self.queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=_MAX_CLIENT_QUEUE)
+        self.writer_task: asyncio.Task[None] = asyncio.create_task(self._write_loop())
+
+    def enqueue(self, payload: bytes) -> None:
+        if self.queue.full():
+            try:
+                self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            self.queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            pass
+
+    async def _write_loop(self) -> None:
+        try:
+            while True:
+                chunk = await self.queue.get()
+                if chunk is None:
+                    break
+                self.writer.write(chunk)
+                await self.writer.drain()
+        except Exception:
+            pass
+
+    async def close(self) -> None:
+        try:
+            self.queue.put_nowait(None)
+        except asyncio.QueueFull:
+            self.writer_task.cancel()
+        await asyncio.gather(self.writer_task, return_exceptions=True)
+        self.writer.close()
+        try:
+            await self.writer.wait_closed()
+        except Exception:
+            pass
+
+
 class _SyncHub:
     """In-process Unix socket pub-sub hub hosted by whichever SyncBus starts first."""
 
     def __init__(self, socket_path: Path):
         self.socket_path = socket_path
         self._server: asyncio.AbstractServer | None = None
-        self._clients: dict[asyncio.StreamWriter, SyncPeer] = {}
+        self._clients: dict[asyncio.StreamWriter, _ClientConn] = {}
 
     async def start(self) -> None:
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.socket_path.parent, 0o700)
+        except OSError:
+            pass
         if self.socket_path.exists():
             self.socket_path.unlink(missing_ok=True)
-        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
-        self._server = await asyncio.start_unix_server(
-            self._handle_client, path=str(self.socket_path)
-        )
-        os.chmod(self.socket_path, 0o600)
+        old_umask = os.umask(0o077)
+        try:
+            self._server = await asyncio.start_unix_server(
+                self._handle_client, path=str(self.socket_path)
+            )
+            os.chmod(self.socket_path, 0o600)
+        finally:
+            os.umask(old_umask)
 
     async def stop(self) -> None:
-        for writer in list(self._clients):
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+        for conn in list(self._clients.values()):
+            await conn.close()
         self._clients.clear()
         if self._server is not None:
             self._server.close()
@@ -83,6 +158,17 @@ class _SyncHub:
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        if not _peer_uid_matches(writer):
+            logger.warning("Rejected SyncBus connection from mismatched UID")
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+            return
+
+        conn = _ClientConn(writer)
+        self._clients[writer] = conn
         try:
             while line := await reader.readline():
                 try:
@@ -91,57 +177,46 @@ class _SyncHub:
                     continue
                 mtype = msg.get("type")
                 if mtype == "register":
-                    peer = SyncPeer(
+                    conn.peer = SyncPeer(
                         instance_id=str(msg["instance_id"]),
                         name=str(msg.get("name") or msg["instance_id"]),
                         slot=int(msg.get("slot", 0)),
                     )
-                    self._clients[writer] = peer
-                    await self._broadcast_peers()
+                    self._broadcast_peers()
                 elif mtype == "event":
                     targets = set(msg.get("targets") or [])
                     source = msg.get("source")
-                    encoded = (json.dumps(msg) + "\n").encode("utf-8")
-                    for client_writer, peer in list(self._clients.items()):
-                        if peer.instance_id == source:
+                    raw_line = line if line.endswith(b"\n") else (line + b"\n")
+                    for client_conn in list(self._clients.values()):
+                        peer = client_conn.peer
+                        if peer is None or peer.instance_id == source:
                             continue
                         if not targets or peer.instance_id in targets:
-                            try:
-                                client_writer.write(encoded)
-                                await client_writer.drain()
-                            except Exception:
-                                pass
+                            client_conn.enqueue(raw_line)
         except Exception:
             pass
         finally:
             self._clients.pop(writer, None)
-            writer.close()
-            try:
-                await writer.wait_closed()
-            except Exception:
-                pass
+            await conn.close()
             if self._clients:
-                await self._broadcast_peers()
+                self._broadcast_peers()
 
-    async def _broadcast_peers(self) -> None:
+    def _broadcast_peers(self) -> None:
         payload = {
             "type": "peers",
             "peers": [
-                {"instance_id": p.instance_id, "name": p.name, "slot": p.slot}
-                for p in self._clients.values()
+                {"instance_id": c.peer.instance_id, "name": c.peer.name, "slot": c.peer.slot}
+                for c in self._clients.values()
+                if c.peer is not None
             ],
         }
         encoded = (json.dumps(payload) + "\n").encode("utf-8")
-        for writer in list(self._clients):
-            try:
-                writer.write(encoded)
-                await writer.drain()
-            except Exception:
-                pass
+        for conn in list(self._clients.values()):
+            conn.enqueue(encoded)
 
 
 class SyncBus:
-    """Headless Unix-socket sync client with automatic Hub election."""
+    """Headless Unix-socket sync client with automatic file-locked Hub election & reconnect."""
 
     def __init__(
         self,
@@ -155,24 +230,45 @@ class SyncBus:
         self.instance_name = instance_name or instance_id
         self.slot = int(slot)
         self.socket_path = socket_path or default_sync_socket_path()
+        self._lock_path = self.socket_path.with_suffix(".lock")
 
         self._targets: set[str] = set()
+        self._targets_list: list[str] = []
         self._jitter_ms: int = 0
         self._peers: list[SyncPeer] = []
         self._event_callbacks: list[Callable[[SyncEvent], Any]] = []
         self._peer_callbacks: list[Callable[[list[SyncPeer]], Any]] = []
+        self._error_callbacks: list[Callable[[str], Any]] = []
 
         self._hub: _SyncHub | None = None
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._rx_task: asyncio.Task[None] | None = None
         self._pending_tasks: set[asyncio.Task[None]] = set()
+        self._closing: bool = False
 
     def on_event(self, callback: Callable[[SyncEvent], Any]) -> None:
         self._event_callbacks.append(callback)
 
     def on_peers_changed(self, callback: Callable[[list[SyncPeer]], Any]) -> None:
         self._peer_callbacks.append(callback)
+
+    def on_error(self, callback: Callable[[str], Any]) -> None:
+        self._error_callbacks.append(callback)
+
+    def _emit_error(self, message: str) -> None:
+        for cb in list(self._error_callbacks):
+            try:
+                cb(message)
+            except Exception:
+                pass
+
+    def _emit_peers(self) -> None:
+        for cb in list(self._peer_callbacks):
+            try:
+                cb(list(self._peers))
+            except Exception:
+                pass
 
     def list_peers(self) -> list[str]:
         return [p.instance_id for p in self._peers]
@@ -182,6 +278,7 @@ class SyncBus:
 
     def set_targets(self, ids: set[str]) -> None:
         self._targets = set(ids)
+        self._targets_list = sorted(self._targets)
 
     def set_jitter_ms(self, max_ms: int) -> None:
         self._jitter_ms = max(0, min(50, int(max_ms)))
@@ -190,13 +287,26 @@ class SyncBus:
         """Connect to an existing Sync Hub or elect this instance as the Hub."""
         if self._writer is not None:
             return
+        self._closing = False
+        await self._connect_or_elect()
+        self._rx_task = asyncio.create_task(self._read_loop())
+
+    async def _connect_or_elect(self) -> None:
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             await self._connect_client()
+            return
         except OSError:
-            self._hub = _SyncHub(self.socket_path)
-            await self._hub.start()
-            await self._connect_client()
-        self._rx_task = asyncio.create_task(self._read_loop())
+            pass
+
+        with file_lock(self._lock_path):
+            try:
+                await self._connect_client()
+                return
+            except OSError:
+                self._hub = _SyncHub(self.socket_path)
+                await self._hub.start()
+        await self._connect_client()
 
     async def _connect_client(self) -> None:
         self._reader, self._writer = await asyncio.open_unix_connection(str(self.socket_path))
@@ -210,6 +320,7 @@ class SyncBus:
         await self._writer.drain()
 
     async def stop(self) -> None:
+        self._closing = True
         if self._rx_task is not None:
             self._rx_task.cancel()
             await asyncio.gather(self._rx_task, return_exceptions=True)
@@ -230,6 +341,9 @@ class SyncBus:
         if self._hub is not None:
             await self._hub.stop()
             self._hub = None
+        if self._peers:
+            self._peers = []
+            self._emit_peers()
 
     async def broadcast(self, event: SyncEvent) -> None:
         """Broadcast a `SyncEvent` to configured targets (or all peers if targets is empty)."""
@@ -238,7 +352,7 @@ class SyncBus:
         packet = {
             "type": "event",
             "source": self.instance_id,
-            "targets": sorted(self._targets),
+            "targets": self._targets_list,
             "jitter_ms": self._jitter_ms,
             "kind": event.kind,
             "payload": event.payload,
@@ -247,50 +361,80 @@ class SyncBus:
         await self._writer.drain()
 
     async def _read_loop(self) -> None:
-        assert self._reader is not None
-        try:
-            while line := await self._reader.readline():
-                try:
-                    msg = json.loads(line.decode("utf-8"))
-                except Exception:
-                    continue
-                mtype = msg.get("type")
-                if mtype == "peers":
-                    self._peers = [
-                        SyncPeer(
-                            instance_id=str(p["instance_id"]),
-                            name=str(p.get("name") or p["instance_id"]),
-                            slot=int(p.get("slot", 0)),
+        while not self._closing:
+            reader = self._reader
+            if reader is None:
+                break
+            try:
+                while line := await reader.readline():
+                    try:
+                        msg = json.loads(line.decode("utf-8"))
+                    except Exception:
+                        continue
+                    mtype = msg.get("type")
+                    if mtype == "peers":
+                        self._peers = [
+                            SyncPeer(
+                                instance_id=str(p["instance_id"]),
+                                name=str(p.get("name") or p["instance_id"]),
+                                slot=int(p.get("slot", 0)),
+                            )
+                            for p in msg.get("peers") or []
+                            if str(p.get("instance_id")) != self.instance_id
+                        ]
+                        self._emit_peers()
+                    elif mtype == "event":
+                        event = SyncEvent(
+                            kind=str(msg.get("kind", "")),
+                            payload=dict(msg.get("payload") or {}),
                         )
-                        for p in msg.get("peers", [])
-                        if p.get("instance_id") != self.instance_id
-                    ]
-                    for cb in list(self._peer_callbacks):
-                        try:
-                            cb(list(self._peers))
-                        except Exception as exc:
-                            logger.debug("SyncBus peer callback error: %s", exc)
-                elif mtype == "event":
-                    jitter = max(0, min(50, int(msg.get("jitter_ms", 0))))
-                    kind = str(msg.get("kind") or "")
-                    payload = msg.get("payload")
-                    if kind and isinstance(payload, dict):
-                        ev = SyncEvent(kind=kind, payload=payload)
-                        task = asyncio.create_task(self._deliver_event(ev, jitter))
-                        self._pending_tasks.add(task)
-                        task.add_done_callback(self._pending_tasks.discard)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.debug("SyncBus read loop ended: %s", exc)
+                        jitter_ms = max(0, min(50, int(msg.get("jitter_ms", 0))))
+                        if jitter_ms > 0:
+                            delay = random.uniform(0.0, jitter_ms / 1000.0)
+                            task = asyncio.create_task(self._deliver_delayed(event, delay))
+                            self._pending_tasks.add(task)
+                            task.add_done_callback(self._pending_tasks.discard)
+                        else:
+                            await self._deliver_event(event)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug("SyncBus read loop disconnected: %s", exc)
 
-    async def _deliver_event(self, event: SyncEvent, jitter_ms: int) -> None:
-        if jitter_ms > 0:
-            await asyncio.sleep(random.uniform(0.0, jitter_ms / 1000.0))
+            if self._closing:
+                return
+
+            # Hub disconnected: clear stale peers and attempt file-locked reconnect / re-election.
+            if self._writer is not None:
+                self._writer.close()
+                try:
+                    await self._writer.wait_closed()
+                except Exception:
+                    pass
+                self._writer = None
+                self._reader = None
+            if self._peers:
+                self._peers = []
+                self._emit_peers()
+
+            await asyncio.sleep(0.25)
+            try:
+                await self._connect_or_elect()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                self._emit_error(f"Sync Group reconnect failed: {exc}")
+                await asyncio.sleep(1.0)
+
+    async def _deliver_delayed(self, event: SyncEvent, delay: float) -> None:
+        await asyncio.sleep(delay)
+        await self._deliver_event(event)
+
+    async def _deliver_event(self, event: SyncEvent) -> None:
         for cb in list(self._event_callbacks):
             try:
                 res = cb(event)
                 if inspect.isawaitable(res):
                     await res
-            except Exception as exc:
-                logger.debug("SyncBus event callback error: %s", exc)
+            except Exception:
+                logger.exception("SyncBus event callback failed")

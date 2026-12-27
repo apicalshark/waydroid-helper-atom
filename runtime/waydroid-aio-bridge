@@ -12,10 +12,11 @@ set -euo pipefail
 # CLI:
 #   waydroid-aio-bridge ensure-instance  --appdir <dir> --aio-home <dir> --instance <id> --slot <N> --uid <uid> --gid <gid>
 #   waydroid-aio-bridge ensure-instances --appdir <dir> --aio-home <dir> --instances <id:slot,...> --uid <uid> --gid <gid>
-#   waydroid-aio-bridge stop-instance    --appdir <dir> --aio-home <dir> --instance <id> --slot <N>
+#   waydroid-aio-bridge stop-instance    --appdir <dir> --aio-home <dir> --instance <id> --slot <N> [--uid <uid> --gid <gid>]
 #   waydroid-aio-bridge stop-all         --appdir <dir> --aio-home <dir>
+#   waydroid-aio-bridge delete-instance  --appdir <dir> --aio-home <dir> --instance <id> --slot <N>
 #   waydroid-aio-bridge init-images      --appdir <dir> --aio-home <dir> --instance <id> --slot <N> --system-type <VANILLA|GAPPS> --uid <uid> --gid <gid> [--images-path <dir>]
-#   waydroid-aio-bridge run-ext-tx       --appdir <dir> --aio-home <dir> --instance <id> --slot <N> --plan <plan.json> [--dry-run]
+#   waydroid-aio-bridge run-ext-tx       --appdir <dir> --aio-home <dir> --instance <id> --slot <N> --plan <plan.json> [--dry-run] [--uid <uid> --gid <gid>]
 
 export PATH="/usr/sbin:/sbin:/usr/bin:/bin:${PATH:-}"
 
@@ -33,10 +34,11 @@ usage() {
 Usage:
   waydroid-aio-bridge ensure-instance  --appdir <dir> --aio-home <dir> --instance <id> --slot <N> --uid <uid> --gid <gid>
   waydroid-aio-bridge ensure-instances --appdir <dir> --aio-home <dir> --instances <id:slot,...> --uid <uid> --gid <gid>
-  waydroid-aio-bridge stop-instance    --appdir <dir> --aio-home <dir> --instance <id> --slot <N>
+  waydroid-aio-bridge stop-instance    --appdir <dir> --aio-home <dir> --instance <id> --slot <N> [--uid <uid> --gid <gid>]
   waydroid-aio-bridge stop-all         --appdir <dir> --aio-home <dir>
+  waydroid-aio-bridge delete-instance  --appdir <dir> --aio-home <dir> --instance <id> --slot <N>
   waydroid-aio-bridge init-images      --appdir <dir> --aio-home <dir> --instance <id> --slot <N> --system-type <VANILLA|GAPPS> --uid <uid> --gid <gid> [--images-path <dir>]
-  waydroid-aio-bridge run-ext-tx       --appdir <dir> --aio-home <dir> --instance <id> --slot <N> --plan <plan.json> [--dry-run]
+  waydroid-aio-bridge run-ext-tx       --appdir <dir> --aio-home <dir> --instance <id> --slot <N> --plan <plan.json> [--dry-run] [--uid <uid> --gid <gid>]
 EOF
     exit 2
 }
@@ -77,6 +79,142 @@ validate_system_type() {
     esac
 }
 
+# Atomically write stdin or a string argument to a target file via mktemp in target dir + mv.
+atomic_write() {
+    local target="$1"
+    local mode="${2:-0644}"
+    local target_dir tmp_file
+    target_dir="$(dirname -- "$target")"
+    mkdir -p "$target_dir"
+    tmp_file="$(mktemp "${target_dir}/.tmp.XXXXXX")"
+    if [[ $# -ge 3 ]]; then
+        printf '%s' "$3" > "$tmp_file"
+    else
+        cat > "$tmp_file"
+    fi
+    chmod "$mode" "$tmp_file"
+    mv -f "$tmp_file" "$target"
+}
+
+# Validate that <aio_home>/instances/<instance_id> is not a symlink and stays jailed under instances/.
+validate_instance_path() {
+    local aio_home="$1"
+    local instance_id="$2"
+    validate_instance_id "$instance_id"
+
+    local canonical_home instances_root inst_dir
+    canonical_home="$(realpath -m -- "$aio_home")"
+    [[ -n "$canonical_home" && "$canonical_home" != "/" ]] || die "Invalid --aio-home '$aio_home'."
+    if [[ -L "$aio_home" ]]; then
+        die "Refusing symlinked --aio-home: $aio_home"
+    fi
+    instances_root="${canonical_home}/instances"
+    if [[ -L "$instances_root" ]]; then
+        die "Refusing symlinked instances root: $instances_root"
+    fi
+    inst_dir="${instances_root}/${instance_id}"
+    if [[ -L "$inst_dir" ]]; then
+        die "Refusing symlinked instance directory: $inst_dir"
+    fi
+    local resolved_inst
+    resolved_inst="$(realpath -m -- "$inst_dir")"
+    if [[ "$resolved_inst" != "${instances_root}/${instance_id}" ]]; then
+        die "Instance directory escapes jail: $inst_dir"
+    fi
+    printf '%s\n' "$resolved_inst"
+}
+
+# Validate an images directory path (must be absolute, non-root, and not a symlink).
+validate_images_path() {
+    local raw_path="$1"
+    [[ -n "$raw_path" ]] || die "Empty images path."
+    if [[ -L "$raw_path" ]]; then
+        die "Refusing symlinked images directory: $raw_path"
+    fi
+    local resolved
+    resolved="$(realpath -m -- "$raw_path")"
+    [[ -n "$resolved" && "$resolved" != "/" ]] || die "Invalid images path: $raw_path"
+    if [[ -L "$resolved/system.img" || -L "$resolved/vendor.img" ]]; then
+        die "Refusing symlinked image file in $resolved"
+    fi
+    printf '%s\n' "$resolved"
+}
+
+reload_system_dbus() {
+    local appdir="$1"
+    if [[ -x "$appdir/bin/python3" ]]; then
+        "$appdir/bin/python3" -c "import dbus; dbus.SystemBus().call_blocking('org.freedesktop.DBus', '/', 'org.freedesktop.DBus', 'ReloadConfig', '', ())" 2>/dev/null && return 0
+    fi
+    if command -v busctl >/dev/null 2>&1; then
+        busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig 2>/dev/null && return 0
+    fi
+    if command -v dbus-send >/dev/null 2>&1; then
+        dbus-send --system --type=method_call --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ReloadConfig 2>/dev/null && return 0
+    fi
+    log "Warning: could not trigger D-Bus ReloadConfig automatically; changes may still be picked up via inotify."
+}
+
+resolve_username_for_uid() {
+    local uid="$1"
+    local uname=""
+    if command -v getent >/dev/null 2>&1; then
+        uname="$(getent passwd "$uid" 2>/dev/null | cut -d: -f1 || true)"
+    fi
+    if [[ -z "$uname" ]]; then
+        uname="$(id -nu "$uid" 2>/dev/null || true)"
+    fi
+    printf '%s\n' "$uname"
+}
+
+sync_dbus_policy() {
+    local appdir="$1"
+    local owner_uid="${2:-}"
+    local src="$appdir/share/dbus-1/system.d/id.waydro.Container.conf"
+    local dst="/etc/dbus-1/system.d/id.waydro.Container.conf"
+
+    if [[ ! -f "$src" ]]; then
+        die "Bundled D-Bus policy file not found at $src"
+    fi
+
+    local owner_user=""
+    if [[ -n "$owner_uid" ]]; then
+        validate_numeric_id "uid" "$owner_uid"
+        owner_user="$(resolve_username_for_uid "$owner_uid")"
+    fi
+    if [[ -z "$owner_user" ]]; then
+        owner_user="${owner_uid:-root}"
+    fi
+    if [[ ! "$owner_user" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+        die "Invalid resolved username '$owner_user' for UID '$owner_uid'"
+    fi
+
+    local rendered
+    rendered="$(sed "s/@WAYDROID_AIO_USER@/${owner_user}/g" "$src")"
+    if [[ -f "$dst" ]] && [[ "$(cat "$dst" 2>/dev/null || true)" == "$rendered" ]]; then
+        return 0
+    fi
+
+    log "Syncing user-scoped System D-Bus policy for '$owner_user' to $dst"
+    install -d -m 0755 /etc/dbus-1/system.d
+    atomic_write "$dst" 0644 "${rendered}"$'\n'
+    reload_system_dbus "$appdir"
+}
+
+cleanup_dbus_policy_if_idle() {
+    local appdir="$1"
+    local dst="/etc/dbus-1/system.d/id.waydro.Container.conf"
+    [[ -f "$dst" ]] || return 0
+    local slot_dir
+    for slot_dir in /run/waydroid-aio/slot-*; do
+        if [[ -d "$slot_dir" ]]; then
+            return 0
+        fi
+    done
+    log "Removing installed System D-Bus policy $dst (no active slots)"
+    rm -f "$dst"
+    reload_system_dbus "$appdir"
+}
+
 ensure_kernel_binder() {
     if [[ -e /dev/binderfs/binder-control ]] || [[ -e /dev/binder ]] || grep -qw binder /proc/filesystems 2>/dev/null; then
         return 0
@@ -96,40 +234,18 @@ ensure_kernel_binder() {
     die "Kernel binder support (rust_binder or binder_linux) is not available on this host."
 }
 
-sync_dbus_policy() {
-    local appdir="$1"
-    local src="$appdir/share/dbus-1/system.d/id.waydro.Container.conf"
-    local dst="/etc/dbus-1/system.d/id.waydro.Container.conf"
-
-    if [[ ! -f "$src" ]]; then
-        die "Bundled D-Bus policy file not found at $src"
-    fi
-
-    if cmp -s "$src" "$dst" 2>/dev/null; then
-        return 0
-    fi
-
-    log "Syncing System D-Bus policy to $dst"
-    install -d -m 0755 /etc/dbus-1/system.d
-    install -m 0644 "$src" "$dst"
-
-    # Reload system D-Bus configuration without restarting dbus-daemon/dbus-broker
-    if [[ -x "$appdir/bin/python3" ]]; then
-        "$appdir/bin/python3" -c "import dbus; dbus.SystemBus().call_blocking('org.freedesktop.DBus', '/', 'org.freedesktop.DBus', 'ReloadConfig', '', ())" 2>/dev/null && return 0
-    fi
-    if command -v busctl >/dev/null 2>&1; then
-        busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig 2>/dev/null && return 0
-    fi
-    if command -v dbus-send >/dev/null 2>&1; then
-        dbus-send --system --type=method_call --dest=org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus.ReloadConfig 2>/dev/null && return 0
-    fi
-
-    log "Warning: could not trigger D-Bus ReloadConfig automatically; changes may still be picked up via inotify."
-}
-
 get_slot_runtime_dir() {
     local slot="$1"
     printf '/run/waydroid-aio/slot-%s\n' "$slot"
+}
+
+ensure_slot_runtime_dir() {
+    local slot="$1"
+    local runtime_dir
+    runtime_dir="$(get_slot_runtime_dir "$slot")"
+    install -d -m 0755 /run/waydroid-aio
+    install -d -m 0755 "$runtime_dir"
+    printf '%s\n' "$runtime_dir"
 }
 
 prepare_instance_dirs() {
@@ -142,10 +258,15 @@ prepare_instance_dirs() {
         "$inst_dir/overlay" \
         "$inst_dir/overlay_rw" \
         "$inst_dir/data" \
-        "$inst_dir/helper-config" \
-        "$inst_dir/run"
+        "$inst_dir/helper-config"
 
-    chown "$uid:$gid" "$inst_dir" "$inst_dir/overlay" "$inst_dir/overlay_rw" "$inst_dir/data" "$inst_dir/helper-config" "$inst_dir/run" 2>/dev/null || true
+    chown -h "$uid:$gid" \
+        "$inst_dir" \
+        "$inst_dir/lxc" \
+        "$inst_dir/overlay" \
+        "$inst_dir/overlay_rw" \
+        "$inst_dir/data" \
+        "$inst_dir/helper-config" 2>/dev/null || true
 }
 
 ensure_binderfs_mount() {
@@ -312,8 +433,10 @@ setup_instance_network() {
     local dhcp_start="192.168.${octet}.2"
     local dhcp_end="192.168.${octet}.254"
     local nft_table="waydroid_slot${slot}"
-    local pid_file="$inst_dir/run/dnsmasq.pid"
-    local lease_file="$inst_dir/run/dnsmasq.leases"
+    local runtime_dir
+    runtime_dir="$(ensure_slot_runtime_dir "$slot")"
+    local pid_file="$runtime_dir/dnsmasq.pid"
+    local lease_file="$runtime_dir/dnsmasq.leases"
 
     # 1. Create and configure bridge interface
     if ! ip link show "$bridge" >/dev/null 2>&1; then
@@ -369,7 +492,7 @@ EOF
     if [[ -f "$pid_file" ]]; then
         local old_pid
         old_pid="$(cat "$pid_file" 2>/dev/null || true)"
-        if [[ -n "$old_pid" ]] && kill -0 "$old_pid" 2>/dev/null; then
+        if [[ -n "$old_pid" ]] && _pid_matches_cmdline "$old_pid" "dnsmasq"; then
             return 0
         fi
         rm -f "$pid_file"
@@ -555,16 +678,33 @@ container_service_matches_appdir() {
     return 1
 }
 
+_pid_matches_cmdline() {
+    local pid="$1"
+    local expected="${2:-}"
+    [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    [[ -n "$expected" ]] || return 0
+    [[ -r "/proc/$pid/cmdline" ]] || return 1
+    tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -Fq "$expected"
+}
+
 _terminate_pid() {
     local pid="$1"
     local label="$2"
+    local expected_cmd="${3:-}"
     [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+    if [[ -n "$expected_cmd" ]] && ! _pid_matches_cmdline "$pid" "$expected_cmd"; then
+        log "Skipping PID ${pid} (${label}): /proc/${pid}/cmdline does not match '${expected_cmd}'"
+        return 0
+    fi
     if kill -0 "$pid" 2>/dev/null; then
         log "Terminating ${label} PID ${pid}"
         kill "$pid" 2>/dev/null || true
         sleep 0.5
         if kill -0 "$pid" 2>/dev/null; then
-            kill -9 "$pid" 2>/dev/null || true
+            if [[ -z "$expected_cmd" ]] || _pid_matches_cmdline "$pid" "$expected_cmd"; then
+                kill -9 "$pid" 2>/dev/null || true
+            fi
         fi
     fi
 }
@@ -574,8 +714,10 @@ stop_container_daemon() {
     local inst_dir="$2"
     local slot="$3"
 
-    local pid_file="$inst_dir/run/container.pid"
-    local appdir_file="$inst_dir/run/container.appdir"
+    local runtime_dir
+    runtime_dir="$(get_slot_runtime_dir "$slot")"
+    local pid_file="$runtime_dir/container.pid"
+    local appdir_file="$runtime_dir/container.appdir"
 
     if [[ -x "$appdir/bin/python3" ]] && [[ -f "$appdir/bin/waydroid" ]]; then
         "$appdir/bin/python3" "$appdir/bin/waydroid" container stop 2>/dev/null || true
@@ -585,15 +727,15 @@ stop_container_daemon() {
     local owner_pid
     owner_pid="$(get_dbus_owner_pid "$appdir" "$slot")"
     if [[ -n "$owner_pid" ]]; then
-        _terminate_pid "$owner_pid" "D-Bus container owner ($(get_dbus_bus_name "$slot"))"
+        _terminate_pid "$owner_pid" "D-Bus container owner ($(get_dbus_bus_name "$slot"))" "waydroid"
     fi
 
-    # 2. Terminate recorded PID if still alive
+    # 2. Terminate recorded PID if still alive and verified to be a waydroid process
     if [[ -f "$pid_file" ]]; then
         local pid
         pid="$(cat "$pid_file" 2>/dev/null || true)"
         if [[ -n "$pid" ]]; then
-            _terminate_pid "$pid" "recorded container daemon"
+            _terminate_pid "$pid" "recorded container daemon" "waydroid"
         fi
     fi
 
@@ -601,10 +743,10 @@ stop_container_daemon() {
     local proc_pid proc_appdir
     while read -r proc_pid proc_appdir; do
         [[ -n "$proc_pid" ]] || continue
-        _terminate_pid "$proc_pid" "stale container daemon (appdir: ${proc_appdir:-unknown})"
+        _terminate_pid "$proc_pid" "stale container daemon (appdir: ${proc_appdir:-unknown})" "waydroid"
     done < <(find_container_daemons_for_instance "$appdir" "$inst_dir" "$slot")
 
-    rm -f "$pid_file" "$appdir_file"
+    rm -f "$pid_file" "$appdir_file" "$inst_dir/run/container.pid" "$inst_dir/run/container.appdir"
 
     local waited=0
     while [[ -n "$(get_dbus_owner_pid "$appdir" "$slot")" ]] || is_container_service_running "$appdir"; do
@@ -662,14 +804,19 @@ restore_instance_ownership() {
     local uid="$2"
     local gid="$3"
 
-    chown "$uid:$gid" "$inst_dir" 2>/dev/null || true
+    [[ -d "$inst_dir" && ! -L "$inst_dir" ]] || return 0
+    chown -h "$uid:$gid" "$inst_dir" 2>/dev/null || true
     local child
     for child in "$inst_dir"/*; do
-        [[ -e "$child" ]] || continue
+        [[ -e "$child" || -L "$child" ]] || continue
+        if [[ -L "$child" ]]; then
+            chown -h "$uid:$gid" "$child" 2>/dev/null || true
+            continue
+        fi
         if mountpoint -q "$child" 2>/dev/null; then
             continue
         fi
-        chown -R "$uid:$gid" "$child" 2>/dev/null || true
+        chown -hR "$uid:$gid" "$child" 2>/dev/null || true
     done
 }
 
@@ -779,15 +926,21 @@ start_container_service() {
     local inst_dir="$4"
     local slot="$5"
     local target_images="${6:-$aio_home/images}"
+    local owner_uid="${7:-}"
+
+    local runtime_dir
+    runtime_dir="$(ensure_slot_runtime_dir "$slot")"
 
     export WAYDROID_AIO_HOME="$aio_home"
     export WAYDROID_AIO_IMAGE_POOL="$target_images"
     export WAYDROID_AIO_INSTANCE="$instance_id"
     export WAYDROID_AIO_INSTANCE_DIR="$inst_dir"
     export WAYDROID_AIO_SLOT="$slot"
-    WAYDROID_AIO_RUNTIME_DIR="$(get_slot_runtime_dir "$slot")"
-    export WAYDROID_AIO_RUNTIME_DIR
+    export WAYDROID_AIO_RUNTIME_DIR="$runtime_dir"
     export WAYDROID_AIO_NET_MANAGED=1
+    if [[ -n "$owner_uid" ]]; then
+        export WAYDROID_AIO_OWNER_UID="$owner_uid"
+    fi
 
     if is_container_service_running "$appdir" || [[ -n "$(get_dbus_owner_pid "$appdir" "$slot")" ]]; then
         if container_service_matches_appdir "$appdir" "$inst_dir" "$slot"; then
@@ -798,16 +951,16 @@ start_container_service() {
         stop_container_daemon "$appdir" "$inst_dir" "$slot"
     fi
 
-    local log_file="$inst_dir/waydroid-container.log"
-    local pid_file="$inst_dir/run/container.pid"
-    local appdir_file="$inst_dir/run/container.appdir"
+    local log_file="$runtime_dir/waydroid-container.log"
+    local pid_file="$runtime_dir/container.pid"
+    local appdir_file="$runtime_dir/container.appdir"
 
-    printf '%s\n' "$appdir" > "$appdir_file"
+    atomic_write "$appdir_file" 0644 "${appdir}"$'\n'
     log "Starting container service for '$instance_id' (slot $slot); log: $log_file"
     nohup "$appdir/bin/python3" "$appdir/bin/waydroid" container start \
         </dev/null >>"$log_file" 2>&1 &
     local new_pid=$!
-    printf '%s\n' "$new_pid" > "$pid_file"
+    atomic_write "$pid_file" 0644 "${new_pid}"$'\n'
 
     local waited=0
     while true; do
@@ -836,6 +989,17 @@ start_container_service() {
     log "Container service for '$instance_id' (slot $slot) is RUNNING (PID $new_pid)."
 }
 
+_rollback_failed_start() {
+    local appdir="$1"
+    local aio_home="$2"
+    local instance_id="$3"
+    local slot="$4"
+    local uid="$5"
+    local gid="$6"
+    log "Startup failed for '$instance_id' (slot $slot); rolling back partial host state..."
+    stop_single_instance "$appdir" "$aio_home" "$instance_id" "$slot" "$uid" "$gid" >/dev/null 2>&1 || true
+}
+
 ensure_single_instance() {
     local appdir="$1"
     local aio_home="$2"
@@ -849,15 +1013,22 @@ ensure_single_instance() {
     validate_numeric_id "uid" "$uid"
     validate_numeric_id "gid" "$gid"
 
-    local inst_dir="$aio_home/instances/$instance_id"
-    local target_images
+    local inst_dir target_images
+    inst_dir="$(validate_instance_path "$aio_home" "$instance_id")"
     target_images="$(read_instance_images_path "$aio_home" "$inst_dir")"
+    target_images="$(validate_images_path "$target_images")"
+
+    local _start_ok=0
+    # shellcheck disable=SC2064
+    trap 'if (( _start_ok == 0 )); then _rollback_failed_start "'"$appdir"'" "'"$aio_home"'" "'"$instance_id"'" "'"$slot"'" "'"$uid"'" "'"$gid"'"; fi; trap - ERR RETURN' ERR RETURN
 
     prepare_instance_dirs "$inst_dir" "$uid" "$gid"
     ensure_binderfs_mount "$appdir" "$inst_dir" "$slot"
     ensure_instance_initialized "$appdir" "$aio_home" "$instance_id" "$inst_dir" "$slot" "$target_images" "$uid" "$gid"
     setup_instance_network "$appdir" "$inst_dir" "$slot"
-    start_container_service "$appdir" "$aio_home" "$instance_id" "$inst_dir" "$slot" "$target_images"
+    start_container_service "$appdir" "$aio_home" "$instance_id" "$inst_dir" "$slot" "$target_images" "$uid"
+    _start_ok=1
+    trap - ERR RETURN
 }
 
 _unmount_path() {
@@ -888,22 +1059,25 @@ stop_single_instance() {
     local aio_home="$2"
     local instance_id="$3"
     local slot="$4"
+    local uid="${5:-}"
+    local gid="${6:-}"
 
     validate_instance_id "$instance_id"
     validate_slot "$slot"
 
-    local inst_dir="$aio_home/instances/$instance_id"
+    local inst_dir runtime_dir
+    inst_dir="$(validate_instance_path "$aio_home" "$instance_id")"
+    runtime_dir="$(get_slot_runtime_dir "$slot")"
     local bridge="waydroid${slot}"
     local nft_table="waydroid_slot${slot}"
-    local pid_file="$inst_dir/run/dnsmasq.pid"
+    local pid_file="$runtime_dir/dnsmasq.pid"
 
     export WAYDROID_AIO_HOME="$aio_home"
     export WAYDROID_AIO_IMAGE_POOL="$aio_home/images"
     export WAYDROID_AIO_INSTANCE="$instance_id"
     export WAYDROID_AIO_INSTANCE_DIR="$inst_dir"
     export WAYDROID_AIO_SLOT="$slot"
-    WAYDROID_AIO_RUNTIME_DIR="$(get_slot_runtime_dir "$slot")"
-    export WAYDROID_AIO_RUNTIME_DIR
+    export WAYDROID_AIO_RUNTIME_DIR="$runtime_dir"
     export WAYDROID_AIO_NET_MANAGED=1
 
     # 1. Stop waydroid container service
@@ -914,9 +1088,8 @@ stop_single_instance() {
     if [[ -f "$pid_file" ]]; then
         local pid
         pid="$(cat "$pid_file" 2>/dev/null || true)"
-        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-            log "Stopping dnsmasq (PID $pid) for $bridge"
-            kill "$pid" 2>/dev/null || true
+        if [[ -n "$pid" ]]; then
+            _terminate_pid "$pid" "dnsmasq for $bridge" "dnsmasq"
         fi
         rm -f "$pid_file"
     fi
@@ -946,6 +1119,13 @@ stop_single_instance() {
     cleanup_slot_runtime_dir "$slot"
     _unmount_path "$inst_dir/binderfs"
     _unmount_path "$inst_dir/lxc-mount"
+
+    # 6. Reclaim user ownership so stopped instances never leave root-owned files stranded
+    if [[ -n "$uid" && -n "$gid" ]]; then
+        validate_numeric_id "uid" "$uid"
+        validate_numeric_id "gid" "$gid"
+        restore_instance_ownership "$inst_dir" "$uid" "$gid"
+    fi
 }
 
 cmd_ensure_instance() {
@@ -966,7 +1146,7 @@ cmd_ensure_instance() {
 
     require_root
     ensure_kernel_binder
-    sync_dbus_policy "$appdir"
+    sync_dbus_policy "$appdir" "$uid"
     ensure_single_instance "$appdir" "$aio_home" "$instance_id" "$slot" "$uid" "$gid"
 }
 
@@ -987,7 +1167,7 @@ cmd_ensure_instances() {
 
     require_root
     ensure_kernel_binder
-    sync_dbus_policy "$appdir"
+    sync_dbus_policy "$appdir" "$uid"
 
     local IFS=','
     local -a specs=()
@@ -1009,13 +1189,15 @@ cmd_ensure_instances() {
 }
 
 cmd_stop_instance() {
-    local appdir="" aio_home="" instance_id="" slot=""
+    local appdir="" aio_home="" instance_id="" slot="" uid="" gid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --appdir)   appdir="${2:-}"; shift 2 ;;
             --aio-home) aio_home="${2:-}"; shift 2 ;;
             --instance) instance_id="${2:-}"; shift 2 ;;
             --slot)     slot="${2:-}"; shift 2 ;;
+            --uid)      uid="${2:-}"; shift 2 ;;
+            --gid)      gid="${2:-}"; shift 2 ;;
             *)          die "Unknown option for stop-instance: $1" ;;
         esac
     done
@@ -1023,7 +1205,43 @@ cmd_stop_instance() {
     [[ -n "$appdir" && -n "$aio_home" && -n "$instance_id" && -n "$slot" ]] || usage
 
     require_root
-    stop_single_instance "$appdir" "$aio_home" "$instance_id" "$slot"
+    stop_single_instance "$appdir" "$aio_home" "$instance_id" "$slot" "$uid" "$gid"
+    cleanup_dbus_policy_if_idle "$appdir"
+}
+
+cmd_delete_instance() {
+    local appdir="" aio_home="" instance_id="" slot="" uid="" gid=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --appdir)   appdir="${2:-}"; shift 2 ;;
+            --aio-home) aio_home="${2:-}"; shift 2 ;;
+            --instance) instance_id="${2:-}"; shift 2 ;;
+            --slot)     slot="${2:-}"; shift 2 ;;
+            --uid)      uid="${2:-}"; shift 2 ;;
+            --gid)      gid="${2:-}"; shift 2 ;;
+            *)          die "Unknown option for delete-instance: $1" ;;
+        esac
+    done
+
+    [[ -n "$appdir" && -n "$aio_home" && -n "$instance_id" && -n "$slot" ]] || usage
+
+    require_root
+    validate_instance_id "$instance_id"
+    validate_slot "$slot"
+
+    local inst_dir
+    inst_dir="$(validate_instance_path "$aio_home" "$instance_id")"
+
+    stop_single_instance "$appdir" "$aio_home" "$instance_id" "$slot" "$uid" "$gid" || true
+
+    if [[ -d "$inst_dir" && ! -L "$inst_dir" ]]; then
+        if mountpoint -q "$inst_dir/binderfs" 2>/dev/null || mountpoint -q "$inst_dir/lxc-mount" 2>/dev/null; then
+            die "Refusing to delete '$inst_dir' while mountpoints are still active."
+        fi
+        log "Removing instance directory '$inst_dir'"
+        rm -rf --one-file-system -- "$inst_dir"
+    fi
+    cleanup_dbus_policy_if_idle "$appdir"
 }
 
 cmd_stop_all() {
@@ -1103,6 +1321,7 @@ PY
         [[ "$slot_num" =~ ^[0-9]+$ ]] || continue
         cleanup_slot_runtime_dir "$slot_num"
     done
+    cleanup_dbus_policy_if_idle "$appdir"
 }
 
 cmd_init_images() {
@@ -1130,8 +1349,9 @@ cmd_init_images() {
     validate_numeric_id "uid" "$uid"
     validate_numeric_id "gid" "$gid"
 
-    local inst_dir="$aio_home/instances/$instance_id"
-    local target_images="${images_path:-$aio_home/images}"
+    local inst_dir target_images
+    inst_dir="$(validate_instance_path "$aio_home" "$instance_id")"
+    target_images="$(validate_images_path "${images_path:-$aio_home/images}")"
 
     mkdir -p "$target_images"
     prepare_instance_dirs "$inst_dir" "$uid" "$gid"
@@ -1150,17 +1370,9 @@ cmd_init_images() {
     local rc=0
     "$appdir/bin/python3" -u "$appdir/bin/waydroid" init -s "$system_type" -f || rc=$?
 
-    # Restore user ownership on images/ and instance directory (skipping active mountpoints).
-    chown -R "$uid:$gid" "$target_images" 2>/dev/null || true
-    chown "$uid:$gid" "$inst_dir" 2>/dev/null || true
-    local child
-    for child in "$inst_dir"/*; do
-        [[ -e "$child" ]] || continue
-        if mountpoint -q "$child" 2>/dev/null; then
-            continue
-        fi
-        chown -R "$uid:$gid" "$child" 2>/dev/null || true
-    done
+    # Restore user ownership on images/ and instance directory (no-dereference, skipping active mountpoints).
+    chown -hR "$uid:$gid" "$target_images" 2>/dev/null || true
+    restore_instance_ownership "$inst_dir" "$uid" "$gid"
 
     if (( rc != 0 )); then
         die "waydroid init -s $system_type -f failed with exit code $rc."
@@ -1170,7 +1382,7 @@ cmd_init_images() {
 }
 
 cmd_run_ext_tx() {
-    local appdir="" aio_home="" instance_id="" slot="" plan_path="" dry_run=0
+    local appdir="" aio_home="" instance_id="" slot="" plan_path="" uid="" gid="" dry_run=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --appdir)   appdir="${2:-}"; shift 2 ;;
@@ -1178,6 +1390,8 @@ cmd_run_ext_tx() {
             --instance) instance_id="${2:-}"; shift 2 ;;
             --slot)     slot="${2:-}"; shift 2 ;;
             --plan)     plan_path="${2:-}"; shift 2 ;;
+            --uid)      uid="${2:-}"; shift 2 ;;
+            --gid)      gid="${2:-}"; shift 2 ;;
             --dry-run)  dry_run=1; shift ;;
             *)          die "Unknown option for run-ext-tx: $1" ;;
         esac
@@ -1294,17 +1508,26 @@ try:
             if not isinstance(archive, str) or not archive.strip():
                 raise ValueError(f"Step {idx} (extract_overlay): 'archive' must be a non-empty string")
             archive_path = Path(archive)
+            if archive_path.is_symlink():
+                raise ValueError(f"Step {idx} (extract_overlay): archive must not be a symlink")
             if archive_path.is_file():
                 with tarfile.open(archive_path, "r:*") as tf:
                     members = tf.getmembers()
                     symlink_paths = set()
                     member_paths = []
                     for member in members:
+                        if member.isdev() or member.isfifo():
+                            raise ValueError(f"step {idx} (extract_overlay): special file rejected: {member.name!r}")
                         if member.name in (".", "./"):
                             continue
                         norm_member = validate_jailed(overlay_dir, member.name, f"step {idx} (extract_overlay)")
                         member_paths.append(norm_member)
                         if member.issym():
+                            if not member.linkname or "\x00" in member.linkname or member.linkname.startswith("/") or PurePosixPath(member.linkname).is_absolute():
+                                raise ValueError(f"step {idx} (extract_overlay): unsafe symlink target {member.linkname!r}")
+                            sym_target = Path(os.path.normpath(norm_member.parent / member.linkname))
+                            if sym_target != overlay_dir and not sym_target.is_relative_to(overlay_dir):
+                                raise ValueError(f"step {idx} (extract_overlay): symlink target escapes {overlay_dir}: {member.linkname!r}")
                             symlink_paths.add(norm_member)
                         if member.islnk() and member.linkname:
                             validate_jailed(overlay_dir, member.linkname, f"step {idx} (extract_overlay hardlink)")
@@ -1332,6 +1555,12 @@ try:
             dest = step.get("dest")
             if not isinstance(src, str) or not src.strip():
                 raise ValueError(f"Step {idx} (cp_to_data): 'src' must be a non-empty string")
+            src_path = Path(src)
+            if src_path.is_symlink():
+                raise ValueError(f"Step {idx} (cp_to_data): source must not be a symlink: {src!r}")
+            cache_root = (aio_home / "cache").resolve()
+            if not src_path.resolve().is_relative_to(cache_root):
+                raise ValueError(f"Step {idx} (cp_to_data): source escapes staging cache {cache_root}: {src!r}")
             dest_path = validate_jailed(data_dir, dest, f"step {idx} (cp_to_data)")
             if dest_path.is_symlink():
                 raise ValueError(f"Step {idx} (cp_to_data): destination is a symlink: {dest!r}")
@@ -1589,32 +1818,54 @@ def apply_step(step: dict, journal: Journal) -> None:
                 parent = parent.parent
     elif op == "extract_overlay":
         archive = step["archive"]
-        paths = {overlay}
-        with tarfile.open(archive, "r:*") as tf:
-            members = tf.getmembers()
-            symlink_paths = set()
-            member_paths = []
-            for member in members:
-                if member.name not in (".", "./"):
-                    norm_member = jailed(overlay, member.name)
-                    paths.add(norm_member)
-                    member_paths.append(norm_member)
-                    if member.issym():
-                        symlink_paths.add(norm_member)
-                if member.islnk() and member.linkname:
-                    jailed(overlay, member.linkname)
-            if symlink_paths:
-                for norm_member in member_paths:
-                    for parent in norm_member.parents:
-                        if parent == overlay:
-                            break
-                        if parent in symlink_paths:
-                            raise ValueError(
-                                f"extract_overlay: member traverses archive symlink {parent}"
-                            )
-        journal.save(inst_dir, paths)
-        overlay.mkdir(parents=True, exist_ok=True)
-        run("tar", "-xpf", archive, "-C", str(overlay))
+        archive_path = Path(archive)
+        if archive_path.is_symlink():
+            raise ValueError(f"extract_overlay: archive must not be a symlink: {archive}")
+        cache_root = (aio_home / "cache").resolve()
+        if not archive_path.resolve().is_relative_to(cache_root):
+            raise ValueError(f"extract_overlay: archive escapes staging cache {cache_root}: {archive}")
+        # Open pinned FD once (O_NOFOLLOW) so validation, journaling, and extraction are single-pass and TOCTOU-free.
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(archive_path), open_flags)
+        try:
+            with os.fdopen(fd, "rb") as raw_fh:
+                fd = -1
+                with tarfile.open(fileobj=raw_fh, mode="r:*") as tf:
+                    members = tf.getmembers()
+                    paths = {overlay}
+                    symlink_paths = set()
+                    member_paths = []
+                    for member in members:
+                        if member.isdev() or member.isfifo():
+                            raise ValueError(f"extract_overlay: special file rejected: {member.name!r}")
+                        if member.name not in (".", "./"):
+                            norm_member = jailed(overlay, member.name)
+                            paths.add(norm_member)
+                            member_paths.append(norm_member)
+                            if member.issym():
+                                if not member.linkname or "\x00" in member.linkname or member.linkname.startswith("/") or PurePosixPath(member.linkname).is_absolute():
+                                    raise ValueError(f"extract_overlay: unsafe symlink target {member.linkname!r}")
+                                sym_target = Path(os.path.normpath(norm_member.parent / member.linkname))
+                                if sym_target != overlay and not sym_target.is_relative_to(overlay):
+                                    raise ValueError(f"extract_overlay: symlink target escapes {overlay}: {member.linkname!r}")
+                                symlink_paths.add(norm_member)
+                        if member.islnk() and member.linkname:
+                            jailed(overlay, member.linkname)
+                    if symlink_paths:
+                        for norm_member in member_paths:
+                            for parent in norm_member.parents:
+                                if parent == overlay:
+                                    break
+                                if parent in symlink_paths:
+                                    raise ValueError(
+                                        f"extract_overlay: member traverses archive symlink {parent}"
+                                    )
+                    journal.save(inst_dir, paths)
+                    overlay.mkdir(parents=True, exist_ok=True)
+                    tf.extractall(path=overlay, members=members, filter="tar")
+        finally:
+            if fd >= 0:
+                os.close(fd)
     elif op in ("rm_overlay_rw", "rm_data"):
         base = overlay_rw if op == "rm_overlay_rw" else data_dir
         matches = set()
@@ -1628,6 +1879,11 @@ def apply_step(step: dict, journal: Journal) -> None:
             remove(p)
     elif op == "cp_to_data":
         src = Path(step["src"])
+        if src.is_symlink():
+            raise ValueError(f"Copy source must not be a symbolic link: {src}")
+        cache_root = (aio_home / "cache").resolve()
+        if not src.resolve().is_relative_to(cache_root):
+            raise ValueError(f"Copy source escapes staging cache {cache_root}: {src}")
         dest = jailed(data_dir, step["dest"])
         if dest.is_symlink():
             raise ValueError(f"Copy destination is a symbolic link: {dest}")
@@ -1737,14 +1993,21 @@ except BaseException as exc:
     sys.exit(f"Error: {exc}")
 shutil.rmtree(backup, ignore_errors=True)
 PY
+
+    if [[ -n "$uid" && -n "$gid" ]]; then
+        validate_numeric_id "uid" "$uid"
+        validate_numeric_id "gid" "$gid"
+        restore_instance_ownership "$inst_dir" "$uid" "$gid"
+    fi
 }
 
 cmd_serve() {
-    local appdir="" sock_path="" uid="" gid="" parent_pid=""
+    local appdir="" aio_home="" sock_path="" uid="" gid="" parent_pid=""
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --appdir)     appdir="${2:-}"; shift 2 ;;
+            --aio-home)   aio_home="${2:-}"; shift 2 ;;
             --socket)     sock_path="${2:-}"; shift 2 ;;
             --uid)        uid="${2:-}"; shift 2 ;;
             --gid)        gid="${2:-}"; shift 2 ;;
@@ -1754,6 +2017,7 @@ cmd_serve() {
     done
 
     [[ -n "$appdir" ]] || die "serve requires --appdir"
+    [[ -n "$aio_home" ]] || die "serve requires --aio-home"
     [[ -n "$sock_path" ]] || die "serve requires --socket"
     [[ -n "$uid" ]] || die "serve requires --uid"
     [[ -n "$gid" ]] || die "serve requires --gid"
@@ -1765,6 +2029,11 @@ cmd_serve() {
 
     require_root
 
+    appdir="$(realpath -- "$appdir")"
+    aio_home="$(realpath -m -- "$aio_home")"
+    [[ -d "$appdir" ]] || die "serve --appdir does not exist: $appdir"
+    [[ -n "$aio_home" && "$aio_home" != "/" && ! -L "$aio_home" ]] || die "serve invalid --aio-home: $aio_home"
+
     local py_bin="$appdir/bin/python3"
     if [[ ! -x "$py_bin" ]]; then
         py_bin="$(command -v python3 || true)"
@@ -1774,7 +2043,7 @@ cmd_serve() {
     local self_bin
     self_bin="$(realpath -- "$0")"
 
-    exec "$py_bin" - "$self_bin" "$sock_path" "$uid" "$gid" "${parent_pid:-0}" <<'PY'
+    exec "$py_bin" - "$self_bin" "$appdir" "$aio_home" "$sock_path" "$uid" "$gid" "${parent_pid:-0}" <<'PY'
 import json
 import os
 import signal
@@ -1785,19 +2054,23 @@ import sys
 import threading
 
 bridge_bin = sys.argv[1]
-sock_path = sys.argv[2]
-allowed_uid = int(sys.argv[3])
-allowed_gid = int(sys.argv[4])
-parent_pid = int(sys.argv[5])
+pinned_appdir = sys.argv[2]
+pinned_aio_home = sys.argv[3]
+sock_path = sys.argv[4]
+allowed_uid = int(sys.argv[5])
+allowed_gid = int(sys.argv[6])
+parent_pid = int(sys.argv[7])
 
 ALLOWED_SUBCMDS = {
-    "ensure-instance",
-    "ensure-instances",
-    "stop-instance",
-    "stop-all",
-    "init-images",
-    "run-ext-tx",
+    "ensure-instance": True,
+    "ensure-instances": True,
+    "stop-instance": True,
+    "stop-all": False,
+    "delete-instance": True,
+    "init-images": True,
+    "run-ext-tx": True,
 }
+PINNED_FLAGS = {"--appdir", "--aio-home", "--uid", "--gid"}
 
 stop_event = threading.Event()
 
@@ -1809,12 +2082,20 @@ def _cleanup(*_args):
 signal.signal(signal.SIGTERM, _cleanup)
 signal.signal(signal.SIGINT, _cleanup)
 
+sock_dir = os.path.dirname(sock_path)
+if not sock_dir or sock_dir == "/tmp":
+    sys.exit("Refusing to bind Host Bridge socket directly in /tmp")
+
+os.umask(0o077)
+os.makedirs(sock_dir, mode=0o700, exist_ok=True)
+os.chown(sock_dir, allowed_uid, allowed_gid)
+os.chmod(sock_dir, 0o700)
+
 try:
     os.unlink(sock_path)
 except FileNotFoundError:
     pass
 
-os.makedirs(os.path.dirname(sock_path) or "/tmp", exist_ok=True)
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(sock_path)
 os.chown(sock_path, allowed_uid, allowed_gid)
@@ -1841,6 +2122,31 @@ def _parent_alive() -> bool:
         return True
 
 
+def _validate_and_build_args(subcmd: str, raw_args: list[str]) -> list[str]:
+    seen_flags: set[str] = set()
+    idx = 0
+    while idx < len(raw_args):
+        tok = raw_args[idx]
+        flag_name = tok.split("=", 1)[0]
+        if flag_name in PINNED_FLAGS:
+            raise ValueError(f"Privileged flag {flag_name!r} is pinned at bridge startup and cannot be passed over RPC")
+        if tok.startswith("--"):
+            if flag_name in seen_flags:
+                raise ValueError(f"Repeated flag {flag_name!r} is not allowed")
+            seen_flags.add(flag_name)
+        idx += 1
+
+    injected = [
+        "--appdir",
+        pinned_appdir,
+        "--aio-home",
+        pinned_aio_home,
+    ]
+    if ALLOWED_SUBCMDS[subcmd]:
+        injected.extend(["--uid", str(allowed_uid), "--gid", str(allowed_gid)])
+    return [bridge_bin, subcmd, *injected, *raw_args]
+
+
 def _handle(conn: socket.socket) -> None:
     try:
         if _peer_uid(conn) != allowed_uid:
@@ -1865,15 +2171,20 @@ def _handle(conn: socket.socket) -> None:
             if not isinstance(raw_args, list) or not all(isinstance(a, str) for a in raw_args):
                 resp = {"rc": 2, "stdout": "", "stderr": "Invalid args"}
             else:
-                proc = subprocess.run(
-                    [bridge_bin, subcmd, *raw_args],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    check=False,
-                )
-                resp = {"rc": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+                try:
+                    cmd_argv = _validate_and_build_args(subcmd, raw_args)
+                except ValueError as val_exc:
+                    resp = {"rc": 2, "stdout": "", "stderr": str(val_exc)}
+                else:
+                    proc = subprocess.run(
+                        cmd_argv,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        check=False,
+                    )
+                    resp = {"rc": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
         else:
             resp = {"rc": 2, "stdout": "", "stderr": f"Disallowed subcommand: {subcmd}"}
         conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
@@ -1924,6 +2235,7 @@ main() {
         ensure-instances) cmd_ensure_instances "$@" ;;
         stop-instance)    cmd_stop_instance "$@" ;;
         stop-all)         cmd_stop_all "$@" ;;
+        delete-instance)  cmd_delete_instance "$@" ;;
         init-images)      cmd_init_images "$@" ;;
         run-ext-tx)       cmd_run_ext_tx "$@" ;;
         serve)            cmd_serve "$@" ;;

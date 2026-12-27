@@ -4,9 +4,10 @@
 提供事件驱动的组件通信和状态管理
 """
 
+import time
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, Generic, List, TypeVar
+from typing import Any, Callable, Dict, Generic, TypeVar
 
 from waydroid_aio.core.log import logger
 
@@ -62,7 +63,7 @@ class GamepadTrigger:
     analog: bool = True
 
 
-@dataclass
+@dataclass(slots=True)
 class HandlerInfo:
     """处理器信息"""
 
@@ -74,21 +75,21 @@ class HandlerInfo:
     sequence: int = 0
 
 
-@dataclass
+@dataclass(slots=True)
 class Event(Generic[T]):
     """事件基类"""
 
     type: EventType  # 事件类型
     source: Any  # 事件源
     data: T  # 事件数据
-    timestamp: float = field(default_factory=lambda: __import__("time").time())
+    timestamp: float = field(default_factory=time.time)
 
 
 class EventBus:
     """事件总线 - 实例内纯 Python 发布/订阅"""
 
     def __init__(self):
-        self._handler_info: Dict[EventType, List[HandlerInfo]] = {}
+        self._handler_info: Dict[EventType, tuple[HandlerInfo, ...]] = {}
         self._next_handler_id = 1
         self._next_sequence = 1
 
@@ -108,26 +109,24 @@ class EventBus:
         :param priority: 处理优先级
         :param subscriber: 订阅者对象（用于批量取消订阅）
         """
-        # 生成处理器ID
         handler_id = self._next_handler_id
         self._next_handler_id += 1
         sequence = self._next_sequence
         self._next_sequence += 1
 
-        # 存储处理器信息
-        if event_type not in self._handler_info:
-            self._handler_info[event_type] = []
-
         info = HandlerInfo(handler_id, handler, priority, filter, subscriber, sequence)
-        self._handler_info[event_type].append(info)
+        existing = list(self._handler_info.get(event_type, ()))
+        existing.append(info)
+        existing.sort(key=lambda h: (-h.priority, h.sequence))
+        self._handler_info[event_type] = tuple(existing)
 
-        self._reorder_handlers(event_type)
+    def _dispatch_event(self, event: Event[Any]) -> None:
+        """Dispatch an Event to an immutable tuple of subscribers."""
+        handlers = self._handler_info.get(event.type)
+        if not handlers:
+            return
 
-    def _dispatch_event(self, event_type: EventType, source: Any, data: Any) -> None:
-        """Dispatch a normalized Event to a stable snapshot of subscribers."""
-        event = Event(event_type, source, data)
-
-        for handler_info in list(self._handler_info.get(event_type, [])):
+        for handler_info in handlers:
             try:
                 if handler_info.filter_func and not handler_info.filter_func(event):
                     continue
@@ -135,16 +134,9 @@ class EventBus:
             except Exception:
                 logger.exception(
                     "Failed to handle event %s with handler #%s",
-                    event_type.value,
+                    event.type.value,
                     handler_info.handler_id,
                 )
-
-    def _reorder_handlers(self, event_type: EventType) -> None:
-        """按优先级重新排序处理器"""
-        if event_type not in self._handler_info:
-            return
-
-        self._handler_info[event_type].sort(key=lambda h: (-h.priority, h.sequence))
 
     def unsubscribe(self, event_type: EventType, handler: Callable[[Event[Any]], None]) -> bool:
         """取消事件订阅"""
@@ -152,57 +144,44 @@ class EventBus:
         if not handlers:
             return False
 
-        before_count = len(handlers)
-        self._handler_info[event_type] = [
+        kept = tuple(
             info for info in handlers if info.handler is not handler and info.handler != handler
-        ]
-        removed = before_count - len(self._handler_info[event_type])
+        )
+        removed = len(handlers) - len(kept)
         if removed:
-            self._drop_event_type_if_unused(event_type)
+            if kept:
+                self._handler_info[event_type] = kept
+            else:
+                self._handler_info.pop(event_type, None)
         return removed > 0
 
     def unsubscribe_by_subscriber(self, subscriber: Any) -> int:
-        """根据订阅者对象取消所有相关的事件订阅
-
-        :param subscriber: 订阅者对象
-        :return: 取消的订阅数量
-        """
+        """根据订阅者对象取消所有相关的事件订阅"""
         unsubscribed_count = 0
         subscriber_id = id(subscriber)
 
         for event_type, handlers in list(self._handler_info.items()):
-            kept_handlers = []
-
-            for handler_info in handlers:
-                if (
-                    handler_info.subscriber is not None
-                    and id(handler_info.subscriber) == subscriber_id
-                ):
-                    unsubscribed_count += 1
-                    continue
-                kept_handlers.append(handler_info)
-
-            self._handler_info[event_type] = kept_handlers
-            self._drop_event_type_if_unused(event_type)
+            kept_handlers = tuple(
+                handler_info
+                for handler_info in handlers
+                if handler_info.subscriber is None or id(handler_info.subscriber) != subscriber_id
+            )
+            diff = len(handlers) - len(kept_handlers)
+            if diff:
+                unsubscribed_count += diff
+                if kept_handlers:
+                    self._handler_info[event_type] = kept_handlers
+                else:
+                    self._handler_info.pop(event_type, None)
 
         return unsubscribed_count
 
-    def _drop_event_type_if_unused(self, event_type: EventType) -> None:
-        """Drop empty handler buckets to keep future emits cheap."""
-        if self._handler_info.get(event_type):
-            return
-
-        self._handler_info.pop(event_type, None)
-
     def emit(self, event: Event[Any]) -> None:
-        """
-        发送事件
-        事件会按优先级顺序传递给所有订阅者
-        """
-        self._dispatch_event(event.type, event.source, event.data)
+        """发送事件，按优先级顺序传递给所有订阅者"""
+        self._dispatch_event(event)
 
-    def clear(self) -> None:
-        """清空所有订阅"""
-        self._handler_info.clear()
-        self._next_handler_id = 1
-        self._next_sequence = 1
+    def emit_simple(self, event_type: EventType, source: Any = None, data: Any = None) -> None:
+        """快速发送事件的便捷方法"""
+        if event_type not in self._handler_info:
+            return
+        self._dispatch_event(Event(event_type, source, data))

@@ -2,10 +2,29 @@
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field, replace
 from enum import Enum, IntEnum
 from typing import Any
+
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$")
+
+
+def validate_safe_identifier(value: str, label: str) -> str:
+    """Reject path separators, traversal sequences, NUL bytes, or empty identifiers."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or "\x00" in value
+        or "/" in value
+        or "\\" in value
+        or ".." in value
+        or value in (".", "..")
+        or not _SAFE_IDENT_RE.fullmatch(value)
+    ):
+        raise ValueError(f"Invalid {label}: {value!r}")
+    return value
 
 
 class ExtensionManagerState(IntEnum):
@@ -149,9 +168,14 @@ class Release:
     arch: tuple[str, ...] = ()
     created_at: int = 0
     files: tuple[str, ...] = ()
+    file_hashes: dict[str, str] = field(default_factory=dict)
     sources: dict[str, list[SourceSpec]] = field(default_factory=dict)
     hooks: HooksSpec = field(default_factory=HooksSpec)
     release_notes: str = ""
+
+    def __post_init__(self) -> None:
+        validate_safe_identifier(self.package_name, "package_name")
+        validate_safe_identifier(self.version, "version")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Release:
@@ -159,10 +183,19 @@ class Release:
         for arch_key, items in (data.get("sources") or {}).items():
             sources_map[str(arch_key)] = [SourceSpec.from_dict(item) for item in items]
 
+        raw_hashes = data.get("file_hashes") or data.get("files_sha256") or {}
+        file_hashes = (
+            {str(k): str(v) for k, v in raw_hashes.items() if v}
+            if isinstance(raw_hashes, dict)
+            else {}
+        )
+
         return cls(
             id=str(data["id"]),
-            package_name=str(data.get("package_name") or data["id"]),
-            version=str(data["version"]),
+            package_name=validate_safe_identifier(
+                str(data.get("package_name") or data["id"]), "package_name"
+            ),
+            version=validate_safe_identifier(str(data["version"]), "version"),
             variant=str(data["variant"]) if data.get("variant") else None,
             path=str(data["path"]),
             description=str(data.get("description") or ""),
@@ -170,6 +203,7 @@ class Release:
             arch=tuple(str(a) for a in (data.get("arch") or [])),
             created_at=int(data.get("created_at") or 0),
             files=tuple(str(f) for f in (data.get("files") or [])),
+            file_hashes=file_hashes,
             sources=sources_map,
             hooks=HooksSpec.from_dict(data.get("hooks")),
             release_notes=str(data.get("release_notes") or ""),
@@ -355,6 +389,13 @@ class InstalledPackage:
     hooks: HooksSpec = field(default_factory=HooksSpec)
     installed_at: int = field(default_factory=lambda: int(time.time()))
     legacy_dir_name: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_safe_identifier(self.extension_id, "extension_id")
+        validate_safe_identifier(self.package_name, "package_name")
+        validate_safe_identifier(self.version, "version")
+        if self.legacy_dir_name is not None:
+            validate_safe_identifier(self.legacy_dir_name, "legacy_dir_name")
 
     def to_dict(self) -> dict[str, Any]:
         return {

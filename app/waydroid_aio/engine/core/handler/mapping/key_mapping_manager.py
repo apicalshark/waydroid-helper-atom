@@ -4,7 +4,6 @@
 负责管理和处理所有的按键映射订阅和触发
 """
 
-import itertools
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Protocol, runtime_checkable
 
@@ -58,6 +57,8 @@ class KeyMappingManager:
     def __init__(self, event_bus: EventBus):
         # 防止重复初始化
         self._key_subscriptions: dict[KeyCombination, list[KeySubscription]] = {}
+        self._sorted_combos: tuple[tuple[KeyCombination, frozenset[Key]], ...] = ()
+        self._combos_dirty: bool = True
         self._pressed_keys: set[Key] = set()
         self._triggered_mappings: dict[KeyCombination, set[Key]] = {}
 
@@ -126,6 +127,7 @@ class KeyMappingManager:
         if key_combination not in self._key_subscriptions:
             self._key_subscriptions[key_combination] = []
         self._key_subscriptions[key_combination].append(subscription)
+        self._combos_dirty = True
 
         return True
 
@@ -144,6 +146,7 @@ class KeyMappingManager:
             # 如果某个key_combination的订阅列表空了，就从字典中移除它
             if not self._key_subscriptions[key_combination]:
                 del self._key_subscriptions[key_combination]
+                self._combos_dirty = True
 
         return True
 
@@ -235,63 +238,63 @@ class KeyMappingManager:
 
         return True
 
+    def _get_sorted_combos(self) -> tuple[tuple[KeyCombination, frozenset[Key]], ...]:
+        if self._combos_dirty:
+            self._sorted_combos = tuple(
+                sorted(
+                    ((combo, frozenset(combo.keys)) for combo in self._key_subscriptions),
+                    key=lambda item: len(item[1]),
+                    reverse=True,
+                )
+            )
+            self._combos_dirty = False
+        return self._sorted_combos
+
     def _check_and_trigger_mappings(self, event: InputEvent) -> bool:
         """检查并触发匹配的映射"""
+        if not self._pressed_keys or not self._key_subscriptions:
+            return False
         triggered_any = False
-        pressed_keys_list = list(self._pressed_keys)
+        pressed = self._pressed_keys
+        pressed_len = len(pressed)
 
-        # 从最长的组合开始检查，以支持 "Ctrl+Shift+A" 优先于 "Ctrl+A"
-        for size in range(len(pressed_keys_list), 0, -1):
-            for combo_tuple in itertools.combinations(pressed_keys_list, size):
-                key_combination = KeyCombination(list(combo_tuple))
+        # Scan registered combinations longest-first ("Ctrl+Shift+A" before "Ctrl+A")
+        for key_combination, combo_keys in self._get_sorted_combos():
+            if len(combo_keys) > pressed_len or not combo_keys.issubset(pressed):
+                continue
+            subscriptions = self._key_subscriptions.get(key_combination)
+            if not subscriptions:
+                continue
 
-                if key_combination in self._key_subscriptions:
-                    # 检查此组合是否是其他已触发组合的子集，如果是，则不触发
-                    # is_subset_of_triggered = False
-                    # for triggered_combo in self._triggered_mappings.keys():
-                    #     if key_combination.is_subset_of(triggered_combo):
-                    #         is_subset_of_triggered = True
-                    #         break
-                    # if is_subset_of_triggered:
-                    #     continue
+            already_triggered = key_combination in self._triggered_mappings
+            has_reentrant_subscription = any(sub.reentrant for sub in subscriptions)
 
-                    # 检查是否已经触发过，以及是否有可重入的订阅
-                    already_triggered = key_combination in self._triggered_mappings
-                    has_reentrant_subscription = any(
-                        sub.reentrant for sub in self._key_subscriptions[key_combination]
-                    )
+            if already_triggered and not has_reentrant_subscription:
+                continue
 
-                    # 如果已经触发过且没有可重入订阅，则跳过
-                    if already_triggered and not has_reentrant_subscription:
+            if not already_triggered:
+                self._triggered_mappings[key_combination] = set(combo_keys)
+
+            combo_triggered_this_time = False
+            try:
+                for subscription in subscriptions:
+                    if not self._check_subscription_conditions(subscription):
                         continue
 
-                    # 如果是第一次触发，预记录到 _triggered_mappings 中
-                    if not already_triggered:
-                        self._triggered_mappings[key_combination] = set(combo_tuple)
+                    if already_triggered and not subscription.reentrant:
+                        continue
 
-                    combo_triggered_this_time = False
-                    try:
-                        for subscription in self._key_subscriptions[key_combination]:
-                            if not self._check_subscription_conditions(subscription):
-                                continue
+                    if subscription.trigger_callback(key_combination, event):
+                        combo_triggered_this_time = True
 
-                            # 如果已经触发过，只处理可重入的订阅
-                            if already_triggered and not subscription.reentrant:
-                                continue
-
-                            if subscription.trigger_callback(key_combination, event):
-                                combo_triggered_this_time = True
-
-                        if combo_triggered_this_time:
-                            triggered_any = True
-                        elif not already_triggered:
-                            # 如果是第一次触发但没有成功，则从 _triggered_mappings 中移除预记录
-                            del self._triggered_mappings[key_combination]
-                    except Exception:
-                        # 如果回调函数执行过程中出现异常，确保清理预记录的映射
-                        if not already_triggered and key_combination in self._triggered_mappings:
-                            del self._triggered_mappings[key_combination]
-                        raise
+                if combo_triggered_this_time:
+                    triggered_any = True
+                elif not already_triggered:
+                    del self._triggered_mappings[key_combination]
+            except Exception:
+                if not already_triggered and key_combination in self._triggered_mappings:
+                    del self._triggered_mappings[key_combination]
+                raise
 
         return triggered_any
 

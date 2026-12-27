@@ -19,9 +19,10 @@ try:
 except ImportError:  # pragma: no cover - stdlib fallback when httpx is absent
     httpx = None  # type: ignore[assignment]
 
+from ..atomic_fs import atomic_write_json
 from ..host import host_data_dir
 from ..log import logger
-from .models import Catalog, HooksSpec, InstalledPackage, Release
+from .models import Catalog, HooksSpec, InstalledPackage, Release, validate_safe_identifier
 
 DEFAULT_REMOTE_BASE = "https://raw.githubusercontent.com/waydroid-helper/extension-catalog/main/"
 HOOKS_FILENAME = "hooks.yaml"
@@ -57,13 +58,39 @@ class ExtensionRepository:
         raw_remote = (
             remote_base or os.environ.get("WAYDROID_EXTENSIONS_REMOTE") or DEFAULT_REMOTE_BASE
         )
+        parsed_base = urlparse(raw_remote)
+        if parsed_base.scheme == "https" and parsed_base.netloc:
+            self.local_catalog_root: Path | None = None
+        elif parsed_base.scheme == "file" and parsed_base.path:
+            self.local_catalog_root = Path(unquote(parsed_base.path)).expanduser().resolve()
+        else:
+            raise ValueError(
+                f"Extension catalog remote_base must use https:// or file://, got: {raw_remote!r}"
+            )
         self.remote_base = raw_remote if raw_remote.endswith("/") else f"{raw_remote}/"
         self.index_cache_path = self.storage_dir / "extension-catalog.json"
         self.local_v2_dir = self.storage_dir / "local_v2"
         self.legacy_local_dir = self.storage_dir / "local"
 
+    def resolve_local_catalog_file(self, url: str) -> Path:
+        """Resolve a `file://` URL strictly within the configured local catalog directory."""
+        if self.local_catalog_root is None:
+            raise ValueError(f"file:// URLs are not permitted for remote catalog: {url!r}")
+        parsed = urlparse(url)
+        if parsed.scheme != "file":
+            raise ValueError(f"Expected file:// URL, got: {url!r}")
+        candidate = Path(unquote(parsed.path)).expanduser().resolve()
+        if not candidate.is_relative_to(self.local_catalog_root):
+            raise ValueError(
+                f"Local catalog path {candidate} escapes catalog root {self.local_catalog_root}"
+            )
+        return candidate
+
     def resolve_remote_url(self, rel_path: str) -> str:
-        return f"{self.remote_base}{rel_path.lstrip('/')}"
+        clean = rel_path.lstrip("/")
+        if ".." in Path(clean).parts:
+            raise ValueError(f"Unsafe relative catalog path: {rel_path!r}")
+        return f"{self.remote_base}{clean}"
 
     async def load_or_fetch_index(self) -> Catalog:
         cached = await self.load_cached_index()
@@ -75,9 +102,11 @@ class ExtensionRepository:
         url = self.resolve_remote_url("index.json")
         parsed = urlparse(url)
         if parsed.scheme == "file":
-            local_file = Path(unquote(parsed.path))
+            local_file = self.resolve_local_catalog_file(url)
             raw_text = await asyncio.to_thread(local_file.read_text, encoding="utf-8")
             data = json.loads(raw_text)
+        elif parsed.scheme != "https":
+            raise ValueError(f"Refusing non-HTTPS extension catalog URL: {url!r}")
         elif httpx is not None:
             async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
                 response = await client.get(url, headers=NO_CACHE_HEADERS)
@@ -98,17 +127,7 @@ class ExtensionRepository:
         return catalog
 
     async def save_cached_index(self, raw_data: dict[str, Any]) -> None:
-        def _write() -> None:
-            self.storage_dir.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=self.storage_dir, prefix=".catalog-") as tmp:
-                tmp_path = Path(tmp) / self.index_cache_path.name
-                tmp_path.write_text(
-                    json.dumps(raw_data, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
-                tmp_path.replace(self.index_cache_path)
-
-        await asyncio.to_thread(_write)
+        await asyncio.to_thread(atomic_write_json, self.index_cache_path, raw_data)
 
     async def load_cached_index(self) -> Catalog | None:
         if urlparse(self.remote_base).scheme == "file":
@@ -127,14 +146,15 @@ class ExtensionRepository:
         url = self.resolve_remote_url(f"{release.path}/{HOOKS_FILENAME}")
         parsed = urlparse(url)
         if parsed.scheme == "file":
+            local_file = self.resolve_local_catalog_file(url)
             try:
-                contents = await asyncio.to_thread(
-                    Path(unquote(parsed.path)).read_text, encoding="utf-8"
-                )
+                contents = await asyncio.to_thread(local_file.read_text, encoding="utf-8")
             except FileNotFoundError:
                 if HOOKS_FILENAME in release.files:
                     raise
                 return HooksSpec()
+        elif parsed.scheme != "https":
+            raise ValueError(f"Refusing non-HTTPS hooks URL: {url!r}")
         elif httpx is not None:
             async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
                 response = await client.get(url, headers=NO_CACHE_HEADERS)
@@ -205,20 +225,36 @@ class ExtensionRepository:
 
         return await asyncio.to_thread(_load_sync)
 
+    @staticmethod
+    def _jailed_record_dir(base: Path, name: str, label: str) -> Path:
+        validate_safe_identifier(name, label)
+        base_resolved = base.resolve()
+        candidate = (base_resolved / name).resolve()
+        if candidate == base_resolved or not candidate.is_relative_to(base_resolved):
+            raise ValueError(f"{label} escapes {base_resolved}: {name!r}")
+        return candidate
+
     @contextmanager
     def installed_transaction(
         self, new: InstalledPackage | None, removed: list[InstalledPackage]
     ) -> Iterator[Callable[[], None]]:
         """Keep previous records until both the bridge transaction and local write succeed."""
         self.storage_dir.mkdir(parents=True, exist_ok=True)
+        self.local_v2_dir.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=self.storage_dir, prefix=".ext-records-") as tmp:
             staging = Path(tmp)
             old_dirs: dict[Path, Path] = {}
             records = [*removed, new] if new else removed
             for record in records:
-                paths = [self.local_v2_dir / record.extension_id]
+                paths = [
+                    self._jailed_record_dir(self.local_v2_dir, record.extension_id, "extension_id")
+                ]
                 if record.legacy_dir_name:
-                    paths.append(self.legacy_local_dir / record.legacy_dir_name)
+                    paths.append(
+                        self._jailed_record_dir(
+                            self.legacy_local_dir, record.legacy_dir_name, "legacy_dir_name"
+                        )
+                    )
                 for path in paths:
                     if path.is_dir() and path not in old_dirs:
                         old_dirs[path] = staging / str(len(old_dirs))
@@ -226,11 +262,12 @@ class ExtensionRepository:
             pending = staging / "new"
             if new:
                 pending.mkdir()
-                (pending / "record.json").write_text(
-                    json.dumps(new.to_dict(), ensure_ascii=False, indent=2),
-                    encoding="utf-8",
+                atomic_write_json(pending / "record.json", new.to_dict())
+                dest_new = self._jailed_record_dir(
+                    self.local_v2_dir, new.extension_id, "extension_id"
                 )
-                self.local_v2_dir.mkdir(exist_ok=True)
+            else:
+                dest_new = None
 
             published: Path | None = None
 
@@ -238,10 +275,9 @@ class ExtensionRepository:
                 nonlocal published
                 for old, backup in old_dirs.items():
                     old.rename(backup)
-                if new:
-                    dest = self.local_v2_dir / new.extension_id
-                    pending.rename(dest)
-                    published = dest
+                if new and dest_new is not None:
+                    pending.rename(dest_new)
+                    published = dest_new
 
             try:
                 yield commit

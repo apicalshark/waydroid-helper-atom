@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 from enum import Enum
@@ -62,6 +63,7 @@ class PerfHudOverlay(Gtk.Box):
         self._fps: float = 0.0
         self._tick_id: int = 0
         self._poll_id: int = 0
+        self._sample_task: asyncio.Task[None] | None = None
 
         inner = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
@@ -78,7 +80,7 @@ class PerfHudOverlay(Gtk.Box):
         inner.append(self._fps_label)
 
         self._sep1 = Gtk.Label(label="|")
-        self._sep1.add_css_class("dim-label")
+        self._sep1.add_css_class("dimmed")
         inner.append(self._sep1)
 
         self._res_label = Gtk.Label(label="CPU --% · RAM --")
@@ -87,7 +89,7 @@ class PerfHudOverlay(Gtk.Box):
         inner.append(self._res_label)
 
         self._sep2 = Gtk.Label(label="|")
-        self._sep2.add_css_class("dim-label")
+        self._sep2.add_css_class("dimmed")
         inner.append(self._sep2)
 
         self._gpu_label = Gtk.Label(label=self._gpu_text)
@@ -99,7 +101,6 @@ class PerfHudOverlay(Gtk.Box):
         self._mode: HudMode = initial_mode
         self.set_mode(initial_mode)
         self.connect("map", lambda *_: self.refresh_graphics_state())
-        self.start()
 
     @staticmethod
     def _format_renderer_name(widget: Gtk.Widget | None) -> str | None:
@@ -121,18 +122,46 @@ class PerfHudOverlay(Gtk.Box):
         self._gpu_label.set_label(self._gpu_text)
 
     def start(self) -> None:
-        if self._viewport is not None and not self._tick_id:
-            self._tick_id = self._viewport.add_tick_callback(self._on_frame_tick)
-        if not self._poll_id:
-            self._poll_id = GLib.timeout_add(self.POLL_INTERVAL_MS, self._on_poll)
+        """Start only the callbacks/timers needed for the active HudMode."""
+        self._sync_timers_to_mode()
 
     def stop(self) -> None:
+        self._stop_tick()
+        self._stop_poll()
+
+    def _start_tick(self) -> None:
+        if self._viewport is not None and not self._tick_id:
+            self._frame_count = 0
+            self._fps_window_start = time.monotonic()
+            self._tick_id = self._viewport.add_tick_callback(self._on_frame_tick)
+
+    def _stop_tick(self) -> None:
         if self._viewport is not None and self._tick_id:
             self._viewport.remove_tick_callback(self._tick_id)
             self._tick_id = 0
+
+    def _start_poll(self) -> None:
+        if not self._poll_id:
+            self._poll_id = GLib.timeout_add(self.POLL_INTERVAL_MS, self._on_poll)
+
+    def _stop_poll(self) -> None:
         if self._poll_id:
             GLib.source_remove(self._poll_id)
             self._poll_id = 0
+        if self._sample_task is not None and not self._sample_task.done():
+            self._sample_task.cancel()
+        self._sample_task = None
+
+    def _sync_timers_to_mode(self) -> None:
+        if self._mode == HudMode.HIDDEN:
+            self._stop_tick()
+            self._stop_poll()
+        elif self._mode == HudMode.COMPACT:
+            self._start_tick()
+            self._stop_poll()
+        else:
+            self._start_tick()
+            self._start_poll()
 
     def _on_frame_tick(self, _widget, _frame_clock) -> bool:
         self._frame_count += 1
@@ -146,9 +175,19 @@ class PerfHudOverlay(Gtk.Box):
         return GLib.SOURCE_CONTINUE
 
     def _on_poll(self) -> bool:
-        if self._mode == HudMode.HIDDEN:
-            return GLib.SOURCE_CONTINUE
-        snap = self._collector.sample()
+        if self._mode != HudMode.DETAILED:
+            return GLib.SOURCE_REMOVE
+        if self._sample_task is None or self._sample_task.done():
+            self._sample_task = asyncio.create_task(self._sample_async())
+        return GLib.SOURCE_CONTINUE
+
+    async def _sample_async(self) -> None:
+        try:
+            snap = await asyncio.to_thread(self._collector.sample)
+        except Exception:
+            return
+        if self._mode != HudMode.DETAILED:
+            return
         cpu_str = f"{snap.cpu_percent:.0f}%"
         if snap.ram_mb >= 1024.0:
             ram_str = f"{snap.ram_mb / 1024.0:.2f}G"
@@ -157,7 +196,6 @@ class PerfHudOverlay(Gtk.Box):
         else:
             ram_str = "--"
         self._res_label.set_label(f"CPU {cpu_str} · {ram_str}")
-        return GLib.SOURCE_CONTINUE
 
     @property
     def mode(self) -> HudMode:
@@ -167,6 +205,7 @@ class PerfHudOverlay(Gtk.Box):
         self._mode = mode
         if mode == HudMode.HIDDEN:
             self.set_visible(False)
+            self._sync_timers_to_mode()
             return
         self.set_visible(True)
         detailed = mode == HudMode.DETAILED
@@ -174,6 +213,7 @@ class PerfHudOverlay(Gtk.Box):
         self._res_label.set_visible(detailed)
         self._sep2.set_visible(detailed)
         self._gpu_label.set_visible(detailed)
+        self._sync_timers_to_mode()
 
     def cycle_mode(self) -> HudMode:
         order = (HudMode.DETAILED, HudMode.COMPACT, HudMode.HIDDEN)

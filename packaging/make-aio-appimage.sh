@@ -550,6 +550,10 @@ install -Dm755 "$RUNTIME_DIR/waydroid-aio-bridge" "$APPDIR/bin/waydroid-aio-brid
 install -Dm755 "$RUNTIME_DIR/waydroid-aio-xapk"   "$APPDIR/bin/waydroid-aio-xapk"
 install -Dm644 "$RUNTIME_DIR/dbus/id.waydro.Container.conf" \
 	"$APPDIR/share/dbus-1/system.d/id.waydro.Container.conf"
+if [ -f "$SCRIPT_DIR/io.github.waydroid_aio.Desktop.bridge.policy" ]; then
+	install -Dm644 "$SCRIPT_DIR/io.github.waydroid_aio.Desktop.bridge.policy" \
+		"$APPDIR/share/polkit-1/actions/io.github.waydroid_aio.Desktop.bridge.policy"
+fi
 
 # Keep only our namespaced system bus policy (and optional Mount policy) in dbus-1
 if [ -d "$APPDIR/share/dbus-1" ]; then

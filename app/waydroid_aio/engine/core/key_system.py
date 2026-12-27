@@ -264,6 +264,15 @@ class KeyRegistry:
         return self._symbol_resolver.name_from_code(code)
 
 
+_KEY_TYPE_PRIORITY: dict[KeyType, int] = {
+    KeyType.MODIFIER: 0,
+    KeyType.FUNCTION: 1,
+    KeyType.SPECIAL: 2,
+    KeyType.CHARACTER: 3,
+    KeyType.MOUSE: 4,
+}
+
+
 @dataclass(frozen=True)
 class KeyCombination:
     """按键组合 - 不可变、可哈希、可排序"""
@@ -272,15 +281,7 @@ class KeyCombination:
 
     def __init__(self, keys: list[Key]):
         # 按键类型优先级排序：修饰键 > 功能键 > 特殊键 > 字符键 > 鼠标键
-        type_priority = {
-            KeyType.MODIFIER: 0,
-            KeyType.FUNCTION: 1,
-            KeyType.SPECIAL: 2,
-            KeyType.CHARACTER: 3,
-            KeyType.MOUSE: 4,
-        }
-
-        sorted_keys = sorted(keys, key=lambda k: (type_priority[k.key_type], k.name))
+        sorted_keys = sorted(keys, key=lambda k: (_KEY_TYPE_PRIORITY[k.key_type], k.name))
         object.__setattr__(self, "keys", tuple(sorted_keys))
 
     def __str__(self):

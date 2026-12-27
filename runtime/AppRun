@@ -19,8 +19,23 @@ _aio_error() {
     if [ "${WAYDROID_AIO_NO_GUI:-0}" != "1" ] && { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }; then
         if command -v zenity >/dev/null 2>&1; then
             zenity --error --title="Waydroid AIO" --text="$1" 2>/dev/null || true
+        elif command -v kdialog >/dev/null 2>&1; then
+            kdialog --title "Waydroid AIO" --error "$1" 2>/dev/null || true
+        elif command -v yad >/dev/null 2>&1; then
+            yad --error --title="Waydroid AIO" --text="$1" 2>/dev/null || true
+        elif command -v notify-send >/dev/null 2>&1; then
+            notify-send -u critical "Waydroid AIO" "$1" 2>/dev/null || true
         fi
     fi
+}
+
+# Find nearest existing ancestor directory for filesystem checks before mkdir.
+_nearest_existing_dir() {
+    p="$1"
+    while [ -n "$p" ] && [ "$p" != "/" ] && [ ! -e "$p" ]; do
+        p=$(dirname -- "$p")
+    done
+    printf '%s\n' "${p:-/}"
 }
 
 # Resolve WAYDROID_AIO_HOME:
@@ -157,19 +172,28 @@ check_kernel_binder() {
     if [ -e /dev/binderfs/binder-control ] || [ -e /dev/binder ] || grep -qw binder /proc/filesystems 2>/dev/null; then
         return 0
     fi
-    _aio_error "Linux kernel binder support (rust_binder or binder_linux) was not detected. Please load a binder-enabled kernel module before starting an Android Instance."
+    _aio_error "Android binder kernel support was not found. Load the binder_linux kernel module (or use a kernel with binder enabled) before starting an Android Instance."
     return 1
 }
 
 _elevate_bridge() {
     if command -v pkexec >/dev/null 2>&1; then
-        pkexec "$@"
+        rc=0
+        pkexec "$@" || rc=$?
+        if [ "$rc" -eq 126 ]; then
+            _aio_error "Administrator authentication was canceled. Waydroid AIO needs permission once to start the Host Bridge."
+            return 126
+        elif [ "$rc" -eq 127 ]; then
+            _aio_error "Administrator authentication could not be completed. Check that a Polkit authentication agent is running."
+            return 127
+        fi
+        return "$rc"
     elif [ -t 0 ] && command -v sudo >/dev/null 2>&1; then
         sudo "$@"
     elif [ -t 0 ] && command -v doas >/dev/null 2>&1; then
         doas "$@"
     else
-        _aio_error "Privilege elevation requires pkexec (or sudo/doas in a terminal)."
+        _aio_error "Administrator permission is required to start the Host Bridge, but pkexec (or sudo/doas in a terminal) was not found."
         return 1
     fi
 }
@@ -191,15 +215,17 @@ if [ "$(id -u)" = "0" ]; then
     exit 1
 fi
 
-# 3. Resolve Instance Root and enforce POSIX/non-noexec FS guard.
+# 3. Resolve Instance Root and enforce POSIX/non-noexec FS guard BEFORE mkdir.
 AIO_HOME=$(resolve_aio_home)
 export WAYDROID_AIO_HOME="$AIO_HOME"
 export WAYDROID_AIO_IMAGE_POOL="$AIO_HOME/images"
-mkdir -p "$AIO_HOME/images" "$AIO_HOME/instances" "$AIO_HOME/cache"
 
-if ! check_posix_fs "$AIO_HOME"; then
+FS_CHECK_TARGET=$(_nearest_existing_dir "$AIO_HOME")
+if ! check_posix_fs "$FS_CHECK_TARGET"; then
     exit 1
 fi
+
+mkdir -p "$AIO_HOME/images" "$AIO_HOME/instances" "$AIO_HOME/cache" "$AIO_HOME/shared"
 
 # 4. Direct CLI subcommands (no pkexec, no GUI).
 case "${1:-}" in
@@ -269,16 +295,26 @@ if ! check_kernel_binder; then
     exit 1
 fi
 
+_dbus_policy_matches() {
+    _src="$1"
+    _dst="$2"
+    _user="${3:-$(id -un 2>/dev/null || id -u)}"
+    [ -f "$_src" ] && [ -f "$_dst" ] || return 1
+    _rendered=$(sed "s/@WAYDROID_AIO_USER@/${_user}/g" "$_src" 2>/dev/null) || return 1
+    _installed=$(cat "$_dst" 2>/dev/null) || return 1
+    [ "$_rendered" = "$_installed" ]
+}
+
 needs_bridge=0
 dbus_src="$APPDIR/share/dbus-1/system.d/id.waydro.Container.conf"
 dbus_dst="/etc/dbus-1/system.d/id.waydro.Container.conf"
 
-if [ -f "$dbus_src" ] && ! cmp -s "$dbus_src" "$dbus_dst" 2>/dev/null; then
+if [ -f "$dbus_src" ] && ! _dbus_policy_matches "$dbus_src" "$dbus_dst"; then
     needs_bridge=1
 elif ! "$APPDIR/bin/python3" "$APPDIR/bin/waydroid" status 2>/dev/null | grep -q "Container service:[[:space:]]*RUNNING"; then
     needs_bridge=1
-elif [ ! -f "$WAYDROID_AIO_INSTANCE_DIR/run/container.appdir" ] \
-    || [ "$(cat "$WAYDROID_AIO_INSTANCE_DIR/run/container.appdir" 2>/dev/null || true)" != "$APPDIR" ]; then
+elif [ ! -f "$WAYDROID_AIO_RUNTIME_DIR/container.appdir" ] \
+    || [ "$(cat "$WAYDROID_AIO_RUNTIME_DIR/container.appdir" 2>/dev/null || true)" != "$APPDIR" ]; then
     needs_bridge=1
 fi
 

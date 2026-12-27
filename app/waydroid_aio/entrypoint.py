@@ -41,6 +41,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="version",
         version=f"waydroid-aio {VERSION}",
     )
+    parser.add_argument(
+        "files",
+        nargs="*",
+        help="Optional App Package file(s) (.apk/.apks/.apkm/.xapk) to open.",
+    )
     return parser.parse_args(argv)
 
 
@@ -114,9 +119,9 @@ def _resolve_instance_and_slot(
         return None, 0
     target_id = instance_arg or os.environ.get("WAYDROID_AIO_INSTANCE") or "default"
     slot = slot_arg
+    store = InstanceStore()
+    cfg = store.get(target_id)
     if slot == 0:
-        store = InstanceStore()
-        cfg = store.get(target_id)
         if cfg is not None:
             slot = cfg.slot
         elif "WAYDROID_AIO_SLOT" in os.environ:
@@ -124,6 +129,15 @@ def _resolve_instance_and_slot(
                 slot = int(os.environ["WAYDROID_AIO_SLOT"])
             except ValueError:
                 slot = 0
+    os.environ.setdefault("WAYDROID_AIO_HOME", str(store.aio_home))
+    os.environ.setdefault("WAYDROID_AIO_IMAGE_POOL", str(store.image_pool_dir))
+    os.environ["WAYDROID_AIO_INSTANCE"] = target_id
+    os.environ["WAYDROID_AIO_SLOT"] = str(slot)
+    os.environ.setdefault("WAYDROID_AIO_RUNTIME_DIR", f"/run/waydroid-aio/slot-{slot}")
+    inst_dir = (
+        cfg.instance_dir(store.aio_home) if cfg is not None else (store.instances_root / target_id)
+    )
+    os.environ.setdefault("WAYDROID_AIO_INSTANCE_DIR", str(inst_dir))
     return target_id, slot
 
 
@@ -202,13 +216,13 @@ def main(argv: list[str] | None = None) -> int:
 
     app = Adw.Application(
         application_id=app_id,
-        flags=Gio.ApplicationFlags.FLAGS_NONE,
+        flags=Gio.ApplicationFlags.HANDLES_OPEN,
     )
 
     def on_startup(_app: Adw.Application) -> None:
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.DEFAULT)
 
-    def on_activate(application: Adw.Application) -> None:
+    def _ensure_window(application: Adw.Application):
         win = application.get_active_window()
         if win is None:
             if instance_id is not None:
@@ -216,9 +230,21 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 win = InstanceManagerWindow(application=application)
         win.present()
+        return win
+
+    def on_activate(application: Adw.Application) -> None:
+        _ensure_window(application)
+
+    def on_open(application: Adw.Application, files: list, _n_files: int, _hint: str) -> None:
+        win = _ensure_window(application)
+        paths = [Path(f.get_path()) for f in files if f.get_path()]
+        handler = getattr(win, "handle_open_files", None)
+        if paths and callable(handler):
+            handler(paths)
 
     app.connect("startup", on_startup)
     app.connect("activate", on_activate)
+    app.connect("open", on_open)
 
     try:
         from gi.events import GLibEventLoopPolicy
@@ -227,7 +253,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
 
-    return int(app.run([sys.argv[0]]))
+    run_argv = [sys.argv[0], *(args.files or [])]
+    return int(app.run(run_argv))
 
 
 if __name__ == "__main__":

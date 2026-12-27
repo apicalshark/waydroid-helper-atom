@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
+from waydroid_aio.core.atomic_fs import atomic_write_json
 from waydroid_aio.core.log import logger
 from waydroid_aio.engine.core.runtime import ControllerRuntimeContext
 from waydroid_aio.engine.widget_layout_key_codec import (
@@ -29,8 +30,7 @@ class WidgetLayoutService:
     def save_layout(self, file_path: str, widgets: Iterable[BaseWidget]) -> None:
         try:
             layout_data = self.serialize_layout(widgets)
-            with open(file_path, "w", encoding="utf-8") as f:
-                json.dump(layout_data, f, indent=2, ensure_ascii=False)
+            atomic_write_json(Path(file_path), layout_data)
         except Exception:
             logger.exception("Failed to save layout to %s", file_path)
 

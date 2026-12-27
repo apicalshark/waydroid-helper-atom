@@ -121,7 +121,13 @@ RUN set -eu; \
 
 # Bake cached base AppDir ONCE (Casilda + libmanette Meson build, get-debloated-pkgs,
 # quick-sharun shared libs + Python runtime, and isolated fakeroot-tools sandbox).
-COPY app /opt/waydroid-aio-base-src/app
+# Copy only Meson build definitions, C subproject wraps, data assets, and launcher
+# templates — never volatile app/waydroid_aio/*.py sources (which are overlaid in
+# incremental mode) — so Docker/GHA layer caching hits reliably on Python-only PRs.
+COPY app/meson.build app/meson_options.txt /opt/waydroid-aio-base-src/app/
+COPY app/subprojects /opt/waydroid-aio-base-src/app/subprojects
+COPY app/data /opt/waydroid-aio-base-src/app/data
+COPY app/waydroid_aio/build_features.py.in app/waydroid_aio/waydroid-aio.in /opt/waydroid-aio-base-src/app/waydroid_aio/
 COPY packaging/make-aio-appimage.sh packaging/fakeroot-wrap.c packaging/waydroid-aio.desktop /opt/waydroid-aio-base-src/packaging/
 
 RUN set -eu; \

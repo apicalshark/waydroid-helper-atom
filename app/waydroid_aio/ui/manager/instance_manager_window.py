@@ -17,17 +17,19 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from waydroid_aio.build_features import APP_ID, VERSION
-from waydroid_aio.core.bridge_client import BridgeClient
+from waydroid_aio.core.atomic_fs import atomic_write_json
+from waydroid_aio.core.bridge_client import BridgeClient, BridgeError
 from waydroid_aio.core.host import bundled_tool_path
 from waydroid_aio.core.instance_service import InstanceService, SessionState
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
 from waydroid_aio.core.log import logger
+from waydroid_aio.ui.diagnostics_dialog import DiagnosticsDialog
 
 from .base_image_dialog import BaseImageDialog
 from .extension_view import ExtensionView
 from .gsf_dialog import GsfDialog
 from .instance_row import InstanceRow
-from .new_instance_dialog import NewInstanceDialog
+from .new_instance_dialog import DISPLAY_PRESETS, NewInstanceDialog
 
 
 class InstanceManagerWindow(Adw.ApplicationWindow):
@@ -57,6 +59,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         self._selected_ids: set[str] = set()
         self._search_text: str = ""
         self._probing_status: bool = False
+        self._probe_gen: int = 0
         self._status_poll_id: int = 0
 
         self._install_actions()
@@ -82,8 +85,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         prefs = self._read_prefs()
         prefs[key] = value
         try:
-            self._prefs_path.parent.mkdir(parents=True, exist_ok=True)
-            self._prefs_path.write_text(json.dumps(prefs, indent=2), encoding="utf-8")
+            atomic_write_json(self._prefs_path, prefs)
         except OSError as exc:
             logger.warning("Could not persist manager preference %s: %s", key, exc)
 
@@ -93,11 +95,15 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         group = Gio.SimpleActionGroup()
         for name, cb in (
             ("new-instance", lambda *_: self.open_new_instance_dialog()),
+            ("restore-backup", lambda *_: self.open_restore_backup_dialog()),
             ("batch-start", lambda *_: asyncio.create_task(self.batch_start_selected())),
+            ("batch-stop", lambda *_: asyncio.create_task(self.batch_stop_selected())),
+            ("batch-delete", lambda *_: self.confirm_batch_delete_selected()),
             ("stop-all", lambda *_: asyncio.create_task(self.stop_all_running())),
             ("download-images", lambda *_: self.open_base_image_dialog()),
             ("refresh", lambda *_: asyncio.create_task(self.probe_all_status())),
             ("retrieve-gsf", lambda *_: self.open_gsf_dialog()),
+            ("diagnostics", lambda *_: self.open_diagnostics()),
             ("about", lambda *_: self.open_about_dialog()),
         ):
             act = Gio.SimpleAction.new(name, None)
@@ -105,14 +111,20 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             group.add_action(act)
         self.insert_action_group("manager", group)
 
+        app = self.get_application()
+        if app is not None:
+            app.set_accels_for_action("manager.new-instance", ["<Control>n"])
+            app.set_accels_for_action("manager.refresh", ["F5", "<Control>r"])
+            app.set_accels_for_action("manager.diagnostics", ["<Control><Shift>d"])
+
     # --- UI construction ---
 
     def _build_ui(self) -> None:
         self.toast_overlay = Adw.ToastOverlay()
         toolbar_view = Adw.ToolbarView()
 
-        # Header bar (always show Minimize, Maximize, Close)
-        header = Adw.HeaderBar(decoration_layout=":minimize,maximize,close")
+        # Header bar (respect user desktop window button layout)
+        header = Adw.HeaderBar()
         self.view_stack = Adw.ViewStack()
 
         switcher = Adw.ViewSwitcher(
@@ -211,6 +223,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 ),
                 None,
                 ("dialog-password-symbolic", _("Retrieve GSF ID…"), self.open_gsf_dialog),
+                ("utilities-system-monitor-symbolic", _("Diagnostics…"), self.open_diagnostics),
                 ("help-about-symbolic", _("About Waydroid AIO"), self.open_about_dialog),
             ],
         )
@@ -242,6 +255,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             "search-mode-enabled",
             GObject.BindingFlags.BIDIRECTIONAL | GObject.BindingFlags.SYNC_CREATE,
         )
+        self.view_stack.connect("notify::visible-child-name", self._on_tab_changed)
         toolbar_view.add_top_bar(self.search_bar)
 
         # Missing Base Image Pool banner
@@ -383,7 +397,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         action_bar.append(spacer)
 
         self.pool_summary = Gtk.Label(valign=Gtk.Align.CENTER)
-        self.pool_summary.add_css_class("dim-label")
+        self.pool_summary.add_css_class("dimmed")
         self.pool_summary.add_css_class("caption")
         action_bar.append(self.pool_summary)
 
@@ -517,9 +531,11 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
 
     def open_selinux_binder_dialog(self) -> None:
         fix_cmd = (
+            "cil_dir=$(mktemp -d) && "
             "printf '(allow unconfined_t unconfined_t (binder (call impersonate set_context_mgr transfer)))\\n'"
-            " > /tmp/waydroid-aio-binder.cil\n"
-            "sudo semodule -i /tmp/waydroid-aio-binder.cil"
+            ' > "$cil_dir/waydroid-aio-binder.cil" && '
+            'sudo semodule -i "$cil_dir/waydroid-aio-binder.cil"; '
+            'rm -rf "$cil_dir"'
         )
         dialog = Adw.Dialog(
             title=_("SELinux Enforcing — Binder Policy"),
@@ -570,7 +586,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             xalign=0,
             selectable=True,
         )
-        remove_note.add_css_class("dim-label")
+        remove_note.add_css_class("dimmed")
         remove_note.add_css_class("caption")
         body.append(remove_note)
 
@@ -638,6 +654,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 on_settings=self.open_instance_settings,
                 on_clone=lambda c: self.open_new_instance_dialog(clone_source=c),
                 on_delete=self.confirm_delete_instance,
+                on_backup=self.open_backup_instance_dialog,
                 on_select_changed=self._on_row_select_changed,
             )
             row.set_selected(cfg.id in self._selected_ids)
@@ -668,21 +685,11 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
     # --- Status probing (unprivileged, zero pkexec) ---
 
     def _schedule_startup_tasks(self) -> bool:
+        """Schedule unprivileged startup status probe (never elevates via pkexec on launch)."""
+        if self.store.last_recovery_warning:
+            self.show_toast(self.store.last_recovery_warning)
         self._schedule_status_probe()
-        try:
-            asyncio.create_task(self._init_bridge_session())
-        except RuntimeError:
-            pass
         return GLib.SOURCE_REMOVE
-
-    async def _init_bridge_session(self) -> None:
-        """Elevate once on startup so subsequent instance operations need zero prompts."""
-        try:
-            ok = await self.bridge.start_session()
-            if ok:
-                logger.info("Host Bridge session active at %s", self.bridge.socket_path)
-        except Exception as exc:
-            logger.debug("Host Bridge session not pre-started: %s", exc)
 
     def _on_close_request(self, *_args) -> bool:
         if self._status_poll_id:
@@ -710,13 +717,25 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         return GLib.SOURCE_REMOVE
 
     async def probe_all_status(self) -> None:
-        """Non-privileged status check for every Android Instance via InstanceService."""
+        """Non-privileged concurrent status check for every Android Instance via InstanceService."""
         if self._probing_status:
             return
         self._probing_status = True
+        self._probe_gen += 1
+        gen = self._probe_gen
         try:
-            for cfg in self.store.list_instances():
-                running, ip = await self._probe_single_instance(cfg)
+            instances = self.store.list_instances()
+            results = await asyncio.gather(
+                *(self._probe_single_instance(cfg) for cfg in instances),
+                return_exceptions=True,
+            )
+            if gen != self._probe_gen:
+                return
+            for cfg, res in zip(instances, results, strict=False):
+                if isinstance(res, tuple):
+                    running, ip = res
+                else:
+                    running, ip = False, None
                 self._running_map[cfg.id] = (running, ip)
                 row = self._rows.get(cfg.id)
                 if row is not None:
@@ -732,6 +751,38 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         except Exception:
             return False, None
 
+    def _show_bridge_error(self, title: str, exc: Exception) -> None:
+        """Surface Host Bridge failures with structured feedback instead of raw toasts."""
+        if isinstance(exc, BridgeError) and exc.cancelled:
+            self.show_toast(exc.summary)
+            return
+        body = exc.summary if isinstance(exc, BridgeError) else str(exc)
+        details = exc.details if isinstance(exc, BridgeError) else ""
+        dialog = Adw.AlertDialog.new(title, body)
+        if details and details != body:
+            expander = Gtk.Expander(label=_("Technical Details"))
+            scroll = Gtk.ScrolledWindow(
+                min_content_height=100,
+                max_content_height=220,
+                hscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+                vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+            )
+            buf = Gtk.TextBuffer()
+            buf.set_text(details)
+            view = Gtk.TextView(
+                buffer=buf,
+                editable=False,
+                monospace=True,
+                wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            )
+            scroll.set_child(view)
+            expander.set_child(scroll)
+            dialog.set_extra_child(expander)
+        dialog.add_response("close", _("Close"))
+        dialog.set_default_response("close")
+        dialog.set_close_response("close")
+        dialog.present(self)
+
     # --- Lifecycle actions (BridgeClient + InstanceService) ---
 
     async def batch_start_selected(self) -> None:
@@ -740,6 +791,52 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             self.show_toast(_("Select one or more Android Instances first"))
             return
         await self.start_instances(selected)
+
+    async def batch_stop_selected(self) -> None:
+        selected = [
+            cfg
+            for cfg in self.store.list_instances()
+            if cfg.id in self._selected_ids and self._running_map.get(cfg.id, (False, None))[0]
+        ]
+        if not selected:
+            self.show_toast(_("No running Android Instances selected"))
+            return
+        for cfg in selected:
+            await self.stop_instance(cfg)
+
+    def confirm_batch_delete_selected(self) -> None:
+        targets = [
+            cfg
+            for cfg in self.store.list_instances()
+            if cfg.id in self._selected_ids and cfg.id != "default"
+        ]
+        if not targets:
+            self.show_toast(_("Select one or more non-default Android Instances to delete"))
+            return
+        names = ", ".join(cfg.name for cfg in targets)
+        dialog = Adw.AlertDialog(
+            heading=_("Delete {n} Android Instances?").format(n=len(targets)),
+            body=_(
+                "This permanently removes user data, overlays, and Input Profiles for: {names}. "
+                "The shared Base Image Pool is unaffected."
+            ).format(names=names),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("delete", _("Delete All"))
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def on_response(_dlg: Adw.AlertDialog, response: str) -> None:
+            if response == "delete":
+                asyncio.create_task(self._batch_delete_async(targets))
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    async def _batch_delete_async(self, targets: list[InstanceConfig]) -> None:
+        for cfg in targets:
+            await self._delete_instance_async(cfg)
 
     async def start_instances(self, instances: list[InstanceConfig]) -> None:
         """Start one or more Android Instances with a single Host Bridge elevation."""
@@ -761,19 +858,30 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
 
         ids_csv = ", ".join(cfg.name for cfg in instances)
         self.show_toast(_("Starting {names}…").format(names=ids_csv))
+        for cfg in instances:
+            if row := self._rows.get(cfg.id):
+                row.set_busy(True, _("Starting…"))
         try:
             await self.bridge.ensure_instances(instances)
         except Exception as exc:
-            self.show_toast(str(exc))
+            for cfg in instances:
+                if row := self._rows.get(cfg.id):
+                    row.set_busy(False)
+            self._show_bridge_error(_("Could Not Start Android Instance"), exc)
             logger.error("Host Bridge ensure-instances failed: %s", exc)
             return
 
+        for cfg in instances:
+            if row := self._rows.get(cfg.id):
+                row.set_busy(False)
         await self.probe_all_status()
         for cfg in instances:
             self.launch_emulator_window(cfg)
 
     async def stop_instance(self, cfg: InstanceConfig) -> bool:
         """Stop Android session and tear down container/network/binderfs via Host Bridge."""
+        if row := self._rows.get(cfg.id):
+            row.set_busy(True, _("Stopping…"))
         service = InstanceService(instance_id=cfg.id, slot=cfg.slot)
         try:
             await service.stop_session(wait=True)
@@ -785,28 +893,45 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             self.show_toast(_("Stopped {name}").format(name=cfg.name))
             return True
         except Exception as exc:
-            self.show_toast(str(exc))
+            self._show_bridge_error(_("Could Not Stop Android Instance"), exc)
             logger.error("Host Bridge stop-instance failed: %s", exc)
             return False
         finally:
+            if row := self._rows.get(cfg.id):
+                row.set_busy(False)
             await self.probe_all_status()
 
     async def stop_all_running(self) -> None:
-        """Stop all running Android Instances in a single Host Bridge call."""
-        for cfg in self.store.list_instances():
-            if self._running_map.get(cfg.id, (False, None))[0]:
-                service = InstanceService(instance_id=cfg.id, slot=cfg.slot)
-                try:
-                    await service.stop_session(wait=True)
-                except Exception:
-                    pass
+        """Stop all running Android Instances concurrently, then tear down via Host Bridge."""
+        running_cfgs = [
+            cfg
+            for cfg in self.store.list_instances()
+            if self._running_map.get(cfg.id, (False, None))[0]
+        ]
+        for cfg in running_cfgs:
+            if row := self._rows.get(cfg.id):
+                row.set_busy(True, _("Stopping…"))
+
+        async def _stop_session_quiet(cfg: InstanceConfig) -> None:
+            service = InstanceService(instance_id=cfg.id, slot=cfg.slot)
+            try:
+                await service.stop_session(wait=True)
+            except Exception:
+                pass
+
+        if running_cfgs:
+            await asyncio.gather(*(_stop_session_quiet(cfg) for cfg in running_cfgs))
 
         try:
             await self.bridge.stop_all()
             self.show_toast(_("Stopped all Android Instances"))
         except Exception as exc:
-            self.show_toast(str(exc))
+            self._show_bridge_error(_("Could Not Stop All Android Instances"), exc)
             logger.error("Host Bridge stop-all failed: %s", exc)
+        finally:
+            for cfg in running_cfgs:
+                if row := self._rows.get(cfg.id):
+                    row.set_busy(False)
         await self.probe_all_status()
 
     def launch_emulator_window(self, cfg: InstanceConfig) -> None:
@@ -880,6 +1005,12 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         name_row.set_text(cfg.name)
         group.add(name_row)
 
+        preset_labels = [_("Custom"), *(label for label, _, _, _ in DISPLAY_PRESETS)]
+        preset_row = Adw.ComboRow(
+            title=_("Display Preset"), model=Gtk.StringList.new(preset_labels)
+        )
+        group.add(preset_row)
+
         width_row = Adw.SpinRow.new_with_range(360, 3840, 10)
         width_row.set_title(_("Width (px)"))
         width_row.set_value(cfg.width)
@@ -895,8 +1026,40 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         dpi_row.set_value(cfg.dpi)
         group.add(dpi_row)
 
+        def on_preset_changed(row: Adw.ComboRow, _pspec) -> None:
+            idx = int(row.get_selected())
+            if idx > 0 and idx - 1 < len(DISPLAY_PRESETS):
+                _lbl, pw, ph, pdpi = DISPLAY_PRESETS[idx - 1]
+                width_row.set_value(pw)
+                height_row.set_value(ph)
+                dpi_row.set_value(pdpi)
+
+        preset_row.connect("notify::selected", on_preset_changed)
+
         img_row = Adw.EntryRow(title=_("Custom Images Path (blank = Base Image Pool)"))
         img_row.set_text(cfg.images_path or "")
+        browse_img_btn = Gtk.Button(
+            icon_name="folder-open-symbolic",
+            tooltip_text=_("Browse for Images Directory"),
+            valign=Gtk.Align.CENTER,
+        )
+        browse_img_btn.add_css_class("flat")
+
+        def on_browse_img(_b: Gtk.Button) -> None:
+            fdlg = Gtk.FileDialog(title=_("Select Custom Images Directory"))
+
+            def on_picked(d: Gtk.FileDialog, res) -> None:
+                try:
+                    gf = d.select_folder_finish(res)
+                    if gf and gf.get_path():
+                        img_row.set_text(gf.get_path())
+                except GLib.Error:
+                    return
+
+            fdlg.select_folder(self, None, on_picked)
+
+        browse_img_btn.connect("clicked", on_browse_img)
+        img_row.add_suffix(browse_img_btn)
         group.add(img_row)
         page.add(group)
 
@@ -947,10 +1110,14 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         dialog.present(self)
 
     async def _delete_instance_async(self, cfg: InstanceConfig) -> None:
+        if row := self._rows.get(cfg.id):
+            row.set_busy(True, _("Deleting…"))
         is_running = self._running_map.get(cfg.id, (False, None))[0]
         if is_running or self.store.has_active_mounts(cfg.id):
             stopped = await self.stop_instance(cfg)
             if not stopped and self.store.has_active_mounts(cfg.id):
+                if row := self._rows.get(cfg.id):
+                    row.set_busy(False)
                 self.show_toast(
                     _("Cannot delete '{name}': runtime mountpoints are still active.").format(
                         name=cfg.name
@@ -958,12 +1125,81 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 )
                 return
         try:
-            self.store.delete_instance(cfg.id)
+            try:
+                await asyncio.to_thread(self.store.delete_instance, cfg.id)
+            except PermissionError:
+                # Root-owned overlay/container remnants require privileged Host Bridge deletion.
+                await self.bridge.delete_instance(cfg)
+                self.store.remove_instance_metadata(cfg.id)
             self._selected_ids.discard(cfg.id)
             self.refresh_instances()
             self.show_toast(_("Deleted Android Instance '{name}'").format(name=cfg.name))
         except Exception as exc:
-            self.show_toast(str(exc))
+            if row := self._rows.get(cfg.id):
+                row.set_busy(False)
+            self._show_bridge_error(_("Could Not Delete Android Instance"), exc)
+
+    def open_backup_instance_dialog(self, cfg: InstanceConfig) -> None:
+        if self._running_map.get(cfg.id, (False, None))[0] or self.store.has_active_mounts(cfg.id):
+            self.show_toast(_("Stop '{name}' before creating a backup.").format(name=cfg.name))
+            return
+        dialog = Gtk.FileDialog(
+            title=_("Back Up '{name}'").format(name=cfg.name),
+            initial_name=f"{cfg.id}-backup.tar.gz",
+        )
+
+        def on_saved(dlg: Gtk.FileDialog, res) -> None:
+            try:
+                gfile = dlg.save_finish(res)
+                if not gfile or not gfile.get_path():
+                    return
+                dest = Path(gfile.get_path())
+            except GLib.Error:
+                return
+            asyncio.create_task(self._backup_instance_async(cfg, dest))
+
+        dialog.save(self, None, on_saved)
+
+    async def _backup_instance_async(self, cfg: InstanceConfig, dest: Path) -> None:
+        if row := self._rows.get(cfg.id):
+            row.set_busy(True, _("Backing up…"))
+        self.show_toast(_("Backing up '{name}'…").format(name=cfg.name))
+        try:
+            out = await asyncio.to_thread(self.store.export_instance_backup, cfg.id, dest)
+            self.show_toast(_("Saved backup to {name}").format(name=out.name))
+        except Exception as exc:
+            self.show_toast(_("Backup failed: {err}").format(err=exc))
+        finally:
+            if row := self._rows.get(cfg.id):
+                row.set_busy(False)
+
+    def open_restore_backup_dialog(self) -> None:
+        dialog = Gtk.FileDialog(title=_("Restore Android Instance Backup"))
+
+        def on_opened(dlg: Gtk.FileDialog, res) -> None:
+            try:
+                gfile = dlg.open_finish(res)
+                if not gfile or not gfile.get_path():
+                    return
+                archive = Path(gfile.get_path())
+            except GLib.Error:
+                return
+            asyncio.create_task(self._restore_backup_async(archive))
+
+        dialog.open(self, None, on_opened)
+
+    async def _restore_backup_async(self, archive: Path) -> None:
+        self.show_toast(_("Restoring backup {name}…").format(name=archive.name))
+        try:
+            restored = await asyncio.to_thread(self.store.import_instance_backup, archive)
+            self.refresh_instances()
+            self.show_toast(
+                _("Restored Android Instance '{name}' (slot {slot})").format(
+                    name=restored.name, slot=restored.slot
+                )
+            )
+        except Exception as exc:
+            self.show_toast(_("Restore failed: {err}").format(err=exc))
 
     def open_gsf_dialog(self, cfg: InstanceConfig | None = None) -> None:
         target = cfg
@@ -980,6 +1216,80 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             return
         service = InstanceService(instance_id=target.id, slot=target.slot)
         dialog = GsfDialog(self, service)
+        dialog.present(self)
+
+    def handle_open_files(self, paths: list[Path]) -> None:
+        """Handle App Package files opened via CLI or desktop file association."""
+        from waydroid_aio.core.xapk_service import install_app_package, is_supported_package
+
+        packages = [p for p in paths if is_supported_package(p) and p.is_file()]
+        if not packages:
+            self.show_toast(_("Unsupported file type. Open .apk, .apks, .apkm, or .xapk files."))
+            return
+
+        running = [
+            (cfg, ip)
+            for cfg in self.store.list_instances()
+            for is_run, ip in [self._running_map.get(cfg.id, (False, None))]
+            if is_run and ip
+        ]
+        if not running:
+            names = ", ".join(p.name for p in packages)
+            self.show_toast(
+                _("Start an Android Instance first, then install: {names}").format(names=names)
+            )
+            return
+
+        async def _install_all(serial: str, inst_name: str) -> None:
+            for pkg in packages:
+                self.show_toast(
+                    _("Installing {pkg} onto {inst}…").format(pkg=pkg.name, inst=inst_name)
+                )
+                try:
+                    await install_app_package(serial, pkg)
+                    self.show_toast(
+                        _("Installed {pkg} onto {inst}").format(pkg=pkg.name, inst=inst_name)
+                    )
+                except Exception as exc:
+                    self.show_toast(
+                        _("Install failed ({pkg}): {err}").format(pkg=pkg.name, err=exc)
+                    )
+
+        if len(running) == 1:
+            cfg, ip = running[0]
+            asyncio.create_task(_install_all(f"{ip}:5555", cfg.name))
+            return
+
+        # Multiple running instances: let user choose target via Adw.AlertDialog
+        names = ", ".join(p.name for p in packages)
+        dialog = Adw.AlertDialog(
+            heading=_("Install App Package"),
+            body=_("Choose which running Android Instance should receive: {names}").format(
+                names=names
+            ),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        for cfg, _ip in running:
+            dialog.add_response(cfg.id, cfg.name)
+        dialog.set_close_response("cancel")
+
+        def on_response(_dlg: Adw.AlertDialog, response: str) -> None:
+            for cfg, ip in running:
+                if cfg.id == response:
+                    asyncio.create_task(_install_all(f"{ip}:5555", cfg.name))
+                    break
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
+    def _on_tab_changed(self, stack: Adw.ViewStack, _pspec) -> None:
+        on_instances = stack.get_visible_child_name() == "instances"
+        self.search_bar.set_key_capture_widget(self if on_instances else None)
+        if not on_instances and self.search_toggle.get_active():
+            self.search_toggle.set_active(False)
+
+    def open_diagnostics(self) -> None:
+        dialog = DiagnosticsDialog(self, aio_home=self.store.aio_home)
         dialog.present(self)
 
     def open_about_dialog(self) -> None:

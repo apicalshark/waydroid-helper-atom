@@ -44,7 +44,7 @@ class MenuRow(Gtk.Button):
         content.append(self.caption)
         if shortcut:
             hint = _normal_label(shortcut)
-            hint.add_css_class("dim-label")
+            hint.add_css_class("dimmed")
             content.append(hint)
         self.set_child(content)
         self.connect("clicked", lambda *_: action())
@@ -57,7 +57,6 @@ class EmulatorToolbar:
         self.window = window
         self.header = Adw.HeaderBar(
             show_start_title_buttons=False,
-            decoration_layout=":minimize,maximize,close",
         )
         self.header.add_css_class("flat")
         if hasattr(self.header, "set_show_title"):
@@ -184,14 +183,12 @@ class EmulatorToolbar:
                 _("Emulator Menu — Sync Active ({n} follower(s))").format(n=count)
             )
             if hasattr(self, "_sync_more_row"):
-                self._sync_more_row.caption.set_label(
-                    _("Multi-Instance Sync ({n} active)").format(n=count)
-                )
+                self._sync_more_row.caption.set_label(_("Sync Group ({n} active)").format(n=count))
         else:
             self.more.remove_css_class("accent")
             self.more.set_tooltip_text(_("Emulator Menu"))
             if hasattr(self, "_sync_more_row"):
-                self._sync_more_row.caption.set_label(_("Multi-Instance Sync Group"))
+                self._sync_more_row.caption.set_label(_("Sync Group"))
 
     def set_compact(self, compact: bool) -> None:
         self.editor.compact(compact)
