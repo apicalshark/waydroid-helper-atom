@@ -19,8 +19,9 @@ try:
 except ImportError:  # pragma: no cover - stdlib fallback when httpx is absent
     httpx = None  # type: ignore[assignment]
 
-from ..atomic_fs import atomic_write_json
-from ..host import host_data_dir
+from ..atomic_fs import atomic_write_json, backup_corrupt_file
+from ..http_transport import create_https_async_client, open_https_url, validate_https_url
+from ..instance_store import resolve_aio_home
 from ..log import logger
 from .models import Catalog, HooksSpec, InstalledPackage, Release, validate_safe_identifier
 
@@ -38,9 +39,10 @@ def _parse_yaml(contents: str) -> Any:
 
 
 def _urllib_get_text(url: str, timeout: float) -> tuple[int, str]:
+    validate_https_url(url)
     req = urllib.request.Request(url, headers=NO_CACHE_HEADERS)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_https_url(req, timeout=timeout) as resp:
             return int(resp.status), resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         return int(exc.code), exc.read().decode("utf-8", errors="replace")
@@ -54,7 +56,7 @@ class ExtensionRepository:
         storage_dir: str | Path | None = None,
         remote_base: str | None = None,
     ) -> None:
-        self.storage_dir = Path(storage_dir or host_data_dir() / "waydroid-aio" / "extensions")
+        self.storage_dir = Path(storage_dir or resolve_aio_home() / "extensions")
         raw_remote = (
             remote_base or os.environ.get("WAYDROID_EXTENSIONS_REMOTE") or DEFAULT_REMOTE_BASE
         )
@@ -108,7 +110,7 @@ class ExtensionRepository:
         elif parsed.scheme != "https":
             raise ValueError(f"Refusing non-HTTPS extension catalog URL: {url!r}")
         elif httpx is not None:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+            async with create_https_async_client(timeout=timeout) as client:
                 response = await client.get(url, headers=NO_CACHE_HEADERS)
                 response.raise_for_status()
                 data = response.json()
@@ -139,7 +141,13 @@ class ExtensionRepository:
         except FileNotFoundError:
             return None
         except Exception as exc:
-            logger.warning("Failed to read cached v2 index %s: %s", self.index_cache_path, exc)
+            backup = await asyncio.to_thread(backup_corrupt_file, self.index_cache_path)
+            logger.warning(
+                "Failed to read cached v2 index %s (%s); backup=%s",
+                self.index_cache_path,
+                exc,
+                backup,
+            )
             return None
 
     async def fetch_release_hooks(self, release: Release, timeout: float = 30.0) -> HooksSpec:
@@ -156,7 +164,7 @@ class ExtensionRepository:
         elif parsed.scheme != "https":
             raise ValueError(f"Refusing non-HTTPS hooks URL: {url!r}")
         elif httpx is not None:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=timeout) as client:
+            async with create_https_async_client(timeout=timeout) as client:
                 response = await client.get(url, headers=NO_CACHE_HEADERS)
                 if response.status_code == 404 and HOOKS_FILENAME not in release.files:
                     return HooksSpec()
@@ -193,8 +201,12 @@ class ExtensionRepository:
                         pkg = InstalledPackage.from_dict(data)
                         installed[pkg.extension_id] = pkg
                     except Exception as exc:
+                        backup = backup_corrupt_file(record_path)
                         logger.warning(
-                            "Skipping corrupted v2 installed record %s: %s", record_path, exc
+                            "Skipping corrupted v2 installed record %s (%s); backup=%s",
+                            record_path,
+                            exc,
+                            backup,
                         )
 
             if self.legacy_local_dir.is_dir():

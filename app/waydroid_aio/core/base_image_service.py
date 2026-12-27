@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import os
 import platform
+import secrets
 import shutil
 import tempfile
 import threading
 import time
-import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Callable
@@ -18,7 +19,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .atomic_fs import atomic_write_json
+from .atomic_fs import atomic_write_json, fsync_dir
+from .http_transport import (
+    HttpsOnlyRedirectHandler,
+    open_https_url,
+    validate_https_url,
+)
 
 SYSTEM_OTA_TEMPLATE = "https://ota.waydro.id/system/lineage/waydroid_{arch}/{system_type}.json"
 VENDOR_OTA_TEMPLATE = "https://ota.waydro.id/vendor/waydroid_{arch}/MAINLINE.json"
@@ -68,49 +74,65 @@ def detect_waydroid_arch(machine: str | None = None) -> str:
 
 
 def _validate_https_url(url: str) -> str:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or not parsed.netloc:
-        raise BaseImageError(f"Refusing non-HTTPS image URL: {url}")
-    return url
+    return validate_https_url(url, error_cls=BaseImageError)
 
 
-class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+class _HttpsOnlyRedirectHandler(HttpsOnlyRedirectHandler):
     """Reject any HTTP redirect that downgrades from HTTPS to a non-HTTPS URL."""
 
-    def redirect_request(
-        self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
-    ) -> urllib.request.Request | None:
-        _validate_https_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-_DEFAULT_URLOPEN = urllib.request.urlopen
-_HTTPS_OPENER = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
+    error_cls = BaseImageError
 
 
 def _open_https_url(req: urllib.request.Request, *, timeout: float) -> Any:
     """Open an HTTPS request, rejecting any non-HTTPS redirects or final URLs."""
-    _validate_https_url(req.full_url)
-    if urllib.request.urlopen is not _DEFAULT_URLOPEN:
-        resp = urllib.request.urlopen(req, timeout=timeout)
-    else:
-        resp = _HTTPS_OPENER.open(req, timeout=timeout)
-    geturl = getattr(resp, "geturl", None)
-    if callable(geturl):
-        final_url = geturl()
-        if final_url:
-            try:
-                _validate_https_url(str(final_url))
-            except BaseImageError:
-                resp.close()
-                raise
-    return resp
+    return open_https_url(req, timeout=timeout, error_cls=BaseImageError)
+
+
+def _atomic_symlink(target: str, link_path: Path) -> None:
+    """Atomically create or replace a symlink at `link_path` pointing to `target`."""
+    tmp_link = link_path.parent / f".{link_path.name}.{os.getpid()}.{secrets.token_hex(4)}.lnk"
+    try:
+        os.symlink(target, tmp_link)
+        os.replace(tmp_link, link_path)
+    except BaseException:
+        try:
+            tmp_link.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _commit_generation(
+    target_dir: Path,
+    staged_sys: Path,
+    staged_vnd: Path,
+    meta: dict[str, object],
+) -> Path:
+    """Atomically publish system.img, vendor.img, and image-meta.json via a generation dir."""
+    gen_name = f".gen-{int(time.time())}-{os.getpid()}-{secrets.token_hex(4)}"
+    gen_dir = target_dir / gen_name
+    gen_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        os.replace(staged_sys, gen_dir / "system.img")
+        os.replace(staged_vnd, gen_dir / "vendor.img")
+        atomic_write_json(gen_dir / "image-meta.json", meta)
+        fsync_dir(gen_dir)
+
+        _atomic_symlink(gen_name, target_dir / "current")
+        _atomic_symlink("current/system.img", target_dir / "system.img")
+        _atomic_symlink("current/vendor.img", target_dir / "vendor.img")
+        _atomic_symlink("current/image-meta.json", target_dir / "image-meta.json")
+        fsync_dir(target_dir)
+    except BaseException:
+        shutil.rmtree(gen_dir, ignore_errors=True)
+        raise
+
+    # Prune superseded generation directories best-effort.
+    for child in target_dir.iterdir():
+        if child.name.startswith(".gen-") and child.name != gen_name and child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+
+    return gen_dir
 
 
 def validate_image_file(path: Path, *, check_magic: bool = False) -> None:
@@ -166,17 +188,30 @@ class BaseImageService:
         self.vendor_ota_url = vendor_ota_url
         self.timeout = timeout
 
-    def _ota_urls(self, system_type: str) -> tuple[str, str]:
+    def _ota_urls(
+        self,
+        system_type: str,
+        *,
+        system_ota_url: str | None = None,
+        vendor_ota_url: str | None = None,
+    ) -> tuple[str, str]:
         variant = system_type.strip().upper()
         if variant not in ("GAPPS", "VANILLA"):
             raise BaseImageError(f"Unsupported Android image variant: {system_type}")
-        sys_url = self.system_ota_url or SYSTEM_OTA_TEMPLATE.format(
-            arch=self.arch, system_type=variant
+        sys_url = (
+            (system_ota_url or "").strip()
+            or self.system_ota_url
+            or SYSTEM_OTA_TEMPLATE.format(arch=self.arch, system_type=variant)
         )
-        vnd_url = self.vendor_ota_url or VENDOR_OTA_TEMPLATE.format(arch=self.arch)
+        vnd_url = (
+            (vendor_ota_url or "").strip()
+            or self.vendor_ota_url
+            or VENDOR_OTA_TEMPLATE.format(arch=self.arch)
+        )
         return _validate_https_url(sys_url), _validate_https_url(vnd_url)
 
-    def _fetch_ota_entry(self, url: str) -> OtaEntry:
+    def fetch_manifest_entries(self, url: str) -> list[OtaEntry]:
+        """Fetch and validate all OTA entries from an HTTPS manifest URL."""
         _validate_https_url(url)
         req = urllib.request.Request(url, headers={"User-Agent": "WaydroidAIO/1.0"})
         try:
@@ -187,22 +222,57 @@ class BaseImageService:
         except Exception as exc:
             raise BaseImageError(f"Failed to fetch OTA manifest {url}: {exc}") from exc
 
-        entries = data.get("response") if isinstance(data, dict) else None
-        if not isinstance(entries, list) or not entries:
+        entries_raw = data.get("response") if isinstance(data, dict) else None
+        if not isinstance(entries_raw, list) or not entries_raw:
             raise BaseImageError(f"OTA manifest {url} returned no image entries.")
-        latest = entries[0]
-        dl_url = _validate_https_url(str(latest.get("url") or ""))
-        sha256 = str(latest.get("id") or "").strip().lower()
-        if len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
-            raise BaseImageError(f"OTA manifest {url} is missing a valid SHA-256 checksum.")
-        return OtaEntry(
-            url=dl_url,
-            sha256=sha256,
-            filename=str(latest.get("filename") or "image.zip"),
-            size=int(latest.get("size") or 0),
-            version=str(latest.get("version") or ""),
-            datetime=int(latest.get("datetime") or 0),
+
+        parsed: list[OtaEntry] = []
+        for item in entries_raw:
+            if not isinstance(item, dict):
+                continue
+            dl_url = _validate_https_url(str(item.get("url") or ""))
+            sha256 = str(item.get("id") or "").strip().lower()
+            if len(sha256) != 64 or any(c not in "0123456789abcdef" for c in sha256):
+                raise BaseImageError(f"OTA manifest {url} is missing a valid SHA-256 checksum.")
+            parsed.append(
+                OtaEntry(
+                    url=dl_url,
+                    sha256=sha256,
+                    filename=str(item.get("filename") or "image.zip"),
+                    size=int(item.get("size") or 0),
+                    version=str(item.get("version") or ""),
+                    datetime=int(item.get("datetime") or 0),
+                )
+            )
+        if not parsed:
+            raise BaseImageError(f"OTA manifest {url} returned no valid image entries.")
+        return parsed
+
+    def fetch_manifest_versions(
+        self,
+        system_type: str,
+        *,
+        system_ota_url: str | None = None,
+        vendor_ota_url: str | None = None,
+    ) -> tuple[list[OtaEntry], list[OtaEntry]]:
+        """Concurrently fetch available system and vendor manifest entries."""
+        sys_url, vnd_url = self._ota_urls(
+            system_type, system_ota_url=system_ota_url, vendor_ota_url=vendor_ota_url
         )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            sys_fut = pool.submit(self.fetch_manifest_entries, sys_url)
+            vnd_fut = pool.submit(self.fetch_manifest_entries, vnd_url)
+            return sys_fut.result(), vnd_fut.result()
+
+    def _fetch_ota_entry(self, url: str, *, version: str | None = None) -> OtaEntry:
+        entries = self.fetch_manifest_entries(url)
+        if version and version.strip() and version.strip().lower() != "latest":
+            wanted = version.strip()
+            for entry in entries:
+                if entry.version == wanted or entry.filename == wanted:
+                    return entry
+            raise BaseImageError(f"Requested version '{wanted}' not found in OTA manifest {url}.")
+        return entries[0]
 
     def _download_verified_zip(
         self,
@@ -301,78 +371,152 @@ class BaseImageService:
         log_cb: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
         check_magic: bool = False,
+        system_ota_url: str | None = None,
+        vendor_ota_url: str | None = None,
+        system_version: str | None = None,
+        vendor_version: str | None = None,
     ) -> dict[str, object]:
-        """Download, SHA-256 verify, extract, and atomically install system.img and vendor.img."""
+        """Concurrently download, SHA-256 verify, extract, and atomically commit system/vendor images."""
         variant = system_type.strip().upper()
-        sys_ota_url, vnd_ota_url = self._ota_urls(variant)
+        sys_ota_url, vnd_ota_url = self._ota_urls(
+            variant, system_ota_url=system_ota_url, vendor_ota_url=vendor_ota_url
+        )
         target_dir = target_dir.expanduser().resolve()
         target_dir.mkdir(parents=True, exist_ok=True)
 
+        state_lock = threading.Lock()
+        part_progress: dict[str, float] = {"system": 0.0, "vendor": 0.0}
+        worker_cancel = threading.Event()
+
+        class _CombinedCancel:
+            def is_set(self) -> bool:
+                return worker_cancel.is_set() or (
+                    cancel_event is not None and cancel_event.is_set()
+                )
+
+            def set(self) -> None:
+                worker_cancel.set()
+
+        combined_cancel: Any = _CombinedCancel()
+
+        def emit_log(msg: str) -> None:
+            if log_cb:
+                with state_lock:
+                    log_cb(msg)
+
+        def emit_progress(part: str, frac_part: float, phase: str, message: str) -> None:
+            if not progress_cb:
+                return
+            with state_lock:
+                part_progress[part] = max(part_progress[part], min(1.0, max(0.0, frac_part)))
+                overall = 0.04 + 0.90 * (
+                    0.65 * part_progress["system"] + 0.35 * part_progress["vendor"]
+                )
+                progress_cb(ImageProgress(phase=phase, fraction=overall, message=message))
+
         if progress_cb:
             progress_cb(ImageProgress("manifest", 0.02, f"Fetching {variant} OTA metadata…"))
-        if log_cb:
-            log_cb(f"Fetching OTA manifests for {variant} ({self.arch})…\n")
-
-        sys_entry = self._fetch_ota_entry(sys_ota_url)
-        vnd_entry = self._fetch_ota_entry(vnd_ota_url)
+        emit_log(f"Fetching OTA manifests for {variant} ({self.arch})…\n")
 
         staging = Path(tempfile.mkdtemp(prefix=".staging-images-", dir=str(target_dir)))
         try:
-            sys_zip = staging / "system.zip"
-            vnd_zip = staging / "vendor.zip"
-            self._download_verified_zip(
-                sys_entry,
-                sys_zip,
-                label="system image",
-                base_fraction=0.05,
-                span_fraction=0.55,
-                progress_cb=progress_cb,
-                log_cb=log_cb,
-                cancel_event=cancel_event,
-            )
-            self._download_verified_zip(
-                vnd_entry,
-                vnd_zip,
-                label="vendor image",
-                base_fraction=0.60,
-                span_fraction=0.20,
-                progress_cb=progress_cb,
-                log_cb=log_cb,
-                cancel_event=cancel_event,
-            )
 
-            if progress_cb:
-                progress_cb(ImageProgress("extract", 0.82, "Extracting system.img…"))
-            if log_cb:
-                log_cb("Extracting system.img and vendor.img…\n")
-            staged_sys = staging / "system.img"
-            staged_vnd = staging / "vendor.img"
-            self._extract_img_from_zip(sys_zip, "system.img", staged_sys, cancel_event=cancel_event)
-            if progress_cb:
-                progress_cb(ImageProgress("extract", 0.90, "Extracting vendor.img…"))
-            self._extract_img_from_zip(vnd_zip, "vendor.img", staged_vnd, cancel_event=cancel_event)
+            def _process_part(
+                part_key: str,
+                ota_url: str,
+                wanted_version: str | None,
+                img_name: str,
+                label: str,
+            ) -> tuple[OtaEntry, Path]:
+                if combined_cancel.is_set():
+                    raise BaseImageCancelledError("Image download cancelled.")
+                entry = self._fetch_ota_entry(ota_url, version=wanted_version)
+                zip_path = staging / f"{part_key}.zip"
+                staged_img = staging / img_name
 
-            validate_image_file(staged_sys, check_magic=check_magic)
-            validate_image_file(staged_vnd, check_magic=check_magic)
+                def _part_prog(prog: ImageProgress) -> None:
+                    emit_progress(part_key, prog.fraction * 0.85, prog.phase, prog.message)
+
+                self._download_verified_zip(
+                    entry,
+                    zip_path,
+                    label=label,
+                    base_fraction=0.0,
+                    span_fraction=1.0,
+                    progress_cb=_part_prog,
+                    log_cb=emit_log,
+                    cancel_event=combined_cancel,
+                )
+                emit_progress(part_key, 0.88, "extract", f"Extracting {img_name}…")
+                emit_log(f"Extracting {img_name}…\n")
+                try:
+                    self._extract_img_from_zip(
+                        zip_path, img_name, staged_img, cancel_event=combined_cancel
+                    )
+                finally:
+                    zip_path.unlink(missing_ok=True)
+                validate_image_file(staged_img, check_magic=check_magic)
+                emit_progress(part_key, 1.0, "extract", f"{img_name} verified.")
+                return entry, staged_img
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                sys_fut = pool.submit(
+                    _process_part,
+                    "system",
+                    sys_ota_url,
+                    system_version,
+                    "system.img",
+                    "system image",
+                )
+                vnd_fut = pool.submit(
+                    _process_part,
+                    "vendor",
+                    vnd_ota_url,
+                    vendor_version,
+                    "vendor.img",
+                    "vendor image",
+                )
+                errors: dict[str, BaseException] = {}
+                results: dict[str, tuple[OtaEntry, Path]] = {}
+                for fut in concurrent.futures.as_completed((sys_fut, vnd_fut)):
+                    key = "system" if fut is sys_fut else "vendor"
+                    try:
+                        results[key] = fut.result()
+                    except BaseException as exc:
+                        worker_cancel.set()
+                        errors[key] = exc
+                if errors:
+                    # Prioritize SHA-256 verification failures, then non-cancelled errors
+                    # in deterministic (system, vendor) order.
+                    ordered = [errors[k] for k in ("system", "vendor") if k in errors]
+                    for err in ordered:
+                        if "SHA-256" in str(err):
+                            raise err
+                    for err in ordered:
+                        if not isinstance(err, BaseImageCancelledError):
+                            raise err
+                    raise ordered[0]
+
+            sys_entry, staged_sys = results["system"]
+            vnd_entry, staged_vnd = results["vendor"]
 
             if progress_cb:
                 progress_cb(ImageProgress("commit", 0.96, "Installing images into pool…"))
-            os.replace(staged_sys, target_dir / "system.img")
-            os.replace(staged_vnd, target_dir / "vendor.img")
             meta: dict[str, object] = {
                 "system_type": variant,
                 "arch": self.arch,
+                "system_ota_url": sys_ota_url,
+                "vendor_ota_url": vnd_ota_url,
                 "system_sha256": sys_entry.sha256,
                 "vendor_sha256": vnd_entry.sha256,
                 "system_version": sys_entry.version,
                 "vendor_version": vnd_entry.version,
                 "updated_at": time.time(),
             }
-            atomic_write_json(target_dir / "image-meta.json", meta)
+            _commit_generation(target_dir, staged_sys, staged_vnd, meta)
             if progress_cb:
                 progress_cb(ImageProgress("done", 1.0, f"{variant} images ready."))
-            if log_cb:
-                log_cb(f"Installed {variant} images into {target_dir}\n")
+            emit_log(f"Installed {variant} images into {target_dir}\n")
             return meta
         finally:
             shutil.rmtree(staging, ignore_errors=True)
@@ -417,14 +561,12 @@ class BaseImageService:
                     os.fsync(wfh.fileno())
                 validate_image_file(dst, check_magic=check_magic)
 
-            os.replace(staging / "system.img", target_dir / "system.img")
-            os.replace(staging / "vendor.img", target_dir / "vendor.img")
             meta: dict[str, object] = {
                 "system_type": "CUSTOM",
                 "imported_from": [str(system_path), str(vendor_path)],
                 "updated_at": time.time(),
             }
-            atomic_write_json(target_dir / "image-meta.json", meta)
+            _commit_generation(target_dir, staging / "system.img", staging / "vendor.img", meta)
             if progress_cb:
                 progress_cb(ImageProgress("done", 1.0, "Local images imported."))
             return meta

@@ -18,6 +18,8 @@ try:
 except ImportError:  # pragma: no cover - stdlib fallback when httpx is absent
     httpx = None  # type: ignore[assignment]
 
+from ..atomic_fs import atomic_copy_file, fsync_dir
+from ..http_transport import create_https_async_client, open_https_url, validate_https_url
 from ..log import logger
 from .models import Release, SourceSpec
 from .repository import (
@@ -91,12 +93,13 @@ def _urllib_download_file(
     on_progress: ProgressCallback | None,
     timeout: float = 60.0,
 ) -> None:
+    validate_https_url(url)
     req = urllib.request.Request(url, headers=NO_CACHE_HEADERS)
     sha_hasher = hashlib.sha256() if sha256 else None
     md5_hasher = hashlib.md5() if (not sha256 and md5) else None
     downloaded = 0
 
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with open_https_url(req, timeout=timeout) as resp:
         total = int(resp.headers.get("Content-Length") or 0)
         with part_path.open("wb") as fh:
             while True:
@@ -111,6 +114,8 @@ def _urllib_download_file(
                     md5_hasher.update(chunk)
                 if on_progress:
                     on_progress(label, downloaded, total)
+            fh.flush()
+            os.fsync(fh.fileno())
 
     if downloaded == 0:
         raise ValueError(f"Downloaded file is empty: {url}")
@@ -164,10 +169,9 @@ class ExtensionDownloader:
             src_file = self.repository.resolve_local_catalog_file(url)
             if not src_file.is_file():
                 raise FileNotFoundError(f"Local source not found: {src_file}")
-            await asyncio.to_thread(shutil.copy2, src_file, dest_path)
-            if not await verify_checksum(dest_path, sha256=sha256, md5=md5):
-                dest_path.unlink(missing_ok=True)
+            if not await verify_checksum(src_file, sha256=sha256, md5=md5):
                 raise ValueError(f"Checksum mismatch for {label}")
+            await asyncio.to_thread(atomic_copy_file, src_file, dest_path)
             size = dest_path.stat().st_size
             if on_progress:
                 on_progress(label, size, size)
@@ -202,6 +206,8 @@ class ExtensionDownloader:
                                     md5_hasher.update(chunk)
                                 if on_progress:
                                     on_progress(label, downloaded, total)
+                            fh.flush()
+                            os.fsync(fh.fileno())
 
                     if downloaded == 0:
                         raise ValueError(f"Downloaded file is empty: {url}")
@@ -231,6 +237,7 @@ class ExtensionDownloader:
                     )
 
                 os.replace(part_path, dest_path)
+                fsync_dir(dest_path.parent)
                 logger.info("Downloaded and verified %s -> %s", label, dest_path)
                 return dest_path
             except Exception as exc:
@@ -307,7 +314,7 @@ class ExtensionDownloader:
                 await asyncio.to_thread(_stage_cached_file, cached, dest)
 
         if httpx is not None:
-            async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+            async with create_https_async_client(timeout=60.0) as client:
                 await _run_downloads(client)
         else:
             await _run_downloads(None)

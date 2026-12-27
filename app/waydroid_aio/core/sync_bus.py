@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from .atomic_fs import file_lock
+from .instance_store import resolve_aio_home
 from .log import logger
 
 _SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
@@ -26,7 +27,7 @@ def default_sync_socket_path() -> Path:
     if runtime_dir:
         base = Path(runtime_dir) / "waydroid-aio"
     else:
-        base = Path(f"/tmp/waydroid-aio-{os.getuid()}")
+        base = resolve_aio_home() / "run"
     base.mkdir(parents=True, exist_ok=True)
     os.chmod(base, 0o700)
     return base / "sync.sock"

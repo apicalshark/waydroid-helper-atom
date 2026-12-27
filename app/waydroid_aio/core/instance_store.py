@@ -12,11 +12,39 @@ import tarfile
 import tempfile
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .atomic_fs import atomic_write_json, atomic_write_text, file_lock
+from .atomic_fs import (
+    atomic_write_json,
+    atomic_write_text,
+    backup_corrupt_file,
+    file_lock,
+    fsync_dir,
+)
 from .base_image_service import BaseImageService
+
+
+class InstanceOperationCancelled(RuntimeError):
+    """Raised when a long-running InstanceStore operation is cancelled."""
+
+
+_BACKUP_ALLOWED_TOP_LEVEL = frozenset(
+    {"backup-meta.json", "data", "overlay", "overlay_rw", "helper-config", "waydroid.cfg"}
+)
+
+
+def _validate_dimensions(width: int, height: int, dpi: int) -> None:
+    if not (320 <= width <= 7680) or not (320 <= height <= 7680):
+        raise ValueError(f"Invalid display dimensions: {width}x{height} (expected 320–7680)")
+    if not (72 <= dpi <= 960):
+        raise ValueError(f"Invalid display DPI: {dpi} (expected 72–960)")
+
+
+def _check_cancelled(cancel_event: threading.Event | None, op: str) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise InstanceOperationCancelled(f"{op} cancelled.")
 
 
 def resolve_aio_home() -> Path:
@@ -152,12 +180,7 @@ class InstanceStore:
                             )
                         self._instances[cfg.id] = cfg
                 except Exception as exc:
-                    backup_name = f"instances.json.corrupt.{int(time.time())}"
-                    backup_path = self.aio_home / backup_name
-                    try:
-                        shutil.copy2(self.manifest_path, backup_path)
-                    except OSError:
-                        pass
+                    backup_path = backup_corrupt_file(self.manifest_path)
                     self.last_recovery_warning = f"Recovered from corrupt instances.json ({exc}); backup saved to {backup_path}"
                     self._instances.clear()
 
@@ -262,7 +285,8 @@ class InstanceStore:
         dpi: int = 240,
         images_path: str | None = None,
     ) -> InstanceConfig:
-        with self._rlock:
+        _validate_dimensions(int(width), int(height), int(dpi))
+        with self._rlock, file_lock(self._lock_path):
             clean_id = self._unique_id(instance_id or name)
             if not _ID_RE.match(clean_id):
                 raise ValueError(f"Invalid instance ID: {clean_id}")
@@ -283,7 +307,7 @@ class InstanceStore:
             )
             self._ensure_instance_dirs(cfg)
             self._instances[cfg.id] = cfg
-            self.save()
+            self._save_unlocked()
             return cfg
 
     def clone_instance(
@@ -296,8 +320,12 @@ class InstanceStore:
         height: int | None = None,
         dpi: int | None = None,
         allow_running: bool = False,
+        progress_cb: Callable[[float, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> InstanceConfig:
-        with self._rlock:
+        if not new_name or not new_name.strip():
+            raise ValueError("New instance name must not be empty.")
+        with self._rlock, file_lock(self._lock_path):
             source = self._instances.get(source_id)
             if source is None:
                 raise KeyError(f"Source instance not found: {source_id}")
@@ -305,57 +333,74 @@ class InstanceStore:
                 raise RuntimeError(
                     f"Cannot clone '{source.name}' while it is running. Stop it first."
                 )
-
-            clean_id = self._unique_id(new_name)
-            if not _ID_RE.match(clean_id):
-                raise ValueError(f"Invalid instance ID: {clean_id}")
-            slot = self.allocate_slot()
+            eff_w = int(width if width is not None else source.width)
+            eff_h = int(height if height is not None else source.height)
+            eff_dpi = int(dpi if dpi is not None else source.dpi)
+            _validate_dimensions(eff_w, eff_h, eff_dpi)
+            # Pre-check slot capacity before expensive copy.
+            self.allocate_slot()
+            src_dir = source.instance_dir(self.aio_home)
             normalized_images = (
                 str(Path(images_path).expanduser().resolve())
                 if images_path is not None and images_path.strip()
                 else (source.images_path if images_path is None else None)
             )
-            cloned = InstanceConfig(
-                id=clean_id,
-                name=new_name.strip() or clean_id,
-                slot=slot,
-                width=int(width if width is not None else source.width),
-                height=int(height if height is not None else source.height),
-                dpi=int(dpi if dpi is not None else source.dpi),
-                images_path=normalized_images,
-            )
 
-        src_dir = source.instance_dir(self.aio_home)
-        dst_dir = cloned.instance_dir(self.aio_home)
         self.instances_root.mkdir(parents=True, exist_ok=True)
-        staging = Path(
-            tempfile.mkdtemp(prefix=f".clone-{cloned.id}-", dir=str(self.instances_root))
-        )
+        staging = Path(tempfile.mkdtemp(prefix=".clone-staging-", dir=str(self.instances_root)))
+        committed_dir: Path | None = None
         try:
+            _check_cancelled(cancel_event, "Clone")
             for sub in ("lxc", "overlay", "overlay_rw", "data", "helper-config"):
                 (staging / sub).mkdir(parents=True, exist_ok=True)
-            for folder in ("data", "overlay", "overlay_rw", "helper-config"):
+            folders = ("data", "overlay", "overlay_rw", "helper-config")
+            for idx, folder in enumerate(folders):
+                _check_cancelled(cancel_event, "Clone")
+                if progress_cb:
+                    progress_cb(0.1 + 0.75 * (idx / len(folders)), f"Copying {folder}…")
                 src_sub = src_dir / folder
                 dst_sub = staging / folder
                 if src_sub.is_dir():
                     shutil.copytree(src_sub, dst_sub, dirs_exist_ok=True, symlinks=True)
 
+            _check_cancelled(cancel_event, "Clone")
             src_cfg = src_dir / "waydroid.cfg"
             if src_cfg.is_file():
                 shutil.copy2(src_cfg, staging / "waydroid.cfg")
-            self._write_instance_waydroid_cfg(cloned, target_dir=staging)
 
-            os.replace(staging, dst_dir)
-            staging = Path()  # moved successfully
-        except Exception:
+            if progress_cb:
+                progress_cb(0.92, "Committing cloned Android Instance…")
+            with self._rlock, file_lock(self._lock_path):
+                clean_id = self._unique_id(new_name)
+                if not _ID_RE.match(clean_id):
+                    raise ValueError(f"Invalid instance ID: {clean_id}")
+                slot = self.allocate_slot()
+                cloned = InstanceConfig(
+                    id=clean_id,
+                    name=new_name.strip() or clean_id,
+                    slot=slot,
+                    width=eff_w,
+                    height=eff_h,
+                    dpi=eff_dpi,
+                    images_path=normalized_images,
+                )
+                self._write_instance_waydroid_cfg(cloned, target_dir=staging)
+                dst_dir = cloned.instance_dir(self.aio_home)
+                os.replace(staging, dst_dir)
+                committed_dir = dst_dir
+                staging = Path()
+                fsync_dir(self.instances_root)
+                self._instances[cloned.id] = cloned
+                self._save_unlocked()
+            if progress_cb:
+                progress_cb(1.0, f"Cloned '{cloned.name}'.")
+            return cloned
+        except BaseException:
             if staging and staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
+            if committed_dir is not None and committed_dir.exists():
+                shutil.rmtree(committed_dir, ignore_errors=True)
             raise
-
-        with self._rlock:
-            self._instances[cloned.id] = cloned
-            self.save()
-        return cloned
 
     def update_instance(
         self,
@@ -367,18 +412,19 @@ class InstanceStore:
         dpi: int | None = None,
         images_path: object = ...,
     ) -> InstanceConfig:
-        with self._rlock:
+        with self._rlock, file_lock(self._lock_path):
             cfg = self._instances.get(instance_id)
             if cfg is None:
                 raise KeyError(f"Instance not found: {instance_id}")
+            eff_w = int(width) if width is not None else cfg.width
+            eff_h = int(height) if height is not None else cfg.height
+            eff_dpi = int(dpi) if dpi is not None else cfg.dpi
+            _validate_dimensions(eff_w, eff_h, eff_dpi)
             if name is not None and name.strip():
                 cfg.name = name.strip()
-            if width is not None:
-                cfg.width = int(width)
-            if height is not None:
-                cfg.height = int(height)
-            if dpi is not None:
-                cfg.dpi = int(dpi)
+            cfg.width = eff_w
+            cfg.height = eff_h
+            cfg.dpi = eff_dpi
             if images_path is not ...:
                 cfg.images_path = (
                     str(Path(str(images_path)).expanduser().resolve())
@@ -386,10 +432,28 @@ class InstanceStore:
                     else None
                 )
             self._write_instance_waydroid_cfg(cfg)
-            self.save()
+            self._save_unlocked()
             return cfg
 
+    @staticmethod
+    def _preflight_delete_permissions(inst_dir: Path) -> None:
+        """Fail fast before mutating if the user cannot unlink entries inside `inst_dir`."""
+        if not inst_dir.exists():
+            return
+        if not os.access(inst_dir.parent, os.W_OK | os.X_OK):
+            raise PermissionError(f"No write permission on {inst_dir.parent}")
+        for root, dirs, _files in os.walk(inst_dir, followlinks=False):
+            root_path = Path(root)
+            if not os.access(root_path, os.W_OK | os.X_OK):
+                raise PermissionError(f"No write permission on {root_path}")
+            for dname in dirs:
+                dpath = root_path / dname
+                if not dpath.is_symlink() and not os.access(dpath, os.R_OK | os.W_OK | os.X_OK):
+                    raise PermissionError(f"No write permission on {dpath}")
+
     def delete_instance(self, instance_id: str, *, allow_default: bool = False) -> None:
+        tombstone: Path | None = None
+        inst_dir: Path | None = None
         with self._rlock:
             if instance_id == "default" and not allow_default:
                 raise ValueError("Cannot delete the default Android Instance.")
@@ -402,22 +466,50 @@ class InstanceStore:
                 )
             inst_dir = cfg.instance_dir(self.aio_home)
             if inst_dir.is_dir():
-                shutil.rmtree(inst_dir)
+                self._preflight_delete_permissions(inst_dir)
+                tombstone = (
+                    inst_dir.parent / f".deleting-{instance_id}-{int(time.time())}-{os.getpid()}"
+                )
+                os.replace(inst_dir, tombstone)
+                fsync_dir(inst_dir.parent)
+
+        # Perform potentially slow recursive deletion outside self._rlock.
+        if tombstone is not None:
+            try:
+                shutil.rmtree(tombstone)
+            except BaseException:
+                # Restore tombstone so privileged Host Bridge fallback can delete inst_dir cleanly.
+                if inst_dir is not None and tombstone.exists() and not inst_dir.exists():
+                    try:
+                        os.replace(tombstone, inst_dir)
+                        fsync_dir(inst_dir.parent)
+                    except OSError:
+                        pass
+                raise
+
+        with self._rlock, file_lock(self._lock_path):
             self._instances.pop(instance_id, None)
-            self.save()
+            self._save_unlocked()
 
     def remove_instance_metadata(self, instance_id: str, *, allow_default: bool = False) -> None:
         """Remove an instance entry after its directory was deleted via the privileged Host Bridge."""
-        with self._rlock:
+        with self._rlock, file_lock(self._lock_path):
             if instance_id == "default" and not allow_default:
                 raise ValueError("Cannot delete the default Android Instance.")
             if instance_id not in self._instances:
                 return
             self._instances.pop(instance_id, None)
-            self.save()
+            self._save_unlocked()
 
-    def export_instance_backup(self, instance_id: str, archive_path: Path) -> Path:
-        """Create a compressed `.tar.gz` backup of a stopped Android Instance."""
+    def export_instance_backup(
+        self,
+        instance_id: str,
+        archive_path: Path,
+        *,
+        progress_cb: Callable[[float, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> Path:
+        """Create a fast gzip-compressed (level 1) `.tar.gz` backup of a stopped Android Instance."""
         with self._rlock:
             cfg = self._instances.get(instance_id)
             if cfg is None:
@@ -440,62 +532,90 @@ class InstanceStore:
         )
         os.close(tmp_fd)
         try:
-            with tarfile.open(tmp_name, "w:gz") as tf:
-                meta_bytes = json.dumps(meta, indent=2).encode("utf-8")
-                info = tarfile.TarInfo("backup-meta.json")
-                info.size = len(meta_bytes)
-                tf.addfile(info, io.BytesIO(meta_bytes))
-                for rel in ("data", "overlay", "overlay_rw", "helper-config", "waydroid.cfg"):
-                    src = inst_dir / rel
-                    if src.exists():
-                        tf.add(src, arcname=rel)
+            _check_cancelled(cancel_event, "Backup export")
+            with open(tmp_name, "wb") as raw_fh:
+                with tarfile.open(fileobj=raw_fh, mode="w:gz", compresslevel=1) as tf:
+                    meta_bytes = json.dumps(meta, indent=2).encode("utf-8")
+                    info = tarfile.TarInfo("backup-meta.json")
+                    info.size = len(meta_bytes)
+                    tf.addfile(info, io.BytesIO(meta_bytes))
+                    items = ("data", "overlay", "overlay_rw", "helper-config", "waydroid.cfg")
+                    for idx, rel in enumerate(items):
+                        _check_cancelled(cancel_event, "Backup export")
+                        if progress_cb:
+                            progress_cb(0.1 + 0.85 * (idx / len(items)), f"Archiving {rel}…")
+                        src = inst_dir / rel
+                        if src.exists():
+                            tf.add(src, arcname=rel)
+                raw_fh.flush()
+                os.fsync(raw_fh.fileno())
             os.replace(tmp_name, archive_path)
+            fsync_dir(archive_path.parent)
+            if progress_cb:
+                progress_cb(1.0, "Backup exported.")
             return archive_path
-        except Exception:
+        except BaseException:
             try:
                 os.unlink(tmp_name)
             except OSError:
                 pass
             raise
 
+    @staticmethod
+    def _validate_backup_member(m: tarfile.TarInfo) -> str:
+        """Validate a single backup tar member and return its normalized relative path."""
+        if m.isdev() or m.isfifo():
+            raise ValueError(f"Refusing special file in backup archive: {m.name}")
+        norm = os.path.normpath(m.name)
+        if norm in (".", "") or norm.startswith("..") or os.path.isabs(norm):
+            raise ValueError(f"Refusing unsafe path in backup archive: {m.name}")
+        top_level = norm.split("/", 1)[0]
+        if top_level not in _BACKUP_ALLOWED_TOP_LEVEL:
+            raise ValueError(f"Refusing disallowed top-level entry in backup archive: {m.name}")
+        if m.issym() or m.islnk():
+            link_target = os.path.normpath(
+                os.path.join(os.path.dirname(norm), m.linkname)
+                if not os.path.isabs(m.linkname)
+                else m.linkname
+            )
+            if os.path.isabs(m.linkname) or link_target.startswith(".."):
+                raise ValueError(
+                    f"Refusing unsafe link target in backup archive: {m.name} -> {m.linkname}"
+                )
+        return norm
+
     def import_instance_backup(
-        self, archive_path: Path, *, name: str | None = None
+        self,
+        archive_path: Path,
+        *,
+        name: str | None = None,
+        progress_cb: Callable[[float, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> InstanceConfig:
-        """Restore a compressed `.tar.gz` instance backup into a newly allocated slot."""
+        """Restore a `.tar.gz` instance backup via single-pass streaming into a new slot."""
         archive_path = archive_path.expanduser().resolve()
         if not archive_path.is_file():
             raise FileNotFoundError(f"Backup archive not found: {archive_path}")
 
-        with self._rlock:
-            slot = self.allocate_slot()
+        with self._rlock, file_lock(self._lock_path):
+            self.allocate_slot()
 
         self.instances_root.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=".restore-", dir=str(self.instances_root)))
+        committed_dir: Path | None = None
         try:
             for sub in ("lxc", "overlay", "overlay_rw", "data", "helper-config"):
                 (staging / sub).mkdir(parents=True, exist_ok=True)
 
             meta_inst: dict = {}
-            with tarfile.open(archive_path, "r:*") as tf:
-                members = tf.getmembers()
-                for m in members:
-                    if m.isdev() or m.isfifo():
-                        raise ValueError(f"Refusing special file in backup archive: {m.name}")
-                    norm = os.path.normpath(m.name)
-                    if norm.startswith("..") or os.path.isabs(norm):
-                        raise ValueError(f"Refusing unsafe path in backup archive: {m.name}")
-                    if m.issym() or m.islnk():
-                        link_target = os.path.normpath(
-                            os.path.join(os.path.dirname(norm), m.linkname)
-                            if not os.path.isabs(m.linkname)
-                            else m.linkname
-                        )
-                        if os.path.isabs(m.linkname) or link_target.startswith(".."):
-                            raise ValueError(
-                                f"Refusing unsafe link target in backup archive: {m.name} -> {m.linkname}"
-                            )
-                for m in members:
-                    if m.name == "backup-meta.json" and m.isfile():
+            extracted_count = 0
+            if progress_cb:
+                progress_cb(0.05, "Extracting backup archive…")
+            with tarfile.open(archive_path, "r|*") as tf:
+                for m in tf:
+                    _check_cancelled(cancel_event, "Backup restore")
+                    norm = self._validate_backup_member(m)
+                    if norm == "backup-meta.json" and m.isfile():
                         extracted = tf.extractfile(m)
                         if extracted is not None:
                             parsed = json.loads(extracted.read().decode("utf-8"))
@@ -505,31 +625,47 @@ class InstanceStore:
                                 meta_inst = parsed["instance"]
                         continue
                     tf.extract(m, path=staging, filter="data")
+                    extracted_count += 1
+                    if progress_cb and extracted_count % 50 == 0:
+                        progress_cb(min(0.88, 0.1 + extracted_count / 2000.0), "Restoring files…")
 
+            _check_cancelled(cancel_event, "Backup restore")
             base_name = (name or str(meta_inst.get("name") or archive_path.stem)).strip()
-            with self._rlock:
+            eff_w = int(meta_inst.get("width", 1920))
+            eff_h = int(meta_inst.get("height", 1080))
+            eff_dpi = int(meta_inst.get("dpi", 240))
+            _validate_dimensions(eff_w, eff_h, eff_dpi)
+
+            if progress_cb:
+                progress_cb(0.92, "Committing restored Android Instance…")
+            with self._rlock, file_lock(self._lock_path):
                 clean_id = self._unique_id(base_name)
                 slot = self.allocate_slot()
                 restored = InstanceConfig(
                     id=clean_id,
                     name=base_name or clean_id,
                     slot=slot,
-                    width=int(meta_inst.get("width", 1920)),
-                    height=int(meta_inst.get("height", 1080)),
-                    dpi=int(meta_inst.get("dpi", 240)),
+                    width=eff_w,
+                    height=eff_h,
+                    dpi=eff_dpi,
                     images_path=None,
                 )
-            self._write_instance_waydroid_cfg(restored, target_dir=staging)
-            dst_dir = restored.instance_dir(self.aio_home)
-            os.replace(staging, dst_dir)
-            staging = Path()
-            with self._rlock:
+                self._write_instance_waydroid_cfg(restored, target_dir=staging)
+                dst_dir = restored.instance_dir(self.aio_home)
+                os.replace(staging, dst_dir)
+                committed_dir = dst_dir
+                staging = Path()
+                fsync_dir(self.instances_root)
                 self._instances[restored.id] = restored
-                self.save()
+                self._save_unlocked()
+            if progress_cb:
+                progress_cb(1.0, f"Restored '{restored.name}'.")
             return restored
-        except Exception:
+        except BaseException:
             if staging and staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
+            if committed_dir is not None and committed_dir.exists():
+                shutil.rmtree(committed_dir, ignore_errors=True)
             raise
 
     def build_instance_env(self, instance_id: str) -> dict[str, str]:

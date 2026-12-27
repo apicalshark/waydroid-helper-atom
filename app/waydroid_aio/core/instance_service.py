@@ -365,9 +365,13 @@ class ConfigManager:
         assert self._config_cache is not None
         target = Path(config_path or self._config_path or self._default_config_path())
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("w", encoding="utf-8") as fh:
-                self._config_cache.write(fh)
+            import io
+
+            from .atomic_fs import atomic_write_text
+
+            buf = io.StringIO()
+            self._config_cache.write(buf)
+            atomic_write_text(target, buf.getvalue())
             return True
         except OSError as exc:
             logger.error("Failed to save config to %s: %s", target, exc)

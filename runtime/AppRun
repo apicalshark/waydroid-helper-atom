@@ -198,6 +198,31 @@ _elevate_bridge() {
     fi
 }
 
+# Isolate XDG directories and GSettings keyfile backend when running in portable mode.
+configure_portable_xdg() {
+    aio_home="$1"
+    is_portable=0
+    if [ "${WAYDROID_AIO_PORTABLE:-0}" = "1" ]; then
+        is_portable=1
+    elif [ -n "${WAYDROID_AIO_HOME:-}" ]; then
+        is_portable=1
+    elif [ -n "${APPIMAGE:-}" ]; then
+        sibling_portable="$(dirname -- "$APPIMAGE")/waydroid-aio.portable"
+        if [ "$aio_home" = "$sibling_portable" ]; then
+            is_portable=1
+        fi
+    fi
+
+    if [ "$is_portable" = "1" ]; then
+        export XDG_CONFIG_HOME="$aio_home/xdg/config"
+        export XDG_CACHE_HOME="$aio_home/xdg/cache"
+        export XDG_STATE_HOME="$aio_home/xdg/state"
+        export XDG_DATA_HOME="$aio_home/xdg/data"
+        export GSETTINGS_BACKEND="keyfile"
+        mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME"
+    fi
+}
+
 # Allow unit tests to source helper functions without executing main().
 if [ "${WAYDROID_AIO_SOURCE_ONLY:-0}" = "1" ]; then
     return 0
@@ -226,6 +251,7 @@ if ! check_posix_fs "$FS_CHECK_TARGET"; then
 fi
 
 mkdir -p "$AIO_HOME/images" "$AIO_HOME/instances" "$AIO_HOME/cache" "$AIO_HOME/shared"
+configure_portable_xdg "$AIO_HOME"
 
 # 4. Direct CLI subcommands (no pkexec, no GUI).
 case "${1:-}" in

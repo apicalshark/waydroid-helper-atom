@@ -4,16 +4,15 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
 from copy import deepcopy
 from dataclasses import dataclass
 from gettext import gettext as _
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 from waydroid_aio.build_features import GAMEPAD
+from waydroid_aio.core.atomic_fs import atomic_write_json, backup_corrupt_file
 from waydroid_aio.core.log import logger
 
 
@@ -32,17 +31,7 @@ class ProfileLibrary:
 
     @staticmethod
     def write(path, data):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
-            temp = Path(f.name)
-            try:
-                json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
-                f.flush()
-                os.fsync(f.fileno())
-                f.close()
-                os.replace(temp, path)
-            finally:
-                temp.unlink(missing_ok=True)
+        atomic_write_json(path, data, indent=2, ensure_ascii=False, allow_nan=False)
 
     def path(self, ident):
         if not re.fullmatch("[a-f0-9]{32}", ident):
@@ -120,12 +109,14 @@ class ProfileLibrary:
         self.write(self.folder / "active", ident)
 
     def active(self):
+        active_path = self.folder / "active"
         try:
-            ident = json.loads((self.folder / "active").read_text(encoding="utf-8"))
+            ident = json.loads(active_path.read_text(encoding="utf-8"))
             return ident if ident and self.path(ident).is_file() else None
         except FileNotFoundError:
             return None
         except (ValueError, TypeError, OSError):
+            backup_corrupt_file(active_path)
             logger.warning("Unreadable profile selection in %s", self.folder, exc_info=True)
             return None
 

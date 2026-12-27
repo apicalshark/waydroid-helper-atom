@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .atomic_fs import atomic_write_json
+from .atomic_fs import atomic_write_json, backup_corrupt_file
 
 _SAFE_MACRO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -50,13 +50,21 @@ class MacroStore:
 
     def __init__(self, macros_path: Path) -> None:
         self.macros_path = Path(macros_path)
+        self.last_recovery_warning: str | None = None
 
     def list_macros(self) -> list[MacroEntry]:
+        self.last_recovery_warning = None
         if not self.macros_path.is_file():
             return []
         try:
             data = json.loads(self.macros_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except json.JSONDecodeError as exc:
+            backup = backup_corrupt_file(self.macros_path)
+            self.last_recovery_warning = (
+                f"Recovered from corrupt macros file ({exc}); backup saved to {backup}"
+            )
+            return []
+        except OSError:
             return []
         raw_list = data.get("macros", []) if isinstance(data, dict) else []
         entries: list[MacroEntry] = []

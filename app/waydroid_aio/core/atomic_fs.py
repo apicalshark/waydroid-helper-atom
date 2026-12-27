@@ -7,9 +7,10 @@ import fcntl
 import json
 import os
 import tempfile
+import time
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -29,6 +30,9 @@ def _fsync_dir(directory: Path) -> None:
         os.close(fd)
 
 
+fsync_dir = _fsync_dir
+
+
 @contextlib.contextmanager
 def file_lock(lock_path: Path) -> Iterator[None]:
     """Acquire an exclusive advisory `fcntl.flock` lock on `lock_path`."""
@@ -44,8 +48,9 @@ def file_lock(lock_path: Path) -> Iterator[None]:
                 pass
 
 
-def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
-    """Atomically write `data` to `path` using a sibling temp file, fsync, and os.replace."""
+@contextlib.contextmanager
+def atomic_write_stream(path: Path, *, mode: int | None = None) -> Iterator[IO[bytes]]:
+    """Yield a sibling temp binary stream, fsyncing and atomically replacing `path` on exit."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name: str | None = None
     try:
@@ -57,7 +62,7 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
             delete=False,
         ) as fh:
             tmp_name = fh.name
-            fh.write(data)
+            yield fh
             fh.flush()
             os.fsync(fh.fileno())
         if mode is not None:
@@ -71,6 +76,12 @@ def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> N
                 os.unlink(tmp_name)
             except OSError:
                 pass
+
+
+def atomic_write_bytes(path: Path, data: bytes, *, mode: int | None = None) -> None:
+    """Atomically write `data` to `path` using a sibling temp file, fsync, and os.replace."""
+    with atomic_write_stream(path, mode=mode) as fh:
+        fh.write(data)
 
 
 def atomic_write_text(
@@ -90,8 +101,41 @@ def atomic_write_json(
     *,
     indent: int = 2,
     ensure_ascii: bool = False,
+    allow_nan: bool = True,
     mode: int | None = None,
 ) -> None:
     """Atomically serialize and write JSON to `path`."""
-    rendered = json.dumps(payload, indent=indent, ensure_ascii=ensure_ascii) + "\n"
+    rendered = (
+        json.dumps(payload, indent=indent, ensure_ascii=ensure_ascii, allow_nan=allow_nan) + "\n"
+    )
     atomic_write_text(path, rendered, mode=mode)
+
+
+def atomic_copy_file(
+    src: Path,
+    dst: Path,
+    *,
+    mode: int | None = None,
+    chunk_size: int = 256 * 1024,
+) -> None:
+    """Atomically copy `src` to `dst` using a sibling temp file, fsync, and os.replace."""
+    with src.open("rb") as rfh, atomic_write_stream(dst, mode=mode) as wfh:
+        while chunk := rfh.read(chunk_size):
+            wfh.write(chunk)
+
+
+def backup_corrupt_file(path: Path, *, suffix: str = "corrupt") -> Path | None:
+    """Save a timestamped sibling backup of a corrupt file without raising on I/O errors."""
+    if not path.is_file():
+        return None
+    ts = int(time.time())
+    candidate = path.parent / f"{path.name}.{suffix}.{ts}"
+    counter = 1
+    while candidate.exists():
+        candidate = path.parent / f"{path.name}.{suffix}.{ts}.{counter}"
+        counter += 1
+    try:
+        atomic_copy_file(path, candidate)
+        return candidate
+    except OSError:
+        return None

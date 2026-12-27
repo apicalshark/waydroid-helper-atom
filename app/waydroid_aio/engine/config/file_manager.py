@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import json
-import shutil
 from pathlib import Path
 from typing import Any
 
-from waydroid_aio.core.atomic_fs import atomic_write_json
+from waydroid_aio.core.atomic_fs import atomic_copy_file, atomic_write_json, backup_corrupt_file
 from waydroid_aio.core.host import aio_config_dir
 from waydroid_aio.core.log import logger
 
@@ -25,6 +24,7 @@ class ConfigManager:
     def __init__(self, config_dir: Path | None = None):
         self.config_dir = config_dir or resolve_config_dir()
         self.config_file = self.config_dir / self.DEFAULT_CONFIG_FILE
+        self.last_recovery_warning: str | None = None
 
     def _ensure_config_dir(self) -> bool:
         try:
@@ -44,7 +44,11 @@ class ConfigManager:
                 logger.debug("Loaded config file: %s", self.config_file)
                 return config
         except json.JSONDecodeError as exc:
-            logger.error("Config file JSON format error: %s", exc)
+            backup = backup_corrupt_file(self.config_file)
+            self.last_recovery_warning = (
+                f"Recovered from corrupt config file ({exc}); backup saved to {backup}"
+            )
+            logger.error("Config file JSON format error (%s); backup=%s", exc, backup)
             return {}
         except Exception as exc:
             logger.error("Failed to load config file: %s", exc)
@@ -112,7 +116,7 @@ class ConfigManager:
             return False
         backup_file = self.config_file.with_suffix(self.config_file.suffix + backup_suffix)
         try:
-            shutil.copy2(self.config_file, backup_file)
+            atomic_copy_file(self.config_file, backup_file)
             logger.info("Config file backed up to: %s", backup_file)
             return True
         except Exception as exc:
@@ -125,7 +129,7 @@ class ConfigManager:
             logger.error("Backup file not found: %s", backup_file)
             return False
         try:
-            shutil.copy2(backup_file, self.config_file)
+            atomic_copy_file(backup_file, self.config_file)
             logger.info("Config file restored from backup: %s", backup_file)
             return True
         except Exception as exc:
