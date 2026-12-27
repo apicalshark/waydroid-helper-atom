@@ -126,7 +126,7 @@ diff --git a/tools/helpers/lxc.py b/tools/helpers/lxc.py
 index 0a26539..70566df 100644
 --- a/tools/helpers/lxc.py
 +++ b/tools/helpers/lxc.py
-@@ -176,6 +176,14 @@ def set_lxc_config(args):
+@@ -177,6 +177,14 @@ def set_lxc_config(args):
      if container_name != "waydroid":
          cfg_text = cfg_text.replace("/lxc/waydroid/", "/lxc/" + container_name + "/")
          cfg_text = cfg_text.replace("lxc.uts.name = waydroid", "lxc.uts.name = " + container_name)
@@ -138,9 +138,9 @@ index 0a26539..70566df 100644
 +            "00:16:3e:f9:d3:03",
 +            "00:16:3e:f9:d3:{:02x}".format((3 + slot_num) & 0xFF),
 +        )
-     with open(lxc_path + "/config", "w") as f:
+     tmp_cfg = lxc_path + "/config.tmp"
+     with open(tmp_cfg, "w") as f:
          f.write(cfg_text)
-     command = ["sed", "-i", "s/LXCARCH/{}/".format(platform.machine()), lxc_path + "/config"]
 diff --git a/tools/helpers/net.py b/tools/helpers/net.py
 index a4614e8..c1f2fc1 100644
 --- a/tools/helpers/net.py
