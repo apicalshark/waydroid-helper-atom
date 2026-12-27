@@ -7,8 +7,9 @@ from collections.abc import Callable
 from gettext import gettext as _
 from pathlib import Path
 
-from gi.repository import Adw, GLib, Gtk
+from gi.repository import Adw, Gio, GLib, Gtk
 
+from waydroid_aio.core.host import aio_shared_dir
 from waydroid_aio.core.log import logger
 from waydroid_aio.core.media_service import MediaService
 
@@ -39,16 +40,11 @@ class MediaManagerDialog(Adw.Dialog):
         self.serial = serial
         self.service = MediaService(serial)
         self._notify = notify
-        self.local_media_dir = local_media_dir or (
-            Path(
-                GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
-                or Path.home() / "Pictures"
-            )
-            / "Waydroid"
-        )
+        self.local_media_dir = local_media_dir or aio_shared_dir()
         self.local_media_dir.mkdir(parents=True, exist_ok=True)
         self._current_key: str = "pictures"
         self._current_remote: str | None = "/sdcard/Pictures"
+        self._refresh_gen: int = 0
 
         self.toast_overlay = Adw.ToastOverlay()
         tv = Adw.ToolbarView()
@@ -58,6 +54,13 @@ class MediaManagerDialog(Adw.Dialog):
         import_btn.add_css_class("suggested-action")
         import_btn.connect("clicked", lambda *_: self._pick_import_file())
         header.pack_start(import_btn)
+
+        open_host_btn = Gtk.Button(
+            icon_name="folder-open-symbolic",
+            tooltip_text=_("Open Host Shared Folder"),
+        )
+        open_host_btn.connect("clicked", lambda *_: self._open_host_shared_folder())
+        header.pack_end(open_host_btn)
 
         refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh"))
         refresh_btn.connect("clicked", lambda *_: asyncio.create_task(self.refresh()))
@@ -74,7 +77,7 @@ class MediaManagerDialog(Adw.Dialog):
             *[(k, remote) for k, _title, remote in ANDROID_LOCATIONS],
         ]
         nav_labels = [
-            _("Local Captures"),
+            _("Host Shared Folder"),
             *[title for _k, title, _remote in ANDROID_LOCATIONS],
         ]
         for label in nav_labels:
@@ -94,6 +97,20 @@ class MediaManagerDialog(Adw.Dialog):
         body.append(nav_list)
         body.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
 
+        self._content_stack = Gtk.Stack(hexpand=True, vexpand=True)
+
+        loading_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            halign=Gtk.Align.CENTER,
+            valign=Gtk.Align.CENTER,
+        )
+        loading_box.append(Adw.Spinner())
+        loading_lbl = Gtk.Label(label=_("Loading folder…"))
+        loading_lbl.add_css_class("dimmed")
+        loading_box.append(loading_lbl)
+        self._content_stack.add_named(loading_box, "loading")
+
         scrolled = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
         self.file_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         self.file_list.add_css_class("boxed-list")
@@ -102,7 +119,9 @@ class MediaManagerDialog(Adw.Dialog):
         self.file_list.set_margin_start(12)
         self.file_list.set_margin_end(12)
         scrolled.set_child(self.file_list)
-        body.append(scrolled)
+        self._content_stack.add_named(scrolled, "list")
+
+        body.append(self._content_stack)
 
         tv.set_content(body)
         self.toast_overlay.set_child(tv)
@@ -112,8 +131,12 @@ class MediaManagerDialog(Adw.Dialog):
 
     def _toast(self, msg: str) -> None:
         self.toast_overlay.add_toast(Adw.Toast.new(msg))
-        if self._notify:
-            self._notify(msg)
+
+    def _open_host_shared_folder(self) -> None:
+        self.local_media_dir.mkdir(parents=True, exist_ok=True)
+        gfile = Gio.File.new_for_path(str(self.local_media_dir))
+        launcher = Gtk.FileLauncher.new(gfile)
+        launcher.launch(self._parent, None, None, None)
 
     def _on_location_selected(self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
         if row is None:
@@ -124,43 +147,72 @@ class MediaManagerDialog(Adw.Dialog):
             asyncio.create_task(self.refresh())
 
     async def refresh(self) -> None:
-        while child := self.file_list.get_first_child():
-            self.file_list.remove(child)
+        self._refresh_gen += 1
+        gen = self._refresh_gen
+        self._content_stack.set_visible_child_name("loading")
 
         if self._current_remote is None:
-            entries = sorted(
-                (p for p in self.local_media_dir.iterdir() if p.is_file()),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
+            try:
+                entries = await asyncio.to_thread(
+                    lambda: sorted(
+                        (p for p in self.local_media_dir.iterdir() if p.is_file()),
+                        key=lambda p: p.stat().st_mtime,
+                        reverse=True,
+                    )
+                )
+            except OSError as exc:
+                if gen != self._refresh_gen:
+                    return
+                self._clear_list()
+                self._add_placeholder(_("Could not read host folder: {err}").format(err=exc))
+                self._content_stack.set_visible_child_name("list")
+                return
+
+            if gen != self._refresh_gen:
+                return
+            self._clear_list()
             if not entries:
-                self._add_placeholder(_("No local screenshots or recordings yet."))
+                self._add_placeholder(_("No files in the host shared folder yet."))
+                self._content_stack.set_visible_child_name("list")
                 return
             for local_path in entries:
+                try:
+                    size_kb = local_path.stat().st_size // 1024
+                except OSError:
+                    size_kb = 0
                 row = Adw.ActionRow(
                     title=GLib.markup_escape_text(local_path.name),
-                    subtitle=f"{local_path.stat().st_size // 1024} KB",
+                    subtitle=f"{size_kb} KB",
                 )
                 push_btn = Gtk.Button(label=_("Send to Android"), valign=Gtk.Align.CENTER)
                 push_btn.connect(
                     "clicked",
                     lambda _b, p=local_path: asyncio.create_task(
-                        self.import_file(p, "/sdcard/Pictures")
+                        self.import_file(p, "/sdcard/Download")
                     ),
                 )
                 row.add_suffix(push_btn)
                 self.file_list.append(row)
+            self._content_stack.set_visible_child_name("list")
             return
 
         remote_dir = self._current_remote
         try:
             remote_entries = [e for e in await self.service.list_dir(remote_dir) if not e.is_dir]
         except Exception as exc:
+            if gen != self._refresh_gen:
+                return
+            self._clear_list()
             self._add_placeholder(_("Could not read {dir}: {err}").format(dir=remote_dir, err=exc))
+            self._content_stack.set_visible_child_name("list")
             return
 
+        if gen != self._refresh_gen:
+            return
+        self._clear_list()
         if not remote_entries:
             self._add_placeholder(_("Folder is empty: {dir}").format(dir=remote_dir))
+            self._content_stack.set_visible_child_name("list")
             return
 
         for entry in remote_entries:
@@ -176,6 +228,11 @@ class MediaManagerDialog(Adw.Dialog):
             )
             row.add_suffix(pull_btn)
             self.file_list.append(row)
+        self._content_stack.set_visible_child_name("list")
+
+    def _clear_list(self) -> None:
+        while child := self.file_list.get_first_child():
+            self.file_list.remove(child)
 
     def _add_placeholder(self, text: str) -> None:
         row = Adw.ActionRow(title=GLib.markup_escape_text(text))
@@ -198,6 +255,7 @@ class MediaManagerDialog(Adw.Dialog):
 
     def _pick_export_folder(self, remote_file: str) -> None:
         dialog = Gtk.FileDialog(title=_("Select Export Folder"))
+        dialog.set_initial_folder(Gio.File.new_for_path(str(self.local_media_dir)))
 
         def on_folder(dlg: Gtk.FileDialog, result) -> None:
             try:

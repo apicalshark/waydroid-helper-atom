@@ -12,7 +12,7 @@ from pathlib import Path
 from gi.repository import Adw, Gio, GLib, Gtk
 
 from waydroid_aio.core.adb_client import AdbClient
-from waydroid_aio.core.host import adb_environment, aio_cache_dir
+from waydroid_aio.core.host import adb_environment, aio_cache_dir, aio_shared_dir
 from waydroid_aio.core.log import logger
 from waydroid_aio.core.xapk_service import SUPPORTED_EXTENSIONS, install_app_package
 from waydroid_aio.engine.emulator_display import device_command, read_mode
@@ -108,6 +108,9 @@ class EmulatorTools:
                 self.window.run_device_action(lambda: callback(Path(path)))
 
         if suggested:
+            shared = aio_shared_dir()
+            shared.mkdir(parents=True, exist_ok=True)
+            dialog.set_initial_folder(Gio.File.new_for_path(str(shared)))
             dialog.set_initial_name(suggested)
             dialog.save(self.window, None, lambda s, r: on_done(s, r, is_save=True))
         else:

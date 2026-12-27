@@ -1208,6 +1208,70 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         dialog = GsfDialog(self, service)
         dialog.present(self)
 
+    def handle_open_files(self, paths: list[Path]) -> None:
+        """Handle App Package files opened via CLI or desktop file association."""
+        from waydroid_aio.core.xapk_service import install_app_package, is_supported_package
+
+        packages = [p for p in paths if is_supported_package(p) and p.is_file()]
+        if not packages:
+            self.show_toast(_("Unsupported file type. Open .apk, .apks, .apkm, or .xapk files."))
+            return
+
+        running = [
+            (cfg, ip)
+            for cfg in self.store.list_instances()
+            for is_run, ip in [self._running_map.get(cfg.id, (False, None))]
+            if is_run and ip
+        ]
+        if not running:
+            names = ", ".join(p.name for p in packages)
+            self.show_toast(
+                _("Start an Android Instance first, then install: {names}").format(names=names)
+            )
+            return
+
+        async def _install_all(serial: str, inst_name: str) -> None:
+            for pkg in packages:
+                self.show_toast(
+                    _("Installing {pkg} onto {inst}…").format(pkg=pkg.name, inst=inst_name)
+                )
+                try:
+                    await install_app_package(serial, pkg)
+                    self.show_toast(
+                        _("Installed {pkg} onto {inst}").format(pkg=pkg.name, inst=inst_name)
+                    )
+                except Exception as exc:
+                    self.show_toast(
+                        _("Install failed ({pkg}): {err}").format(pkg=pkg.name, err=exc)
+                    )
+
+        if len(running) == 1:
+            cfg, ip = running[0]
+            asyncio.create_task(_install_all(f"{ip}:5555", cfg.name))
+            return
+
+        # Multiple running instances: let user choose target via Adw.AlertDialog
+        names = ", ".join(p.name for p in packages)
+        dialog = Adw.AlertDialog(
+            heading=_("Install App Package"),
+            body=_("Choose which running Android Instance should receive: {names}").format(
+                names=names
+            ),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        for cfg, _ip in running:
+            dialog.add_response(cfg.id, cfg.name)
+        dialog.set_close_response("cancel")
+
+        def on_response(_dlg: Adw.AlertDialog, response: str) -> None:
+            for cfg, ip in running:
+                if cfg.id == response:
+                    asyncio.create_task(_install_all(f"{ip}:5555", cfg.name))
+                    break
+
+        dialog.connect("response", on_response)
+        dialog.present(self)
+
     def open_about_dialog(self) -> None:
         about = Adw.AboutDialog(
             application_name=_("Waydroid AIO"),
