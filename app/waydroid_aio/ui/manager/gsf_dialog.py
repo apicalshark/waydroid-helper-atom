@@ -11,7 +11,7 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gdk, Gio, Gtk
+from gi.repository import Adw, Gdk, Gtk
 
 from waydroid_aio.core.gsf_service import clear_google_services, retrieve_gsf_id
 from waydroid_aio.core.instance_service import InstanceService, SessionState
@@ -191,7 +191,7 @@ class GsfDialog(Adw.Dialog):
         )
         retry_btn = Gtk.Button(label=_("Retry"))
         retry_btn.add_css_class("suggested-action")
-        retry_btn.connect("clicked", lambda *_: self.stack.set_visible_child_name("start"))
+        retry_btn.connect("clicked", self._on_start_clicked)
         btn_box.append(retry_btn)
 
         close_btn = Gtk.Button(label=_("Close"))
@@ -248,7 +248,8 @@ class GsfDialog(Adw.Dialog):
 
     def _open_registration_page(self) -> None:
         try:
-            Gio.AppInfo.launch_default_for_uri(UNCERTIFIED_REGISTRATION_URL, None)
+            launcher = Gtk.UriLauncher.new(UNCERTIFIED_REGISTRATION_URL)
+            launcher.launch(self._parent, None, None, None)
         except Exception:
             webbrowser.open(UNCERTIFIED_REGISTRATION_URL)
 

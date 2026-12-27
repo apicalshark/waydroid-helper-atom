@@ -10,12 +10,14 @@ from gettext import gettext as _
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from waydroid_aio.build_features import GAMEPAD
+from waydroid_aio.core.boot_state import BootPhase, BootState, BootStateMachine, RecoveryAction
 from waydroid_aio.core.bridge_client import BridgeClient
 from waydroid_aio.core.extensions.repository import ExtensionRepository
 from waydroid_aio.core.host import bundled_tool_path
 from waydroid_aio.core.instance_service import SessionState
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
 from waydroid_aio.core.log import logger
+from waydroid_aio.core.macro_store import MacroEntry, MacroStore
 from waydroid_aio.engine.android.input import AKeyEventAction
 from waydroid_aio.engine.android.keycodes import AKeyCode
 from waydroid_aio.engine.core.control_msg import InjectKeycodeMsg
@@ -42,12 +44,14 @@ from waydroid_aio.engine.mapping_profiles import ProfileWorkspace
 from waydroid_aio.engine.mapping_profiles_dialog import MappingProfilesDialog
 from waydroid_aio.engine.mapping_window_base import MappingWindowBase
 from waydroid_aio.engine.viewport import EmulatorViewport
+from waydroid_aio.ui.diagnostics_dialog import DiagnosticsDialog
 from waydroid_aio.ui.manager.gsf_dialog import GsfDialog
 
 from .device_settings_dialog import DeviceSettingsDialog
 from .drop_zone_overlay import DropZoneOverlay
 from .emulator_toolbar import EmulatorToolbar
 from .location_dialog import VirtualLocationWindow
+from .macro_dialog import MacroLibraryDialog
 from .media_manager_dialog import MediaManagerDialog
 from .perf_hud_overlay import HudMode, PerfHudOverlay
 from .sync_popover import SyncBridge
@@ -153,6 +157,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
         profiles_dir = inst_dir / "helper-config" / "profiles"
         self.profiles = ProfileWorkspace(self, profiles_dir)
+        self.macro_store = MacroStore(inst_dir / "helper-config" / "macros.json")
+        self.boot_state = BootStateMachine()
         self.foreground_package = "home"
         self.profile_dialog = None
         self.connect("notify::is-active", self._on_input_focus_changed)
@@ -177,36 +183,52 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         )
         self.toolbar = EmulatorToolbar(self)
 
-        # Status overlay (pure Adwaita .osd styling)
-        self.status_box = Gtk.Box(
-            orientation=Gtk.Orientation.VERTICAL,
-            spacing=8,
-            halign=Gtk.Align.CENTER,
-            valign=Gtk.Align.CENTER,
-            margin_top=16,
-            margin_bottom=16,
-            margin_start=20,
-            margin_end=20,
+        # Native Adw.StatusPage boot/connection overlay driven by BootStateMachine
+        self.status_box = Adw.StatusPage(
+            title=_("Connecting to Android Instance"),
+            description=_("Starting emulator session…"),
             visible=False,
         )
         self.status_box.add_css_class("osd")
+        self._boot_spinner = Adw.Spinner()
+        self._boot_spinner.set_size_request(36, 36)
+        self._boot_spinner.set_halign(Gtk.Align.CENTER)
         self.status = Gtk.Label(
             wrap=True,
-            max_width_chars=44,
+            max_width_chars=48,
             justify=Gtk.Justification.CENTER,
-            margin_top=10,
-            margin_start=14,
-            margin_end=14,
+            visible=False,
         )
-        self.status_box.append(self.status)
-        self.retry = Gtk.Button(
-            label=_("Retry"),
-            halign=Gtk.Align.CENTER,
-            margin_bottom=10,
-        )
+        self.retry = Gtk.Button(label=_("Retry"), halign=Gtk.Align.CENTER)
         self.retry.add_css_class("suggested-action")
+        self.retry.add_css_class("pill")
         self.retry.connect("clicked", lambda *_: self.start_android())
-        self.status_box.append(self.retry)
+
+        self._restart_btn = Gtk.Button(label=_("Restart Instance"), halign=Gtk.Align.CENTER)
+        self._restart_btn.connect("clicked", lambda *_: self.restart_now())
+
+        self._diag_btn = Gtk.Button(label=_("Diagnostics…"), halign=Gtk.Align.CENTER)
+        self._diag_btn.connect("clicked", lambda *_: self.open_diagnostics())
+
+        self._boot_actions_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            halign=Gtk.Align.CENTER,
+        )
+        self._boot_actions_box.append(self.retry)
+        self._boot_actions_box.append(self._restart_btn)
+        self._boot_actions_box.append(self._diag_btn)
+
+        status_inner = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            halign=Gtk.Align.CENTER,
+        )
+        status_inner.append(self._boot_spinner)
+        status_inner.append(self.status)
+        status_inner.append(self._boot_actions_box)
+        self.status_box.set_child(status_inner)
+        self.boot_state.on_change(self._on_boot_state_changed)
 
         # Main viewport overlay: Perf HUD + Drop Zone + Status + Exit Fullscreen
         frame = Gtk.Overlay()
@@ -445,9 +467,31 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         finally:
             self.dismiss_notification(message)
 
+    def _on_boot_state_changed(self, state: BootState) -> None:
+        if state.phase == BootPhase.READY:
+            self.status_box.set_visible(False)
+            return
+        self.status_box.set_title(state.title)
+        self.status_box.set_description(state.description)
+        self.status_box.set_icon_name(
+            "dialog-error-symbolic" if state.phase == BootPhase.ERROR else ""
+        )
+        self._boot_spinner.set_visible(state.busy)
+        self.status.set_label(state.error_detail)
+        self.status.set_visible(bool(state.error_detail))
+        has_actions = bool(state.recovery_actions)
+        self._boot_actions_box.set_visible(has_actions)
+        if has_actions:
+            self.retry.set_visible(RecoveryAction.RETRY in state.recovery_actions)
+            self._restart_btn.set_visible(RecoveryAction.RESTART_INSTANCE in state.recovery_actions)
+            self._diag_btn.set_visible(RecoveryAction.OPEN_DIAGNOSTICS in state.recovery_actions)
+        self.status_box.set_visible(True)
+
     async def _start(self) -> None:
         observer = None
+        gps_task: asyncio.Task[None] | None = None
         try:
+            self.boot_state.transition(BootPhase.WAITING_ANDROID)
             status = await self.session.status()
             if (
                 status.state == SessionState.RUNNING
@@ -457,6 +501,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                     self.request_shutdown()
                     return
             mode = self.selected_display_mode()
+            self.boot_state.transition(BootPhase.CONNECTING_DISPLAY)
             address = await self._start_with_display_mode(mode)
             service = self.scrcpy_lifecycle
             service.adb_helper.serial = f"{address}:5555"
@@ -465,6 +510,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             if not await service.setup():
                 raise RuntimeError(_("Could not connect the Android input controls over ADB."))
             await asyncio.wait_for(self.server.connected_event.wait(), 20)
+            self.boot_state.transition(BootPhase.READY)
             self.fixed.set_visible(self.server.connected_event.is_set())
             self.viewport.set_mapping_input(self.server.connected_event.is_set())
             self._set_active_display_mode(mode)
@@ -475,11 +521,17 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 unavailable=lambda: self.toolbar.tabs.update_tasks([], 0),
             )
             observer = asyncio.create_task(self.android_tasks.observe())
-            try:
-                await self.tools.location.attach(service.adb_helper.serial)
-            except Exception as error:
-                logger.exception("Could not restore virtual GPS on %s", self.session.socket)
-                self.show_notification(str(error))
+
+            async def _restore_gps_bg(serial: str) -> None:
+                try:
+                    await self.tools.location.attach(serial)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:
+                    logger.exception("Could not restore virtual GPS on %s", self.session.socket)
+                    self.show_notification(str(error))
+
+            gps_task = asyncio.create_task(_restore_gps_bg(service.adb_helper.serial))
             self.ime_setup.attach(service.adb_helper.serial)
             self._queue_resolution_refresh()
             self.canvas.grab_focus()
@@ -492,14 +544,16 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             raise ConnectionError(_("Android input disconnected."))
         except Exception as error:
             logger.exception("Embedded display on %s: %s", self.session.socket, error)
-            self.status.set_label(str(error) or _("Timed out waiting for Waydroid."))
-            self.status_box.set_visible(True)
+            self.boot_state.fail(str(error) or _("Timed out waiting for Waydroid."))
         finally:
             self.fixed.set_visible(False)
             self.viewport.set_mapping_input(False)
             self._set_active_display_mode(None, connected=False)
             self._release_mapping_input()
             self.key_mapping_handler.forget_presses()
+            if gps_task is not None and not gps_task.done():
+                gps_task.cancel()
+                await asyncio.gather(gps_task, return_exceptions=True)
             await self.tools.location.detach()
             await self.ime_setup.detach()
             if observer:
@@ -940,8 +994,28 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             return
         self.request_shutdown()
 
+    def open_diagnostics(self) -> None:
+        dialog = DiagnosticsDialog(self, aio_home=self.store.aio_home)
+        dialog.present(self)
+
+    def open_macro_library(self) -> None:
+        def _play(entry: MacroEntry) -> None:
+            self.event_bus.emit(Event(EventType.PLAY_RECORDING, self, list(entry.commands)))
+
+        dialog = MacroLibraryDialog(self, self.macro_store, on_play=_play)
+        dialog.present(self)
+
     def selected_display_mode(self):
-        return startup_display_mode(self.preferences)
+        mode = startup_display_mode(self.preferences)
+        cfg = self.store.get(self.instance_id) or self.instance_config
+        if cfg is not None and cfg.width > 0 and cfg.height > 0:
+            from dataclasses import replace
+
+            try:
+                return replace(mode, width=cfg.width, height=cfg.height, dpi=cfg.dpi or mode.dpi)
+            except TypeError:
+                return mode
+        return mode
 
     def _sync_display_settings(self) -> None:
         if self.device_settings:

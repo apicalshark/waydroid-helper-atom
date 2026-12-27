@@ -244,7 +244,9 @@ class SkillCasting(BaseWidget):
             logger.exception("Failed to handle SkillCasting event: %s", event.type)
 
     def _on_mouse_motion(self, event):
-        """鼠标移动事件回调 - 将事件放入队列"""
+        """鼠标移动事件回调 - 仅在激活或锁定状态将事件放入队列"""
+        if self._skill_state not in (SkillState.ACTIVE, SkillState.LOCKED):
+            return
         # 窗口发送的 MOUSE_MOTION 事件包含 InputEvent 对象
         if hasattr(event, "data") and hasattr(event.data, "position"):
             # 这是 InputEvent 对象
@@ -306,6 +308,8 @@ class SkillCasting(BaseWidget):
 
     async def _handle_mouse_motion_async(self, event: SkillEvent):
         """异步处理鼠标移动事件"""
+        if self._skill_state not in (SkillState.ACTIVE, SkillState.LOCKED):
+            return
         if not event.data.get("position"):
             return
 

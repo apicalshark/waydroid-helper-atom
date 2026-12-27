@@ -65,6 +65,15 @@ class SyncBridge:
 
         self.bus.on_peers_changed(self._handle_peers_changed)
         self.bus.on_event(self._handle_remote_event)
+        self.bus.on_error(self._handle_bus_error)
+        self._error_listeners: list[Callable[[str], None]] = []
+
+    def on_error(self, callback: Callable[[str], None]) -> None:
+        self._error_listeners.append(callback)
+
+    def _handle_bus_error(self, message: str) -> None:
+        for cb in list(self._error_listeners):
+            cb(message)
 
     def on_peers_changed(self, callback: Callable[[list[SyncPeer]], None]) -> None:
         self._peer_listeners.append(callback)
@@ -241,9 +250,14 @@ class SyncPopover(Gtk.Popover):
         )
         box.set_size_request(260, -1)
 
-        title = Gtk.Label(label=_("Multi-Instance Sync"), xalign=0)
+        title = Gtk.Label(label=_("Sync Group"), xalign=0)
         title.add_css_class("heading")
         box.append(title)
+
+        self.error_lbl = Gtk.Label(xalign=0, wrap=True, visible=False)
+        self.error_lbl.add_css_class("error")
+        self.error_lbl.add_css_class("caption")
+        box.append(self.error_lbl)
 
         self.peers_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         box.append(self.peers_box)
@@ -251,7 +265,7 @@ class SyncPopover(Gtk.Popover):
         jitter_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         jitter_header.append(Gtk.Label(label=_("Random Micro-Delay"), xalign=0, hexpand=True))
         self.jitter_value_lbl = Gtk.Label(label="0 ms")
-        self.jitter_value_lbl.add_css_class("dim-label")
+        self.jitter_value_lbl.add_css_class("dimmed")
         self.jitter_value_lbl.add_css_class("numeric")
         jitter_header.append(self.jitter_value_lbl)
         box.append(jitter_header)
@@ -262,7 +276,7 @@ class SyncPopover(Gtk.Popover):
         box.append(self.jitter_scale)
 
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.toggle_btn = Gtk.Button(label=_("Start Sync"), hexpand=True)
+        self.toggle_btn = Gtk.Button(label=_("Start Sync"), hexpand=True, sensitive=False)
         self.toggle_btn.add_css_class("suggested-action")
         self.toggle_btn.connect("clicked", self._on_toggle_sync)
         btn_row.append(self.toggle_btn)
@@ -274,9 +288,25 @@ class SyncPopover(Gtk.Popover):
 
         self.set_child(box)
         self.controller.on_peers_changed(self._rebuild_peers)
+        self.controller.on_error(self._on_bus_error)
         self._rebuild_peers(self.controller.peers)
 
+    def _on_bus_error(self, message: str) -> None:
+        self.error_lbl.set_label(message)
+        self.error_lbl.set_visible(bool(message))
+
+    def _update_buttons(self) -> None:
+        has_followers = bool(self.controller.selected_followers)
+        if self.controller.active and not has_followers:
+            self.controller.set_sync_enabled(False)
+        self.toggle_btn.set_sensitive(has_followers or self.controller.active)
+        self.toggle_btn.set_label(_("Stop Sync") if self.controller.active else _("Start Sync"))
+        self.pause_btn.set_sensitive(self.controller.active and has_followers)
+        if not self.controller.active:
+            self.pause_btn.set_label(_("Pause"))
+
     def _rebuild_peers(self, peers: list[SyncPeer]) -> None:
+        self.error_lbl.set_visible(False)
         while child := self.peers_box.get_first_child():
             self.peers_box.remove(child)
         if not peers:
@@ -285,20 +315,22 @@ class SyncPopover(Gtk.Popover):
                 xalign=0,
                 wrap=True,
             )
-            empty.add_css_class("dim-label")
+            empty.add_css_class("dimmed")
             empty.add_css_class("caption")
             self.peers_box.append(empty)
+            self._update_buttons()
             return
         for peer in peers:
             check = Gtk.CheckButton(label=f"{peer.name} (slot {peer.slot})")
             check.set_active(peer.instance_id in self.controller.selected_followers)
-            check.connect(
-                "toggled",
-                lambda btn, pid=peer.instance_id: self.controller.set_follower_selected(
-                    pid, btn.get_active()
-                ),
-            )
+
+            def _on_toggled(btn: Gtk.CheckButton, pid: str = peer.instance_id) -> None:
+                self.controller.set_follower_selected(pid, btn.get_active())
+                self._update_buttons()
+
+            check.connect("toggled", _on_toggled)
             self.peers_box.append(check)
+        self._update_buttons()
 
     def _on_jitter_changed(self, scale: Gtk.Scale) -> None:
         ms = int(round(scale.get_value()))
@@ -306,12 +338,11 @@ class SyncPopover(Gtk.Popover):
         self.jitter_value_lbl.set_label(f"{ms} ms")
 
     def _on_toggle_sync(self, _btn: Gtk.Button) -> None:
+        if not self.controller.active and not self.controller.selected_followers:
+            return
         enabling = not self.controller.active
         self.controller.set_sync_enabled(enabling)
-        self.toggle_btn.set_label(_("Stop Sync") if enabling else _("Start Sync"))
-        self.pause_btn.set_sensitive(enabling)
-        if not enabling:
-            self.pause_btn.set_label(_("Pause"))
+        self._update_buttons()
 
     def _on_toggle_pause(self, _btn: Gtk.Button) -> None:
         pausing = not self.controller.paused
