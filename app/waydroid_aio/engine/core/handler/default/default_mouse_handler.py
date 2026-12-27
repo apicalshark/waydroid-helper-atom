@@ -2,24 +2,23 @@ import asyncio
 import math
 from abc import ABC, abstractmethod
 
+from waydroid_aio.core.log import logger
 from waydroid_aio.engine.android.input import (
     AMotionEventAction,
-    AMotionEventButtons,
 )
 from waydroid_aio.engine.core.control_msg import (
     InjectScrollEventMsg,
     InjectTouchEventMsg,
     PointerId,
 )
-from waydroid_aio.engine.core.event_bus import Event, EventType, EventBus
+from waydroid_aio.engine.core.event_bus import Event, EventBus, EventType
 from waydroid_aio.engine.core.handler.event_handlers import (
     InputEvent,
     InputEventType,
     InputModifierState,
 )
-from waydroid_aio.engine.core.runtime import ScreenGeometry
 from waydroid_aio.engine.core.pinch import PinchContacts
-from waydroid_aio.core.log import logger
+from waydroid_aio.engine.core.runtime import ScreenGeometry
 
 
 class MouseBase(ABC):
@@ -51,7 +50,8 @@ class MouseDefault(MouseBase):
         screen_geometry: ScreenGeometry,
         natural_scroll: bool = True,
         mouse_hover: bool = False,
-        *, read_input_windows=None,
+        *,
+        read_input_windows=None,
     ) -> None:
         self.event_bus = event_bus
         self.natural_scroll = natural_scroll
@@ -94,11 +94,7 @@ class MouseDefault(MouseBase):
 
         if not self.mouse_hover and buttons_state == 0:
             return False
-        action = (
-            AMotionEventAction.MOVE
-            if buttons_state != 0
-            else AMotionEventAction.HOVER_MOVE
-        )
+        action = AMotionEventAction.MOVE if buttons_state != 0 else AMotionEventAction.HOVER_MOVE
         position = (int(x), int(y), w, h)
         pressure = 1.0
         msg = InjectTouchEventMsg(
@@ -162,7 +158,6 @@ class MouseDefault(MouseBase):
                 self._update_zoom("wheel", math.exp(max(-8, min(8, log_scale))), event.position)
             return True
         else:
-
             position = (scroll_begin_x, scroll_begin_y, w, h)
             hscroll = dx
             vscroll = dy
@@ -174,7 +169,7 @@ class MouseDefault(MouseBase):
                 vscroll = -vscroll
             buttons = event.buttons
 
-            if hscroll !=0 and hscroll.is_integer() or vscroll != 0 and vscroll.is_integer():
+            if hscroll != 0 and hscroll.is_integer() or vscroll != 0 and vscroll.is_integer():
                 factor = 0.0625
             else:
                 factor = 0.005

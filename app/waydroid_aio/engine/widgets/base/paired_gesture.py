@@ -3,7 +3,8 @@
 from gettext import gettext as _
 
 from waydroid_aio.engine.core.key_system import KeyCombination
-from waydroid_aio.engine.widgets.base import binding_art, control_art as art
+from waydroid_aio.engine.widgets.base import binding_art
+from waydroid_aio.engine.widgets.base import control_art as art
 from waydroid_aio.engine.widgets.base.timed_gesture import TimedGesture
 from waydroid_aio.engine.widgets.config import create_slider_config
 from waydroid_aio.engine.widgets.decorators import Editable
@@ -28,15 +29,11 @@ class PairedGesture(TimedGesture):
             # Layouts predating the two keycaps stored a flat set. Retain all
             # chords, including Ctrl+wheel and custom keyboard assignments.
             for combo in self.final_keys:
-                reverse = any(
-                    k.name in ("Wheel_Down", "Wheel_Left", "Down") for k in combo
-                )
+                reverse = any(k.name in ("Wheel_Down", "Wheel_Left", "Down") for k in combo)
                 self.rows[self.DIRECTIONS[reverse]].add(combo)
         else:
-            for direction, name in zip(self.DIRECTIONS, self.DEFAULT_BINDINGS):
-                self.rows[direction].add(
-                    KeyCombination.from_names([name], self.key_registry)
-                )
+            for direction, name in zip(self.DIRECTIONS, self.DEFAULT_BINDINGS, strict=False):
+                self.rows[direction].add(KeyCombination.from_names([name], self.key_registry))
         self.final_keys = set.union(*self.rows.values())
         self.held_binding = None
         self.add_config_item(
@@ -79,7 +76,7 @@ class PairedGesture(TimedGesture):
     def draw_widget_content(self, cr, width, height):
         radius = self._radius(width, height)
         art.disc(cr, width / 2, height / 2, radius, art.BODY, art.OUTLINE)
-        for icon, region in zip(self.ROW_ICONS, self.get_editable_regions()):
+        for icon, region in zip(self.ROW_ICONS, self.get_editable_regions(), strict=False):
             _, y, _, h = region["bounds"]
             art.caption(cr, width / 2 - radius * 0.54, y + h / 2, icon, 9)
         ax = max(8, width / 2 - radius - 9)
@@ -105,18 +102,14 @@ class PairedGesture(TimedGesture):
         return self._radius(self.width, self.height)
 
     def draw_selection_border(self, cr, width, height):
-        art.ring(
-            cr, width / 2, height / 2, self._radius(width, height), self.is_selected
-        )
+        art.ring(cr, width / 2, height / 2, self._radius(width, height), self.is_selected)
 
     def draw_mapping_mode_background(self, cr, width, height):
         pass  # The two rows share one pill fitted to the longest key.
 
     def draw_mapping_mode_content(self, cr, width, height):
         regions = list(self.regions(width, height, compact=True))
-        cap_width = (
-            max(binding_art.keycap(self, r, compact=True).width for r in regions) + 3
-        )
+        cap_width = max(binding_art.keycap(self, r, compact=True).width for r in regions) + 3
         art.rounded(cr, (width - cap_width) / 2, 2, cap_width, height - 4, 10)
         cr.set_source_rgba(*art.HINT)
         cr.fill()

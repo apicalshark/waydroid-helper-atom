@@ -6,12 +6,9 @@
 from abc import ABC, abstractmethod
 from enum import Enum
 
-from waydroid_aio.engine.android import (AKeyCode, AKeyEventAction,
-                                                AMetaState)
-from waydroid_aio.engine.core.control_msg import (InjectKeycodeMsg,
-                                                         InjectTextMsg)
-from waydroid_aio.engine.core.event_bus import (Event, EventType,
-                                                       EventBus)
+from waydroid_aio.engine.android import AKeyCode, AKeyEventAction, AMetaState
+from waydroid_aio.engine.core.control_msg import InjectKeycodeMsg, InjectTextMsg
+from waydroid_aio.engine.core.event_bus import Event, EventBus, EventType
 from waydroid_aio.engine.core.handler.event_handlers import (
     InputEvent,
     InputEventType,

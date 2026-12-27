@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Callable
 
-
 DEFAULT_BATCH_INTERVAL_S = 0.008  # 8 ms (~125 Hz)
 MAX_BACKLOG_SPAN_FACTOR = 1.5
 EPSILON = 1e-6
@@ -153,10 +152,7 @@ def clip_segment_to_bounds(
     end_x = x + dx
     end_y = y + dy
 
-    if (
-        bounds.min_x <= end_x <= bounds.max_x
-        and bounds.min_y <= end_y <= bounds.max_y
-    ):
+    if bounds.min_x <= end_x <= bounds.max_x and bounds.min_y <= end_y <= bounds.max_y:
         return ClippedMove(end_x, end_y, 0.0, 0.0, False)
 
     t = 1.0
@@ -474,9 +470,7 @@ class CameraPanSession:
         if not clipped.crossed:
             return FlushResult()
 
-        rem_x, rem_y = self._strip_zero_runway_remainder(
-            clipped.rem_x, clipped.rem_y, bounds
-        )
+        rem_x, rem_y = self._strip_zero_runway_remainder(clipped.rem_x, clipped.rem_y, bounds)
         if abs(rem_x) <= EPSILON and abs(rem_y) <= EPSILON:
             # Anchor itself sits on the same blocking wall, so resetting would
             # make zero forward progress. Keep the current contact at the edge.
@@ -502,9 +496,7 @@ class CameraPanSession:
                 self._state = CameraPanState.ARMED
                 return FlushResult()
             if self._has_pending_motion():
-                return self._advance_contact(
-                    now, bounds, allow_immediate_recenter=False
-                )
+                return self._advance_contact(now, bounds, allow_immediate_recenter=False)
             return FlushResult()
 
         # Non-zero delay mode: emit UP at the exact last-sent boundary pixel,
@@ -548,9 +540,7 @@ class CameraPanSession:
         if self._state == CameraPanState.CONTACT and self._last_sent_px is not None:
             if send_up and self._bounds is not None:
                 px, py = self._last_sent_px
-                self._emit_up(
-                    px, py, self._bounds.device_width, self._bounds.device_height
-                )
+                self._emit_up(px, py, self._bounds.device_width, self._bounds.device_height)
             elif self._release_local_pointer is not None:
                 self._release_local_pointer()
         self._current_pos = None

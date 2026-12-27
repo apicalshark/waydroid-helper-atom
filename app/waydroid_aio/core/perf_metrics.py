@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import os
-from pathlib import Path
 import time
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 
@@ -24,10 +24,10 @@ def format_renderer_name(widget: Any = None) -> str | None:
                 if "cairo" in gtype_name:
                     return "Cairo"
     env_renderer = (
-        os.environ.get("GSK_RENDERER")
-        or os.environ.get("WAYDROID_AIO_ACTIVE_RENDERER")
-        or ""
-    ).strip().lower()
+        (os.environ.get("GSK_RENDERER") or os.environ.get("WAYDROID_AIO_ACTIVE_RENDERER") or "")
+        .strip()
+        .lower()
+    )
     if env_renderer == "vulkan":
         return "Vulkan"
     if env_renderer in ("gl", "ngl", "opengl"):
@@ -40,10 +40,14 @@ def format_renderer_name(widget: Any = None) -> str | None:
 def format_present_mode() -> str:
     """Resolve the active Vulkan/WSI present mode label from environment."""
     present = (
-        os.environ.get("MESA_VK_WSI_PRESENT_MODE")
-        or os.environ.get("WAYDROID_AIO_ACTIVE_PRESENT_MODE")
-        or "auto"
-    ).strip().lower()
+        (
+            os.environ.get("MESA_VK_WSI_PRESENT_MODE")
+            or os.environ.get("WAYDROID_AIO_ACTIVE_PRESENT_MODE")
+            or "auto"
+        )
+        .strip()
+        .lower()
+    )
     labels = {
         "mailbox": "Mailbox",
         "fifo": "VSync",

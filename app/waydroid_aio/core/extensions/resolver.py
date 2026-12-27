@@ -84,9 +84,7 @@ def recommend_variant(
             return variant
 
     for variant in extension.variants:
-        if has_compatible_release(
-            extension, current_arch, current_android_version, variant.id
-        ):
+        if has_compatible_release(extension, current_arch, current_android_version, variant.id):
             return variant
 
     for variant in extension.variants:
@@ -226,7 +224,9 @@ def plan_install(
         if notice := target_release.hooks.notices.get("post_install"):
             notices.append(notice)
     else:
-        if notice := target_release.hooks.notices.get("post_upgrade") or target_release.hooks.notices.get("post_install"):
+        if notice := target_release.hooks.notices.get(
+            "post_upgrade"
+        ) or target_release.hooks.notices.get("post_install"):
             notices.append(notice)
 
     return OperationPlan(

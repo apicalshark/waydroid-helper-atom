@@ -39,7 +39,7 @@ class EventType(str, Enum):
     CUSTOM = "custom"  # 自定义事件基类
     CREATE_WIDGET = "create-widget"  # 创建组件
     DELETE_WIDGET = "delete-widget"  # 删除组件
-    SETTINGS_WIDGET = "settings-widget" # 设置组件
+    SETTINGS_WIDGET = "settings-widget"  # 设置组件
     WIDGET_SELECTION_OVERLAY = "widget-selection-overlay"  # 组件选中覆盖层显示
 
     PLAY_RECORDING = "play-recording"
@@ -65,6 +65,7 @@ class GamepadTrigger:
 @dataclass
 class HandlerInfo:
     """处理器信息"""
+
     handler_id: int
     handler: Callable[["Event[Any]"], None]
     priority: int = 0
@@ -145,9 +146,7 @@ class EventBus:
 
         self._handler_info[event_type].sort(key=lambda h: (-h.priority, h.sequence))
 
-    def unsubscribe(
-        self, event_type: EventType, handler: Callable[[Event[Any]], None]
-    ) -> bool:
+    def unsubscribe(self, event_type: EventType, handler: Callable[[Event[Any]], None]) -> bool:
         """取消事件订阅"""
         handlers = self._handler_info.get(event_type)
         if not handlers:
@@ -155,9 +154,7 @@ class EventBus:
 
         before_count = len(handlers)
         self._handler_info[event_type] = [
-            info
-            for info in handlers
-            if info.handler is not handler and info.handler != handler
+            info for info in handlers if info.handler is not handler and info.handler != handler
         ]
         removed = before_count - len(self._handler_info[event_type])
         if removed:

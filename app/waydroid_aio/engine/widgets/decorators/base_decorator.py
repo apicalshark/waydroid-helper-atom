@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     )
 
 
-class WidgetDecorator: 
+class WidgetDecorator:
     """组件装饰器基类"""
 
     BEHAVIOR_CONTRACTS: tuple[type["WidgetDecoratorBehavior"], ...] = ()
@@ -76,9 +76,7 @@ def parameterized_widget_decorator(decorator_class):
         else:
             # 带参数的使用方式: @SomeDecorator(param1=value1, param2=value2)
             def parametrized_decorator(widget_class):
-                return _create_parameterized_decorator(decorator_class, kwargs)(
-                    widget_class
-                )
+                return _create_parameterized_decorator(decorator_class, kwargs)(widget_class)
 
             return parametrized_decorator
 

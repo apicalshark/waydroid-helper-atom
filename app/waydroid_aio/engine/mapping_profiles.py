@@ -33,9 +33,7 @@ class ProfileLibrary:
     @staticmethod
     def write(path, data):
         path.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, delete=False
-        ) as f:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as f:
             temp = Path(f.name)
             try:
                 json.dump(data, f, ensure_ascii=False, indent=2, allow_nan=False)
@@ -74,9 +72,7 @@ class ProfileLibrary:
             if not isinstance(bindings, list) or not isinstance(directions, dict):
                 raise ValueError(_("Invalid mapping layout"))
             for combo in [*bindings, *directions.values()]:
-                if not isinstance(combo, list) or not all(
-                    isinstance(k, str) for k in combo
-                ):
+                if not isinstance(combo, list) or not all(isinstance(k, str) for k in combo):
                     raise ValueError(_("Invalid mapping layout"))
             for field in ("x", "y", "width", "height"):
                 value = item.get(field, 100)
@@ -130,9 +126,7 @@ class ProfileLibrary:
         except FileNotFoundError:
             return None
         except (ValueError, TypeError, OSError):
-            logger.warning(
-                "Unreadable profile selection in %s", self.folder, exc_info=True
-            )
+            logger.warning("Unreadable profile selection in %s", self.folder, exc_info=True)
             return None
 
 
@@ -155,7 +149,14 @@ GAMEPAD_CONTROLS = frozenset(
 def supports_control(kind, control):
     if kind == "gamepad":
         return control in GAMEPAD_CONTROLS
-    return control not in {"analogstick", "rightstick", "triggerslider", "dualstagetrigger", "gamepadskillcasting", "gamepadcancelcasting"}
+    return control not in {
+        "analogstick",
+        "rightstick",
+        "triggerslider",
+        "dualstagetrigger",
+        "gamepadskillcasting",
+        "gamepadcancelcasting",
+    }
 
 
 def layout_for_input(data, kind):
@@ -172,8 +173,9 @@ def layout_for_input(data, kind):
             # touch range. Keep that geometry and binding, and discard only
             # settings that described the mouse projection and cast timing.
             item["type"] = "gamepadskillcasting"
-            item["config"] = {k: v for k, v in item.get("config", {}).items()
-                              if k in ("show_hint", "hint_note")}
+            item["config"] = {
+                k: v for k, v in item.get("config", {}).items() if k in ("show_hint", "hint_note")
+            }
         elif kind == "gamepad" and item["type"] == "cancelcasting":
             item["type"] = "gamepadcancelcasting"
         if not supports_control(kind, item["type"]):
@@ -185,8 +187,7 @@ def layout_for_input(data, kind):
                 for combo in combos
                 if combo
                 and all(
-                    isinstance(key, str)
-                    and key.startswith("Pad_") == (kind == "gamepad")
+                    isinstance(key, str) and key.startswith("Pad_") == (kind == "gamepad")
                     for key in combo
                 )
             ]
@@ -245,17 +246,11 @@ class ProfileWorkspace:
         lib = self.library()
         ident = lib.active()
         try:
-            data = (
-                layout_for_input(lib.read(ident), self.kind)
-                if ident
-                else {"widgets": []}
-            )
+            data = layout_for_input(lib.read(ident), self.kind) if ident else {"widgets": []}
             if self.restore(data) != len(data["widgets"]):
                 raise ValueError(_("Could not load every control in this profile"))
         except (ValueError, OSError, TypeError, KeyError):
-            logger.exception(
-                "Could not restore %s profile for %s", self.kind, self.package
-            )
+            logger.exception("Could not restore %s profile for %s", self.kind, self.package)
             self.restore({"widgets": []})
 
     def preferred_input(self, package):
@@ -269,9 +264,7 @@ class ProfileWorkspace:
         except FileNotFoundError:
             pass
         except (ValueError, OSError):
-            logger.warning(
-                "Could not read input device selection for %s", package, exc_info=True
-            )
+            logger.warning("Could not read input device selection for %s", package, exc_info=True)
         return "keyboard"
 
     def switch(self, package, kind=None):

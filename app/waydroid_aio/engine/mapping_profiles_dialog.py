@@ -6,12 +6,12 @@ from gettext import gettext as _
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
+from waydroid_aio.core.log import logger
 from waydroid_aio.engine.emulator_preferences import (
     EmulatorPreferences,
     add_hint_opacity,
 )
 from waydroid_aio.engine.mapping_profiles import layout_for_input
-from waydroid_aio.core.log import logger
 
 
 def ask_profile_text(parent, title, initial, callback, field=None):
@@ -38,11 +38,7 @@ def ask_profile_text(parent, title, initial, callback, field=None):
 
     ok.connect("clicked", submit)
     entry.connect(
-        (
-            "entry-activated"
-            if isinstance(entry, getattr(Adw, "EntryRow", ()))
-            else "activate"
-        ),
+        ("entry-activated" if isinstance(entry, getattr(Adw, "EntryRow", ())) else "activate"),
         submit,
     )
     sheet.present()
@@ -66,9 +62,7 @@ class MappingProfilesDialog(EmulatorPreferences):
         self.group.add(self.status)
         add_hint_opacity(self.group, _("Hint opacity"), window.preferences)
         self.list_group = Adw.PreferencesGroup(title=_("Saved profiles"))
-        reload_button = Gtk.Button(
-            icon_name="view-refresh-symbolic", tooltip_text=_("Refresh")
-        )
+        reload_button = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh"))
         reload_button.add_css_class("flat")
         reload_button.connect("clicked", lambda *_: self.refresh())
         self.list_group.set_header_suffix(reload_button)
@@ -155,7 +149,9 @@ class MappingProfilesDialog(EmulatorPreferences):
         if self.device_settings is window:
             self.device_settings = None
             if window.pad.device in self.device_rows:
-                self.device_rows[window.pad.device].set_title(GLib.markup_escape_text(window.pad.name))
+                self.device_rows[window.pad.device].set_title(
+                    GLib.markup_escape_text(window.pad.name)
+                )
 
     def action(self, group, title, icon, callback):
         row = Adw.ActionRow(title=title, activatable=True)
@@ -223,18 +219,13 @@ class MappingProfilesDialog(EmulatorPreferences):
             option(
                 _("Open file location"),
                 "folder-open-symbolic",
-                lambda key: Gio.AppInfo.launch_default_for_uri(
-                    lib.folder.as_uri(), None
-                ),
+                lambda key: Gio.AppInfo.launch_default_for_uri(lib.folder.as_uri(), None),
             )
             option(_("Delete"), "user-trash-symbolic", self.delete)
 
     def ask_name(self, title, initial, callback, field=None):
         def save(value):
-            if (
-                self.workspace.package == self.package
-                and self.workspace.kind == self.kind
-            ):
+            if self.workspace.package == self.package and self.workspace.kind == self.kind:
                 return self.run(lambda: callback(value))
 
         ask_profile_text(self, title, initial, save, field)
@@ -290,24 +281,18 @@ class MappingProfilesDialog(EmulatorPreferences):
             lib.save(name, data)
             self.refresh()
 
-        self.ask_name(
-            _("Duplicate profile"), _("%s (copy)") % data["profile"]["name"], save
-        )
+        self.ask_name(_("Duplicate profile"), _("%s (copy)") % data["profile"]["name"], save)
 
     def pin(self, ident):
         lib = self.workspace.library()
         data = lib.read(ident)
-        lib.save(
-            data["profile"]["name"], data, ident, not data["profile"].get("pinned")
-        )
+        lib.save(data["profile"]["name"], data, ident, not data["profile"].get("pinned"))
         self.refresh()
 
     def delete(self, ident):
         lib = self.workspace.library()
         name = lib.read(ident)["profile"]["name"]
-        confirm = Adw.AlertDialog(
-            heading=_("Delete mapping profile?"), body=name
-        )
+        confirm = Adw.AlertDialog(heading=_("Delete mapping profile?"), body=name)
         confirm.add_response("cancel", _("Cancel"))
         confirm.add_response("delete", _("Delete"))
         confirm.set_default_response("cancel")
@@ -336,9 +321,7 @@ class MappingProfilesDialog(EmulatorPreferences):
         lib = self.workspace.library()
 
         async def read(path):
-            data = await asyncio.to_thread(
-                lambda: json.loads(path.read_text(encoding="utf-8"))
-            )
+            data = await asyncio.to_thread(lambda: json.loads(path.read_text(encoding="utf-8")))
             data = layout_for_input(data, lib.kind)
             known = self.parent_window.widget_factory.get_available_types()
             if any(item["type"] not in known for item in data["widgets"]):
@@ -355,6 +338,4 @@ class MappingProfilesDialog(EmulatorPreferences):
         async def save(path):
             await asyncio.to_thread(lib.write, path, data)
 
-        self.parent_window.tools.pick_file(
-            _("Export layout…"), "*.json", save, "layout.json"
-        )
+        self.parent_window.tools.pick_file(_("Export layout…"), "*.json", save, "layout.json")

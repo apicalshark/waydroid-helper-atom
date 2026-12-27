@@ -126,7 +126,7 @@ def test_instance_service_dbus_and_env(tmp_path, monkeypatch):
     assert info.wayland_display == "wayland-0"
     assert info.ip_address == "192.168.242.112"
 
-    uninit = SessionInfo.from_output("WayDroid is not initialized, run \"waydroid init\"")
+    uninit = SessionInfo.from_output('WayDroid is not initialized, run "waydroid init"')
     assert uninit.state == SessionState.UNINITIALIZED
 
     cfg_mgr = ConfigManager(instance_id="alt", slot=2)
@@ -484,7 +484,9 @@ def test_bridge_client_restarts_session_instead_of_one_shot_pkexec(tmp_path, mon
     """A missing session bridge is (re)started once and reused, not replaced by per-call pkexec."""
     from waydroid_aio.core.bridge_client import BridgeClient
 
-    client = BridgeClient(appdir=tmp_path, aio_home=tmp_path / "aio", socket_path=tmp_path / "b.sock")
+    client = BridgeClient(
+        appdir=tmp_path, aio_home=tmp_path / "aio", socket_path=tmp_path / "b.sock"
+    )
     state = {"alive": False, "starts": 0, "rpcs": []}
 
     async def fake_ping() -> bool:
@@ -521,7 +523,9 @@ def test_bridge_client_dismissed_prompt_does_not_reprompt(tmp_path, monkeypatch)
     from waydroid_aio.core.bridge_client import BridgeClient
     from waydroid_aio.core.subprocess_manager import SubprocessError
 
-    client = BridgeClient(appdir=tmp_path, aio_home=tmp_path / "aio", socket_path=tmp_path / "b.sock")
+    client = BridgeClient(
+        appdir=tmp_path, aio_home=tmp_path / "aio", socket_path=tmp_path / "b.sock"
+    )
 
     class DeadProc:
         returncode = 126
@@ -606,6 +610,7 @@ def test_config_manager_falls_back_to_resolve_aio_home(tmp_path, monkeypatch):
 
 def test_bridge_client_uses_session_socket_when_available(tmp_path: Path):
     import json
+
     from waydroid_aio.core.bridge_client import BridgeClient
 
     sock_path = tmp_path / "bridge.sock"

@@ -1,6 +1,6 @@
-from pathlib import Path
 import importlib.util
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 APP = REPO / "app"

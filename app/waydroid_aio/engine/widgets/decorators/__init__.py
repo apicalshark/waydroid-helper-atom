@@ -8,10 +8,10 @@ from .editable import Editable, EditableDecorator
 from .resizable import Resizable, ResizableDecorator
 
 __all__ = [
-    'WidgetDecorator',
-    'widget_decorator', 
-    'ResizableDecorator',
-    'Resizable',
-    'EditableDecorator',
-    'Editable'
-] 
+    "WidgetDecorator",
+    "widget_decorator",
+    "ResizableDecorator",
+    "Resizable",
+    "EditableDecorator",
+    "Editable",
+]

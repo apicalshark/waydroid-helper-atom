@@ -83,9 +83,7 @@ class SyncBridge:
         self.paused = False
         if self._started:
             try:
-                self.window.event_bus.unsubscribe(
-                    EventType.CONTROL_MSG, self._on_local_control_msg
-                )
+                self.window.event_bus.unsubscribe(EventType.CONTROL_MSG, self._on_local_control_msg)
             except Exception:
                 pass
             self._started = False

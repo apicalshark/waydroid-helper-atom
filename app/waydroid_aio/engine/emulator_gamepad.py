@@ -7,18 +7,22 @@ import gi
 from gi.repository import Gio
 
 from waydroid_aio.build_features import APP_ID
-from waydroid_aio.engine.gamepad.gamepad_layout import TriggerAxes, artwork_for_device, button_labels_for, physical_button_code
 from waydroid_aio.engine.core.event_bus import Event, EventType, GamepadTrigger
+from waydroid_aio.engine.core.gamepad_right_stick import GamepadRightStick
 from waydroid_aio.engine.core.handler.event_handlers import (
     InputEvent,
     InputEventType,
 )
-from waydroid_aio.engine.core.gamepad_right_stick import GamepadRightStick
 from waydroid_aio.engine.core.key_system import KeyType
+from waydroid_aio.engine.gamepad.gamepad_layout import (
+    TriggerAxes,
+    artwork_for_device,
+    button_labels_for,
+    physical_button_code,
+)
 from waydroid_aio.engine.widgets.base.decorator_contracts import (
     EditableWidgetBehavior,
 )
-
 
 NINTENDO_SWAP = {"A": "B", "B": "A", "X": "Y", "Y": "X"}
 
@@ -118,13 +122,12 @@ class GamepadInput:
         names = set(self.BUTTONS.values())
         names.update(name for pair in self.AXES.values() for name in pair if name)
         self.keys = {
-            name: window.key_registry.register_key(
-                "Pad_" + name, -65536 - i, KeyType.SPECIAL
-            )
+            name: window.key_registry.register_key("Pad_" + name, -65536 - i, KeyType.SPECIAL)
             for i, name in enumerate(sorted(names))
         }
         gi.require_version("Manette", "0.2")
         from gi.repository import Manette
+
         self.monitor = Manette.Monitor.new()
         self.monitor.connect("device-connected", self._connect)
         self.monitor.connect("device-disconnected", self._disconnect)
@@ -137,7 +140,9 @@ class GamepadInput:
         window.connect("notify::is-active", self._focus_changed)
 
     def _settings_for(self, device):
-        instance = device.get_instance_identifier() if hasattr(device, "get_instance_identifier") else ""
+        instance = (
+            device.get_instance_identifier() if hasattr(device, "get_instance_identifier") else ""
+        )
         model = device.get_guid() if hasattr(device, "get_guid") else device.get_name()
         identity = (model + "\0" + (instance or "")).encode()
         base = f"/{APP_ID.replace('.', '/')}/gamepads/" + sha256(identity).hexdigest()
@@ -153,11 +158,16 @@ class GamepadInput:
         if device not in self.devices:
             mapping = (device.get_mapping() or "") if hasattr(device, "get_mapping") else ""
             pad = ConnectedGamepad(
-                device, self._settings_for(device), artwork_for_device(device, mapping),
-                mapped=bool(mapping), trigger_axes=TriggerAxes(mapping),
-                right_stick=GamepadRightStick(lambda: self.window.event_bus.emit(
-                    Event(EventType.GAMEPAD_STICK, self, (device, "right", 0.0, 0.0))
-                )),
+                device,
+                self._settings_for(device),
+                artwork_for_device(device, mapping),
+                mapped=bool(mapping),
+                trigger_axes=TriggerAxes(mapping),
+                right_stick=GamepadRightStick(
+                    lambda: self.window.event_bus.emit(
+                        Event(EventType.GAMEPAD_STICK, self, (device, "right", 0.0, 0.0))
+                    )
+                ),
             )
             pad.analog_triggers = pad.trigger_axes.available(device, pad.mapped)
             self.devices[device] = pad
@@ -197,7 +207,9 @@ class GamepadInput:
             self._keycap_pad.settings.disconnect(self._layout_handler)
         self._keycap_pad = pad
         if pad is not None:
-            self._layout_handler = pad.settings.connect("changed::nintendo-layout", self._update_keycaps)
+            self._layout_handler = pad.settings.connect(
+                "changed::nintendo-layout", self._update_keycaps
+            )
         self._update_keycaps()
 
     def _update_keycaps(self, *_):
@@ -232,8 +244,10 @@ class GamepadInput:
         window = self.window
         if window.current_mode == window.MAPPING_MODE and window.key_mapping_handler.ime_visible:
             return False
-        return window.profiles.kind == "gamepad" and window.is_active() and not (
-            hasattr(window, "get_visible_dialog") and window.get_visible_dialog()
+        return (
+            window.profiles.kind == "gamepad"
+            and window.is_active()
+            and not (hasattr(window, "get_visible_dialog") and window.get_visible_dialog())
         )
 
     def _button(self, device, event, pressed, mapped):
@@ -272,12 +286,15 @@ class GamepadInput:
     def _trigger(self, device, name, travel):
         pad = self.devices[device]
         if name in pad.wait_for_release:
-            if travel <= .005:
+            if travel <= 0.005:
                 pad.wait_for_release.remove(name)
             return
-        if (self.window.current_mode != self.window.MAPPING_MODE or not self._accept_input()
-                or not self.window.server.connected_event.is_set()):
-            if travel > .005:
+        if (
+            self.window.current_mode != self.window.MAPPING_MODE
+            or not self._accept_input()
+            or not self.window.server.connected_event.is_set()
+        ):
+            if travel > 0.005:
                 pad.wait_for_release.add(name)
             return
         if pad.travel.get(name, 0) == travel:
@@ -296,7 +313,7 @@ class GamepadInput:
         pad = self.devices.get(device)
         if pad:
             for name in tuple(pad.travel):
-                if pad.travel.pop(name) > .005:
+                if pad.travel.pop(name) > 0.005:
                     pad.wait_for_release.add(name)
                 self._emit_trigger(pad, name, None)
 
@@ -306,7 +323,7 @@ class GamepadInput:
             self._axis_buttons(device, code, value)
 
     def _axis_buttons(self, device, code, value, releases_only=False):
-        for name, strength in zip(self.AXES[code], (-value, value)):
+        for name, strength in zip(self.AXES[code], (-value, value), strict=False):
             if name and (not releases_only or (device, name) in self.held):
                 threshold = 0.35 if (device, name) in self.held else 0.55
                 self._transition(device, name, strength >= threshold)
@@ -324,9 +341,7 @@ class GamepadInput:
         vector[0 if code in (0, 3) else 1] = value
         if stick == "right" and self.devices[device].right_stick.update(*vector):
             return True
-        window.event_bus.emit(
-            Event(EventType.GAMEPAD_STICK, self, (device, stick, *vector))
-        )
+        window.event_bus.emit(Event(EventType.GAMEPAD_STICK, self, (device, stick, *vector)))
 
     def _release_sticks(self, device):
         for stick in ("left", "right"):
@@ -361,7 +376,10 @@ class GamepadInput:
         if self.window.current_mode == self.window.EDIT_MODE:
             focus = self.window.get_focus()
             if focus and hasattr(focus, "get_widget_behavior"):
-                if getattr(focus, "REQUIRES_ANALOG_TRIGGER", False) and name not in self.devices[device].analog_triggers:
+                if (
+                    getattr(focus, "REQUIRES_ANALOG_TRIGGER", False)
+                    and name not in self.devices[device].analog_triggers
+                ):
                     return
                 editor = focus.get_widget_behavior(EditableWidgetBehavior)
                 if editor:
@@ -373,18 +391,24 @@ class GamepadInput:
             if pressed:
                 previous_owner = route.owner if route else None
                 manager.handle_key_press(
-                    InputEvent(InputEventType.KEY_PRESS, key=key, source="gamepad", right_stick=route)
+                    InputEvent(
+                        InputEventType.KEY_PRESS, key=key, source="gamepad", right_stick=route
+                    )
                 )
                 if route and route.owner and route.owner is not previous_owner:
                     # A previously held virtual direction may own another touch.
                     # Release it after the key manager finishes dispatching this
                     # press, preserving directions that form the skill chord.
                     for direction in (*self.AXES[3], *self.AXES[4]):
-                        if (device, direction) in self.held and self.keys[direction] not in route.binding:
+                        if (device, direction) in self.held and self.keys[
+                            direction
+                        ] not in route.binding:
                             self._transition(device, direction, False)
             else:
                 manager.handle_key_release(
-                    InputEvent(InputEventType.KEY_RELEASE, key=key, source="gamepad", right_stick=route)
+                    InputEvent(
+                        InputEventType.KEY_RELEASE, key=key, source="gamepad", right_stick=route
+                    )
                 )
 
     def close(self):

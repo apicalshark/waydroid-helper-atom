@@ -92,11 +92,7 @@ class DropZoneOverlay(Gtk.Box):
         self.set_visible(False)
         if not isinstance(value, Gdk.FileList):
             return False
-        files = [
-            Path(gfile.get_path())
-            for gfile in value.get_files()
-            if gfile.get_path()
-        ]
+        files = [Path(gfile.get_path()) for gfile in value.get_files() if gfile.get_path()]
         packages = [p for p in files if is_supported_package(p)]
         if not packages:
             self._notify(_("Unsupported file type. Drop .apk, .apks, .apkm, or .xapk files."))

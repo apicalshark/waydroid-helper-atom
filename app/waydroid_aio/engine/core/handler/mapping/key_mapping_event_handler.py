@@ -4,7 +4,11 @@
 """
 
 from waydroid_aio.engine.core.handler.event_handlers import (
-    EventHandlerPriority, InputEvent, InputEventHandler, InputEventType)
+    EventHandlerPriority,
+    InputEvent,
+    InputEventHandler,
+    InputEventType,
+)
 
 from .key_mapping_manager import KeyMappingManager
 
@@ -85,9 +89,7 @@ class TextInputMappingHandler(KeyMappingEventHandler):
 
         # GTK keyvals can change while Shift is held; the hardware keycode
         # identifies both halves of the press independently of the symbol.
-        token = (
-            ("mouse", event.button) if event.button else ("key", event.keycode or event.key)
-        )
+        token = ("mouse", event.button) if event.button else ("key", event.keycode or event.key)
         if event.event_type in (InputEventType.KEY_RELEASE, InputEventType.MOUSE_RELEASE):
             self._pressed.pop(token, None)
             if token in self._until_release:

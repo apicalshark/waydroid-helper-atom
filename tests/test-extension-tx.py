@@ -38,7 +38,13 @@ def test_bridge_documents_run_ext_tx():
     assert "cmd_run_ext_tx" in text
     assert "--plan" in text
     # Existing subcommands must remain intact
-    for subcmd in ("ensure-instance", "ensure-instances", "stop-instance", "stop-all", "init-images"):
+    for subcmd in (
+        "ensure-instance",
+        "ensure-instances",
+        "stop-instance",
+        "stop-all",
+        "init-images",
+    ):
         assert f"{subcmd})" in text
 
 

@@ -11,7 +11,6 @@ from gi.repository import Gdk, Graphene, Gtk
 from waydroid_aio.core.host import adb_environment
 from waydroid_aio.core.log import logger
 
-
 # The ADB shell owns the temporary IME choice. EOF on its command pipe also
 # runs cleanup if the GTK process exits unexpectedly. Respect a newer choice
 # the user made in Android, and never write secure settings directly.
@@ -46,11 +45,21 @@ cat | content write --user "$user_id" --uri "$uri"
 async def _content_pipe(serial, user, package, command, uri):
     # Only an integer from ActivityManager and our locally generated hex token
     # enter this shell program. Editor content always travels through stdin.
-    script = (f"user_id={int(user)}\npackage={package}\nuri={uri}\n" + _COMMAND_SESSION
-              if command == "write" else f"content read --user {int(user)} --uri {uri}")
+    script = (
+        f"user_id={int(user)}\npackage={package}\nuri={uri}\n" + _COMMAND_SESSION
+        if command == "write"
+        else f"content read --user {int(user)} --uri {uri}"
+    )
     proc = await asyncio.create_subprocess_exec(
-        "adb", "-s", serial, "shell", "-T", script, stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        "adb",
+        "-s",
+        serial,
+        "shell",
+        "-T",
+        script,
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,
         env=adb_environment(),
     )
     try:
@@ -166,24 +175,37 @@ class HostIme:
         if editor:
             kind = editor["type"]
             purpose = Gtk.InputPurpose.FREE_FORM
-            category, variation = kind & 15, kind & 0xff0
+            category, variation = kind & 15, kind & 0xFF0
             if category == 1:
-                purpose = {0x10: Gtk.InputPurpose.URL, 0x20: Gtk.InputPurpose.EMAIL,
-                           0x80: Gtk.InputPurpose.PASSWORD, 0x90: Gtk.InputPurpose.PASSWORD,
-                           0xe0: Gtk.InputPurpose.PASSWORD}.get(variation, purpose)
+                purpose = {
+                    0x10: Gtk.InputPurpose.URL,
+                    0x20: Gtk.InputPurpose.EMAIL,
+                    0x80: Gtk.InputPurpose.PASSWORD,
+                    0x90: Gtk.InputPurpose.PASSWORD,
+                    0xE0: Gtk.InputPurpose.PASSWORD,
+                }.get(variation, purpose)
             elif category == 2:
                 purpose = Gtk.InputPurpose.PIN if variation == 0x10 else Gtk.InputPurpose.NUMBER
             elif category == 3:
                 purpose = Gtk.InputPurpose.PHONE
-            private = editor["private"] or purpose in (Gtk.InputPurpose.PASSWORD, Gtk.InputPurpose.PIN)
+            private = editor["private"] or purpose in (
+                Gtk.InputPurpose.PASSWORD,
+                Gtk.InputPurpose.PIN,
+            )
             self.context.props.input_purpose = purpose
-            self.context.props.input_hints = Gtk.InputHints.PRIVATE if private else Gtk.InputHints(0)
+            self.context.props.input_hints = (
+                Gtk.InputHints.PRIVATE if private else Gtk.InputHints(0)
+            )
         self.window._ime_changed(editor is not None)
         self.sync_focus()
 
     def sync_focus(self, *_):
-        active = bool(self.editor and self.window.is_active() and self.window.canvas.has_focus()
-                      and self.window.current_mode == self.window.MAPPING_MODE)
+        active = bool(
+            self.editor
+            and self.window.is_active()
+            and self.window.canvas.has_focus()
+            and self.window.current_mode == self.window.MAPPING_MODE
+        )
         if active == self.focused:
             return
         if active:

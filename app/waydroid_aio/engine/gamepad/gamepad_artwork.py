@@ -1,12 +1,12 @@
 """Animate input layers annotated from Steam's original SVG components."""
 
+import sys
+import xml.etree.ElementTree as ET
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import groupby
 from math import ceil, floor
-import sys
-import xml.etree.ElementTree as ET
 
 import cairo
 import gi
@@ -35,10 +35,8 @@ class ArtworkPalette:
 
     @staticmethod
     def _luminance(rgb):
-        linear = (
-            c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb
-        )
-        return sum(c * weight for c, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+        linear = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb)
+        return sum(c * weight for c, weight in zip(linear, (0.2126, 0.7152, 0.0722), strict=False))
 
     @staticmethod
     @lru_cache(maxsize=256)
@@ -71,16 +69,13 @@ class ArtworkPalette:
         for _ in range(14):
             amount = (low + high) / 2
             candidate = tuple(
-                c + (ink - c) * amount
-                for c, ink in zip(rgb, foreground_rgb, strict=False)
+                c + (ink - c) * amount for c, ink in zip(rgb, foreground_rgb, strict=False)
             )
             if contrast(candidate) >= 3:
                 high = amount
             else:
                 low = amount
-        adjusted = tuple(
-            c + (ink - c) * high for c, ink in zip(rgb, foreground_rgb, strict=False)
-        )
+        adjusted = tuple(c + (ink - c) * high for c, ink in zip(rgb, foreground_rgb, strict=False))
         return "rgb(%s)" % ",".join(f"{c * 255:.4f}" for c in adjusted)
 
     def source_color(self, value):
@@ -138,9 +133,7 @@ class ControllerArtwork:
         children = list(self.source)
         self.source[:] = [e for e in children if e.tag == f"{{{SVG}}}defs"]
         drawables = (e for e in children if e.tag != f"{{{SVG}}}defs")
-        for index, (inputs, shapes) in enumerate(
-            groupby(drawables, LayerInput.from_element)
-        ):
+        for index, (inputs, shapes) in enumerate(groupby(drawables, LayerInput.from_element)):
             group_id = f"input-layer-{index}"
             group = ET.SubElement(self.source, f"{{{SVG}}}g", id=group_id)
             group.extend(shapes)
@@ -150,9 +143,7 @@ class ControllerArtwork:
         viewport = self._viewport(0, 0, self.bounds[2], self.bounds[3])
         for element in self.source.iter():
             if element.get("data-touchpad"):
-                _, ink, _ = handle.get_geometry_for_layer(
-                    "#" + element.get("id"), viewport
-                )
+                _, ink, _ = handle.get_geometry_for_layer("#" + element.get("id"), viewport)
                 self.touchpad = (ink.x, ink.y, ink.width, ink.height)
                 break
 
@@ -256,9 +247,7 @@ class ControllerArtwork:
             )
             return Gsk.TextureNode.new(
                 texture,
-                Graphene.Rect().init(
-                    x / density, y / density, w / density, h / density
-                ),
+                Graphene.Rect().init(x / density, y / density, w / density, h / density),
             )
 
         nodes = []

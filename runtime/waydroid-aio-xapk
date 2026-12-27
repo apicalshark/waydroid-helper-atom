@@ -247,7 +247,9 @@ def _build_apk_install_cmd(adb_bin: str, serial: str, apk_files: Sequence[Path])
     return [adb_bin, "-s", serial, "install-multiple", "-r", *(str(p) for p in apk_files)]
 
 
-def _build_obb_commands(adb_bin: str, serial: str, obb_files: Sequence[tuple[Path, str]]) -> list[list[str]]:
+def _build_obb_commands(
+    adb_bin: str, serial: str, obb_files: Sequence[tuple[Path, str]]
+) -> list[list[str]]:
     cmds: list[list[str]] = []
     created_dirs: set[str] = set()
     for local_path, remote_path in obb_files:
@@ -273,7 +275,9 @@ def plan_install(
 
     ext = pkg.suffix.lower()
     if ext not in SUPPORTED_EXTENSIONS:
-        raise ValueError(f"Unsupported package extension '{ext}'. Supported: {', '.join(SUPPORTED_EXTENSIONS)}")
+        raise ValueError(
+            f"Unsupported package extension '{ext}'. Supported: {', '.join(SUPPORTED_EXTENSIONS)}"
+        )
 
     if ext == ".apk":
         cmd = _build_apk_install_cmd(adb_bin, serial, [pkg])
@@ -306,7 +310,9 @@ def plan_install(
 
     # .xapk handling
     manifest = parse_xapk_manifest(extract_dir)
-    package_name = manifest.get("package_name") if isinstance(manifest.get("package_name"), str) else None
+    package_name = (
+        manifest.get("package_name") if isinstance(manifest.get("package_name"), str) else None
+    )
 
     candidate_apks: list[Path] = []
     split_apks = manifest.get("split_apks")

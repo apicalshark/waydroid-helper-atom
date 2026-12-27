@@ -10,7 +10,6 @@ from dataclasses import replace
 from gettext import gettext as _
 
 import gi
-
 from gi.repository import Adw, GObject, Gtk, Pango
 
 from waydroid_aio.engine.emulator_location import Place, coordinate_pair
@@ -122,9 +121,7 @@ class VirtualLocationWindow(Adw.Window):
         else:
             view.set_content(self._build_coordinate_fallback())
 
-        footer = Gtk.Box(
-            spacing=8, margin_top=8, margin_bottom=8, margin_start=12, margin_end=12
-        )
+        footer = Gtk.Box(spacing=8, margin_top=8, margin_bottom=8, margin_start=12, margin_end=12)
         self.summary = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         footer.append(self.loading)
         footer.append(self.summary)
@@ -316,9 +313,7 @@ class VirtualLocationWindow(Adw.Window):
                 int(self.press[0]), int(self.press[1]), int(x), int(y)
             )
         ):
-            lat, lon = self.map.get_viewport().widget_coords_to_location(
-                self.map.get_map(), x, y
-            )
+            lat, lon = self.map.get_viewport().widget_coords_to_location(self.map.get_map(), x, y)
             self._select(Place("", lat, lon), center=False)
         self.press = None
 
@@ -337,7 +332,9 @@ class VirtualLocationWindow(Adw.Window):
         elif hasattr(self, "_lat_row") and hasattr(self, "_lon_row"):
             self._lat_row.set_text(f"{place.latitude:.6f}")
             self._lon_row.set_text(f"{place.longitude:.6f}")
-        for spin, number in zip((self.alt, self.speed, self.bearing), place.coordinates[2:]):
+        for spin, number in zip(
+            (self.alt, self.speed, self.bearing), place.coordinates[2:], strict=False
+        ):
             spin.set_value(number)
         self._sync()
 

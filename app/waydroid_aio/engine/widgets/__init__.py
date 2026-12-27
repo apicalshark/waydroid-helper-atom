@@ -4,6 +4,7 @@
 
 __all__ = ["BaseWidget", "Resizable", "WidgetDecorator", "Editable"]
 
+
 def __getattr__(name: str):
     """Lazily expose widget conveniences without importing the whole stack.
 

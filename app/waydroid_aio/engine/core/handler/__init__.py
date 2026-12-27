@@ -3,10 +3,15 @@
 """
 
 from .default import DefaultEventHandler
-from .event_handlers import (EventHandlerPriority, InputEvent,
-                             InputEventHandler, InputEventHandlerChain,
-                             InputEventSource, InputEventType,
-                             InputModifierState)
+from .event_handlers import (
+    EventHandlerPriority,
+    InputEvent,
+    InputEventHandler,
+    InputEventHandlerChain,
+    InputEventSource,
+    InputEventType,
+    InputModifierState,
+)
 from .mapping import KeyMappingEventHandler, KeyMappingManager, KeyMappingTarget
 
 __all__ = [

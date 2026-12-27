@@ -6,7 +6,6 @@ from enum import Enum
 from gettext import pgettext
 from typing import Protocol
 
-
 _ARROW_GLYPHS = {"Up": "↑", "Down": "↓", "Left": "←", "Right": "→"}
 
 
@@ -38,11 +37,9 @@ class Key:
 class KeySymbolResolver(Protocol):
     """Optional adapter for source-specific key symbol lookup."""
 
-    def name_from_code(self, code: int) -> str | None:
-        ...
+    def name_from_code(self, code: int) -> str | None: ...
 
-    def code_from_name(self, name: str) -> int | None:
-        ...
+    def code_from_name(self, name: str) -> int | None: ...
 
 
 STANDARD_KEY_SYMBOLS: dict[str, int] = {
@@ -139,9 +136,7 @@ class KeyRegistry:
         self.register_key("Mouse_Left", -1, KeyType.MOUSE)
         self.register_key("Mouse_Middle", -2, KeyType.MOUSE)
         self.register_key("Mouse_Right", -3, KeyType.MOUSE)
-        for code, name in enumerate(
-            ("Wheel_Up", "Wheel_Down", "Wheel_Left", "Wheel_Right"), 1
-        ):
+        for code, name in enumerate(("Wheel_Up", "Wheel_Down", "Wheel_Left", "Wheel_Right"), 1):
             self.register_key(name, -32768 - code, KeyType.MOUSE)
         self.register_key("Mouse_Back", -8, KeyType.MOUSE)
         self.register_key("Mouse_Forward", -9, KeyType.MOUSE)
@@ -255,9 +250,7 @@ class KeyRegistry:
 
         if key_created:
             # 将动态创建的按键添加到注册表中，避免重复创建
-            self.register_key(
-                key_created.name, key_created.keyval, key_created.key_type
-            )
+            self.register_key(key_created.name, key_created.keyval, key_created.key_type)
         return key_created
 
     def _resolve_code_from_name(self, name: str) -> int | None:
@@ -269,6 +262,7 @@ class KeyRegistry:
         if self._symbol_resolver is None:
             return None
         return self._symbol_resolver.name_from_code(code)
+
 
 @dataclass(frozen=True)
 class KeyCombination:
@@ -307,8 +301,10 @@ class KeyCombination:
     def _keycap_names(self, labels=None):
         wheel = pgettext("Mouse wheel keycap", "Wheel")
         names = {
-            "Wheel_Up": wheel + "↑", "Wheel_Down": wheel + "↓",
-            "Wheel_Left": wheel + "←", "Wheel_Right": wheel + "→",
+            "Wheel_Up": wheel + "↑",
+            "Wheel_Down": wheel + "↓",
+            "Wheel_Left": wheel + "←",
+            "Wheel_Right": wheel + "→",
         }
         for key in self.keys:
             if labels and key.name in labels:
@@ -348,9 +344,7 @@ class KeyCombination:
         return cls(keys)
 
     @classmethod
-    def from_keyvals(
-        cls, keyvals: list[int], registry: KeyRegistry
-    ) -> "KeyCombination":
+    def from_keyvals(cls, keyvals: list[int], registry: KeyRegistry) -> "KeyCombination":
         """从keyval列表创建按键组合"""
         keys: list[Key] = []
         for keyval in keyvals:

@@ -5,7 +5,12 @@ from gettext import gettext as _
 from gi.repository import Adw, Gtk
 
 from waydroid_aio.engine.gamepad.gamepad_diagram import GamepadDiagram
-from waydroid_aio.engine.gamepad.gamepad_layout import PreviewInputs, TriggerAxes, artwork_for_device, button_labels_for
+from waydroid_aio.engine.gamepad.gamepad_layout import (
+    PreviewInputs,
+    TriggerAxes,
+    artwork_for_device,
+    button_labels_for,
+)
 
 
 class GamepadPreview(Adw.PreferencesPage):
@@ -34,7 +39,9 @@ class GamepadPreview(Adw.PreferencesPage):
         self.meters = []
         self.analog_triggers = []
         available = TriggerAxes(self.mapping).available(device, bool(self.mapping))
-        for i, (trigger, stick) in enumerate(zip(trigger_names, (_("Left stick"), _("Right stick")))):
+        for i, (trigger, stick) in enumerate(
+            zip(trigger_names, (_("Left stick"), _("Right stick")), strict=False)
+        ):
             column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             columns.append(column)
             trigger_group = Adw.PreferencesGroup()
@@ -50,7 +57,11 @@ class GamepadPreview(Adw.PreferencesPage):
             column.append(stick_group)
             if ("LT", "RT")[i] in available:
                 self.analog_triggers.append(4 + i)
-            overlay.set_visible(4 + i in self.analog_triggers or device.has_input(1, 0x138 + i) or (("lefttrigger:" if i == 0 else "righttrigger:") in self.mapping))
+            overlay.set_visible(
+                4 + i in self.analog_triggers
+                or device.has_input(1, 0x138 + i)
+                or (("lefttrigger:" if i == 0 else "righttrigger:") in self.mapping)
+            )
             stick_group.set_visible(any(device.has_input(3, axis) for axis in ((0, 1), (3, 4))[i]))
 
         self.connect("map", self._listen)
@@ -124,6 +135,6 @@ class GamepadPreview(Adw.PreferencesPage):
             if self.trigger_labels[i].get_text() != str(value):
                 self.trigger_labels[i].set_text(str(value))
                 self.meters[i].set_fraction(value / 32767)
-            coords = f"{axes[2*i]}, {axes[2*i+1]}"
+            coords = f"{axes[2 * i]}, {axes[2 * i + 1]}"
             if self.stick_labels[i].get_text() != coords:
                 self.stick_labels[i].set_text(coords)

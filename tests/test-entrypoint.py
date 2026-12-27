@@ -42,14 +42,8 @@ def test_resolve_application_id_manager_and_emulator():
     from waydroid_aio.entrypoint import resolve_application_id
 
     assert resolve_application_id(None, 0) == "io.github.waydroid_aio.Desktop"
-    assert (
-        resolve_application_id("inst-1", 1)
-        == "io.github.waydroid_aio.Desktop.Emulator.slot1"
-    )
-    assert (
-        resolve_application_id("default", 0)
-        == "io.github.waydroid_aio.Desktop.Emulator.slot0"
-    )
+    assert resolve_application_id("inst-1", 1) == "io.github.waydroid_aio.Desktop.Emulator.slot1"
+    assert resolve_application_id("default", 0) == "io.github.waydroid_aio.Desktop.Emulator.slot0"
 
 
 def test_configure_gi_typelib_path_prepends_existing_dirs(tmp_path: Path, monkeypatch):

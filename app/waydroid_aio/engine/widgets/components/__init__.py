@@ -13,13 +13,13 @@ from .single_click import SingleClick
 from .skill_casting import SkillCasting
 
 __all__ = [
-    'Aim',
-    'Fire', 
-    'SingleClick',
-    'DirectionalPad',
-    'Macro',
-    'RightClickToWalk',
-    'SkillCasting',
-    'CancelCasting',
-    'RepeatedClick',
-] 
+    "Aim",
+    "Fire",
+    "SingleClick",
+    "DirectionalPad",
+    "Macro",
+    "RightClickToWalk",
+    "SkillCasting",
+    "CancelCasting",
+    "RepeatedClick",
+]

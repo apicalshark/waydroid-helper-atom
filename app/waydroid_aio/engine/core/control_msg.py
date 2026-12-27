@@ -2,14 +2,19 @@
 """
 控制消息模块
 """
+
 import struct
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import IntEnum
 
-from waydroid_aio.engine.android import (AKeyCode, AKeyEventAction,
-                                                AMetaState, AMotionEventAction,
-                                                AMotionEventButtons)
+from waydroid_aio.engine.android import (
+    AKeyCode,
+    AKeyEventAction,
+    AMetaState,
+    AMotionEventAction,
+    AMotionEventButtons,
+)
 
 
 def scale_coordinates(
@@ -60,11 +65,13 @@ class ControlMsgType(IntEnum):
     START_APP = 16
     RESET_VIDEO = 17
 
+
 def to_fixed_point_u16(f_val: float) -> int:
     """优化版本：将浮点数转换为 Q16 格式的定点数，移除分支预测"""
     # 使用 max/min 进行 clamp，比 if 语句更高效
     clamped = max(0.0, min(1.0, f_val))
     return int(clamped * 0xFFFF)
+
 
 def to_fixed_point_i16(f: float) -> int:
     """优化版本：移除断言以提高性能，假设输入已经验证"""
@@ -72,6 +79,7 @@ def to_fixed_point_i16(f: float) -> int:
     i = int(f * 0x8000)  # 32768 = 2^15
     # 处理边界情况，避免溢出
     return min(0x7FFF, max(-0x8000, i))
+
 
 @dataclass
 class ControlMsg(ABC):
@@ -90,7 +98,7 @@ class InjectKeycodeMsg(ControlMsg):
     action: AKeyEventAction
     keycode: AKeyCode
     repeat: int
-    metastate: AMetaState|int
+    metastate: AMetaState | int
 
     @property
     def msg_type(self) -> ControlMsgType:
@@ -118,7 +126,7 @@ class InjectTextMsg(ControlMsg):
 
     def pack(self) -> bytes:
         """优化版本：移除异常处理，使用更高效的字节拼接"""
-        text_bytes = self.text.encode('utf-8')
+        text_bytes = self.text.encode("utf-8")
         return struct.pack(">BI", self.msg_type, len(text_bytes)) + text_bytes
 
 
@@ -126,7 +134,7 @@ class InjectTextMsg(ControlMsg):
 class InjectTouchEventMsg(ControlMsg):
     action: AMotionEventAction
     pointer_id: int
-    position: tuple[int, int, int, int] # x, y, screen_width, screen_height
+    position: tuple[int, int, int, int]  # x, y, screen_width, screen_height
     device_resolution: tuple[int, int]
     pressure: float
     action_button: AMotionEventButtons | int
@@ -135,7 +143,7 @@ class InjectTouchEventMsg(ControlMsg):
     @property
     def msg_type(self) -> ControlMsgType:
         return ControlMsgType.INJECT_TOUCH_EVENT
-        
+
     def pack(self) -> bytes:
         """优化版本：使用共享的坐标缩放函数和预计算的压力值"""
         client_x, client_y, client_w, client_h = self.position
@@ -167,7 +175,7 @@ class InjectTouchEventMsg(ControlMsg):
 
 @dataclass
 class InjectScrollEventMsg(ControlMsg):
-    position: tuple[int, int, int, int] # x, y, screen_width, screen_height
+    position: tuple[int, int, int, int]  # x, y, screen_width, screen_height
     device_resolution: tuple[int, int]
     hscroll: float
     vscroll: float

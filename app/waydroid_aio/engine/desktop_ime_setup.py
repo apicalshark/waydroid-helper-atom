@@ -4,9 +4,8 @@ import asyncio
 import os
 from gettext import gettext as _
 
-from waydroid_aio.engine.emulator_display import device_command
 from waydroid_aio.core.log import logger
-
+from waydroid_aio.engine.emulator_display import device_command
 
 EXTENSION = "waydroid-desktop-ime"
 PACKAGE = "org.waydroid.helper.desktopime"
@@ -107,7 +106,9 @@ class DesktopImeSetup:
         except Exception as error:
             logger.warning("Desktop IME setup on %s failed: %s", self.serial, error)
             detail = str(error) or _("Android did not respond.")
-            self.window.show_notification(_("Could not enable the desktop input method: %s") % detail)
+            self.window.show_notification(
+                _("Could not enable the desktop input method: %s") % detail
+            )
 
     async def _watch(self, user, package, ready):
         delay = 1
@@ -128,9 +129,15 @@ class DesktopImeSetup:
                     else:
                         self.window.show_notification(message)
                     return
-                if ready.done() and package == PACKAGE and not await self.window.extension_repository.is_installed(EXTENSION):
+                if (
+                    ready.done()
+                    and package == PACKAGE
+                    and not await self.window.extension_repository.is_installed(EXTENSION)
+                ):
                     return
-                await self.bridge.serve(self.serial, user, package, connected, legacy=package == LEGACY_PACKAGE)
+                await self.bridge.serve(
+                    self.serial, user, package, connected, legacy=package == LEGACY_PACKAGE
+                )
             except Exception as error:
                 if not ready.done():
                     ready.set_exception(error)

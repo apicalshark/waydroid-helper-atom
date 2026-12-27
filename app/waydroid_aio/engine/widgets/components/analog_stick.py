@@ -2,7 +2,8 @@
 
 import math
 import time
-from gettext import gettext as _, pgettext
+from gettext import gettext as _
+from gettext import pgettext
 
 from gi.repository import GLib
 
@@ -42,9 +43,7 @@ class AnalogStick(TouchControl):
     LOOK_MIN_SIZE = 80
     ANCHOR_CENTER_SNAP_PX = 4.0
     WIDGET_NAME = _("Left stick")
-    PLACED_HINT = _(
-        "Place the left stick over the game's movement wheel and resize it to fit"
-    )
+    PLACED_HINT = _("Place the left stick over the game's movement wheel and resize it to fit")
     WIDGET_DESCRIPTION = _(
         "Place on a movement wheel or camera area and choose the physical stick."
     )
@@ -69,12 +68,8 @@ class AnalogStick(TouchControl):
                 option_labels={"move": _("Movement wheel"), "look": _("Camera pan")},
             )
         )
-        self.add_config_item(
-            create_slider_config("deadzone", _("Dead zone (%)"), 12, 0, 75)
-        )
-        self.add_config_item(
-            create_slider_config("speed", _("Camera speed (%)"), 100, 10, 400)
-        )
+        self.add_config_item(create_slider_config("deadzone", _("Dead zone (%)"), 12, 0, 75))
+        self.add_config_item(create_slider_config("speed", _("Camera speed (%)"), 100, 10, 400))
         self.add_config_item(
             create_switch_config("recenter", _("Resume panning at the edge"), True)
         )
@@ -137,9 +132,7 @@ class AnalogStick(TouchControl):
         self.add_config_change_callback("reset_delay_ms", self._on_pan_config_changed)
         self.add_config_change_callback("anchor_x", lambda *_: self.queue_draw())
         self.add_config_change_callback("anchor_y", lambda *_: self.queue_draw())
-        self.config_manager.connect(
-            "confirmed", lambda *_: self._sync_pan_config()
-        )
+        self.config_manager.connect("confirmed", lambda *_: self._sync_pan_config())
         self._sync_pan_config()
         self.event_bus.subscribe(EventType.GAMEPAD_STICK, self._axis, subscriber=self)
         self.event_bus.subscribe(
@@ -168,9 +161,7 @@ class AnalogStick(TouchControl):
         except (TypeError, ValueError):
             self._pan_session.set_reset_delay_ms(0.0)
         self.min_width, self.min_height = (
-            (self.LOOK_MIN_SIZE, self.LOOK_MIN_SIZE)
-            if look
-            else (self.MIN_WIDTH, self.MIN_HEIGHT)
+            (self.LOOK_MIN_SIZE, self.LOOK_MIN_SIZE) if look else (self.MIN_WIDTH, self.MIN_HEIGHT)
         )
         self.config_manager.set_sensitive("reset_delay_ms", look and recenter)
 
@@ -234,9 +225,7 @@ class AnalogStick(TouchControl):
         ax, ay = self._anchor_local_coords_for_size(width, height)
         if math.hypot(x - ax, y - ay) <= self._radius(width, height):
             return True
-        return self.is_point_in_delete_button(x, y) or self.is_point_in_settings_button(
-            x, y
-        )
+        return self.is_point_in_delete_button(x, y) or self.is_point_in_settings_button(x, y)
 
     def _set_anchor_local_coords(self, local_x, local_y, *, snap_center=False):
         if self.width <= 0 or self.height <= 0:
@@ -285,9 +274,7 @@ class AnalogStick(TouchControl):
     def hit_test_sub_handle(self, x, y):
         if self.mapping_mode or not self._is_look_mode():
             return None
-        if self.is_point_in_delete_button(x, y) or self.is_point_in_settings_button(
-            x, y
-        ):
+        if self.is_point_in_delete_button(x, y) or self.is_point_in_settings_button(x, y):
             return None
         ax, ay = self._anchor_local_coords_for_size(self.width, self.height)
         if math.hypot(x - ax, y - ay) <= self._radius(self.width, self.height):
@@ -304,9 +291,7 @@ class AnalogStick(TouchControl):
         if not self._is_look_mode():
             return
         ox, oy = self._anchor_drag_offset
-        self._set_anchor_local_coords(
-            local_x + ox, local_y + oy, snap_center=True
-        )
+        self._set_anchor_local_coords(local_x + ox, local_y + oy, snap_center=True)
 
     def finish_sub_handle_drag(self):
         self._anchor_drag_offset = (0.0, 0.0)
@@ -336,9 +321,7 @@ class AnalogStick(TouchControl):
     def get_settings_button_bounds(self):
         if not self._is_look_mode():
             return super().get_settings_button_bounds()
-        return self._look_button_bounds(
-            math.pi / 4, self._radius(self.width, self.height)
-        )
+        return self._look_button_bounds(math.pi / 4, self._radius(self.width, self.height))
 
     def draw_widget_content(self, cr, width, height):
         movement = not self._is_look_mode()
@@ -404,9 +387,7 @@ class AnalogStick(TouchControl):
         host_w, host_h = self.screen_geometry.get_host_resolution()
         if host_w <= 0 or host_h <= 0:
             return None
-        dev_w, dev_h = self.screen_geometry.get_device_resolution_for_client(
-            host_w, host_h
-        )
+        dev_w, dev_h = self.screen_geometry.get_device_resolution_for_client(host_w, host_h)
         geometry = ((host_w, host_h), (dev_w, dev_h))
         if self._last_geometry is not None and self._last_geometry != geometry:
             self._cancel_pan_followup()
@@ -578,8 +559,6 @@ class AnalogStick(TouchControl):
 
 class RightStick(AnalogStick):
     WIDGET_NAME = _("Right stick")
-    PLACED_HINT = _(
-        "Place the right stick where you swipe to turn the camera"
-    )
+    PLACED_HINT = _("Place the right stick where you swipe to turn the camera")
     DEFAULT_STICK = "right"
     DEFAULT_ACTION = "look"

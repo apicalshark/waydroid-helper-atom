@@ -4,9 +4,11 @@ import asyncio
 import math
 import time
 from enum import Enum
-from gettext import gettext as _, pgettext
+from gettext import gettext as _
+from gettext import pgettext
 from typing import TYPE_CHECKING, Any, cast
 
+from waydroid_aio.core.log import logger
 from waydroid_aio.engine.android.input import (
     AMotionEventAction,
     AMotionEventButtons,
@@ -18,9 +20,9 @@ from waydroid_aio.engine.core import (
     KeyCombination,
 )
 from waydroid_aio.engine.core.camera_pan import (
+    DEFAULT_BATCH_INTERVAL_S,
     CameraPanSession,
     CameraPanState,
-    DEFAULT_BATCH_INTERVAL_S,
     PanBounds,
 )
 from waydroid_aio.engine.core.control_msg import InjectTouchEventMsg
@@ -36,7 +38,6 @@ from waydroid_aio.engine.widgets.decorators import (
     Resizable,
     ResizableDecorator,
 )
-from waydroid_aio.core.log import logger
 
 if TYPE_CHECKING:
     from gi.repository import Gtk
@@ -137,9 +138,7 @@ class Aim(BaseWidget):
         self.event_bus.subscribe(
             EventType.ENTER_STARING, self._handle_enter_staring, subscriber=self
         )
-        self.event_bus.subscribe(
-            EventType.EXIT_STARING, self._handle_exit_staring, subscriber=self
-        )
+        self.event_bus.subscribe(EventType.EXIT_STARING, self._handle_exit_staring, subscriber=self)
         self.event_bus.subscribe(
             EventType.AIM_SUSPEND_REQUEST,
             self._handle_aim_suspend_request,
@@ -165,9 +164,7 @@ class Aim(BaseWidget):
             min_value=1,
             max_value=100,
             step=1,
-            description=pgettext(
-                "Controller Widgets", "Adjusts the sensitivity of aim movement"
-            ),
+            description=pgettext("Controller Widgets", "Adjusts the sensitivity of aim movement"),
         )
         reset_delay_config = create_slider_config(
             key="reset_delay_ms",
@@ -223,18 +220,14 @@ class Aim(BaseWidget):
         )
 
         self.add_config_item(sensitivity_config)
-        self.add_config_item(
-            create_switch_config("hold_to_look", _("Hold to look around"), False)
-        )
+        self.add_config_item(create_switch_config("hold_to_look", _("Hold to look around"), False))
         self.add_config_item(reset_delay_config)
         self.add_config_item(auto_release_config)
         self.add_config_item(idle_release_delay_config)
         self.add_config_item(anchor_x_config)
         self.add_config_item(anchor_y_config)
 
-        self.add_config_change_callback(
-            "reset_delay_ms", self._on_reset_delay_changed
-        )
+        self.add_config_change_callback("reset_delay_ms", self._on_reset_delay_changed)
         self.add_config_change_callback(
             "auto_release_on_idle", self._on_idle_release_config_changed
         )
@@ -243,9 +236,7 @@ class Aim(BaseWidget):
         )
         self.add_config_change_callback("anchor_x", self._on_anchor_changed)
         self.add_config_change_callback("anchor_y", self._on_anchor_changed)
-        self.config_manager.connect(
-            "confirmed", lambda *_: self._sync_idle_release_config()
-        )
+        self.config_manager.connect("confirmed", lambda *_: self._sync_idle_release_config())
         self._sync_idle_release_config()
 
     def _on_reset_delay_changed(self, key: str, value: float, restoring: bool) -> None:
@@ -266,9 +257,7 @@ class Aim(BaseWidget):
         ):
             self._schedule_idle_release()
 
-    def _on_idle_release_config_changed(
-        self, key: str, value: Any, restoring: bool
-    ) -> None:
+    def _on_idle_release_config_changed(self, key: str, value: Any, restoring: bool) -> None:
         self._sync_idle_release_config()
 
     def _on_anchor_changed(self, key: str, value: float, restoring: bool) -> None:
@@ -287,9 +276,7 @@ class Aim(BaseWidget):
             ry = 0.5
         return max(0.0, min(1.0, rx)), max(0.0, min(1.0, ry))
 
-    def _anchor_local_coords_for_size(
-        self, width: float, height: float
-    ) -> tuple[float, float]:
+    def _anchor_local_coords_for_size(self, width: float, height: float) -> tuple[float, float]:
         rx, ry = self._anchor_ratios()
         margin_x = min(float(self.CIRCLE_RADIUS), width / 2.0)
         margin_y = min(float(self.CIRCLE_RADIUS), height / 2.0)
@@ -305,9 +292,7 @@ class Aim(BaseWidget):
     def anchor_local_y(self) -> float:
         return self._anchor_local_coords_for_size(self.width, self.height)[1]
 
-    def get_resize_handle_anchor(
-        self, width: float, height: float
-    ) -> tuple[float, float]:
+    def get_resize_handle_anchor(self, width: float, height: float) -> tuple[float, float]:
         """Align resize handles with the crosshair arms anchored at the circle."""
         return self._anchor_local_coords_for_size(width, height)
 
@@ -322,9 +307,7 @@ class Aim(BaseWidget):
         ax, ay = self._anchor_local_coords_for_size(width, height)
         if math.hypot(x - ax, y - ay) <= self.CIRCLE_RADIUS:
             return True
-        return self.is_point_in_delete_button(x, y) or self.is_point_in_settings_button(
-            x, y
-        )
+        return self.is_point_in_delete_button(x, y) or self.is_point_in_settings_button(x, y)
 
     def _set_anchor_local_coords(
         self, local_x: float, local_y: float, *, snap_center: bool = False
@@ -377,9 +360,7 @@ class Aim(BaseWidget):
         """Return 'anchor' when pointer hits the start-point disc inside the box."""
         if self.mapping_mode:
             return None
-        if self.is_point_in_delete_button(x, y) or self.is_point_in_settings_button(
-            x, y
-        ):
+        if self.is_point_in_delete_button(x, y) or self.is_point_in_settings_button(x, y):
             return None
         ax, ay = self._anchor_local_coords_for_size(self.width, self.height)
         if math.hypot(x - ax, y - ay) <= self.CIRCLE_RADIUS:
@@ -394,9 +375,7 @@ class Aim(BaseWidget):
 
     def handle_sub_handle_motion(self, local_x: float, local_y: float) -> None:
         ox, oy = self._anchor_drag_offset
-        self._set_anchor_local_coords(
-            local_x + ox, local_y + oy, snap_center=True
-        )
+        self._set_anchor_local_coords(local_x + ox, local_y + oy, snap_center=True)
 
     def finish_sub_handle_drag(self) -> None:
         self._anchor_drag_offset = (0.0, 0.0)
@@ -531,10 +510,7 @@ class Aim(BaseWidget):
 
     def _schedule_idle_release(self) -> None:
         self._cancel_idle_timer()
-        if (
-            self._state != AimState.AIMING
-            or self._pan_session.state != CameraPanState.CONTACT
-        ):
+        if self._state != AimState.AIMING or self._pan_session.state != CameraPanState.CONTACT:
             return
         delay_s = self._idle_release_delay_s()
         if delay_s is None:
@@ -578,9 +554,7 @@ class Aim(BaseWidget):
         host_w, host_h = self.screen_geometry.get_host_resolution()
         if host_w <= 0 or host_h <= 0:
             return None
-        dev_w, dev_h = self.screen_geometry.get_device_resolution_for_client(
-            host_w, host_h
-        )
+        dev_w, dev_h = self.screen_geometry.get_device_resolution_for_client(host_w, host_h)
         geometry = ((host_w, host_h), (dev_w, dev_h))
         if self._last_geometry is not None and self._last_geometry != geometry:
             self._cancel_timers()
@@ -832,9 +806,7 @@ class Aim(BaseWidget):
             self._pan_session.suspend()
 
             next_owner = request.get("owner")
-            if next_owner is None or not self.pointer_input_ownership.transfer(
-                self, next_owner
-            ):
+            if next_owner is None or not self.pointer_input_ownership.transfer(self, next_owner):
                 await self._set_state(AimState.AIMING)
                 self._pan_session.resume()
                 self._complete_aim_control_request(request, False)
@@ -879,9 +851,7 @@ class Aim(BaseWidget):
             ):
                 self._pan_session.stop(send_up=False)
                 await self._set_state(AimState.IDLE)
-                self.event_bus.emit(
-                    Event(type=EventType.AIM_RELEASED, source=self, data=None)
-                )
+                self.event_bus.emit(Event(type=EventType.AIM_RELEASED, source=self, data=None))
                 self._complete_aim_control_request(request, False)
                 return
 
@@ -891,9 +861,7 @@ class Aim(BaseWidget):
                 self.pointer_input_ownership.release(self)
                 self._set_root_cursor("default")
                 await self._set_state(AimState.IDLE)
-                self.event_bus.emit(
-                    Event(type=EventType.AIM_RELEASED, source=self, data=None)
-                )
+                self.event_bus.emit(Event(type=EventType.AIM_RELEASED, source=self, data=None))
                 self._complete_aim_control_request(request, False)
                 return
 
@@ -902,11 +870,11 @@ class Aim(BaseWidget):
             self._pan_session.resume()
             self.platform = pointer_platform
             self.platform.set_relative_pointer_callback(self.on_relative_pointer_motion)
-            self.platform.set_pointer_unlocked_callback(
-                self._on_platform_pointer_unlocked
-            )
+            self.platform.set_pointer_unlocked_callback(self._on_platform_pointer_unlocked)
             self._set_root_cursor("none")
-            logger.debug("Aim resumed the existing pointer session from %s", type(previous_owner).__name__)
+            logger.debug(
+                "Aim resumed the existing pointer session from %s", type(previous_owner).__name__
+            )
 
             self._complete_aim_control_request(request, True)
 
@@ -1022,9 +990,7 @@ class Aim(BaseWidget):
     def get_delete_button_bounds(self) -> tuple[int, int, int, int]:
         """获取删除按钮的边界 (x, y, w, h) - 定位在落点圆右上角边缘"""
         size = 16
-        center_x, center_y = self._anchor_local_coords_for_size(
-            self.width, self.height
-        )
+        center_x, center_y = self._anchor_local_coords_for_size(self.width, self.height)
         angle = -math.pi / 4
         button_center_x = center_x + self.CIRCLE_RADIUS * math.cos(angle)
         button_center_y = center_y + self.CIRCLE_RADIUS * math.sin(angle)
@@ -1034,9 +1000,7 @@ class Aim(BaseWidget):
 
     def get_settings_button_bounds(self) -> tuple[int, int, int, int]:
         size = 16
-        center_x, center_y = self._anchor_local_coords_for_size(
-            self.width, self.height
-        )
+        center_x, center_y = self._anchor_local_coords_for_size(self.width, self.height)
         angle = math.pi / 4
         button_center_x = center_x + self.CIRCLE_RADIUS * math.cos(angle)
         button_center_y = center_y + self.CIRCLE_RADIUS * math.sin(angle)
@@ -1046,9 +1010,7 @@ class Aim(BaseWidget):
 
     def get_editable_regions(self) -> list["EditableRegion"]:
         """获取可编辑区域列表 - 落点处 50*50 圆形区域为可编辑区域"""
-        center_x, center_y = self._anchor_local_coords_for_size(
-            self.width, self.height
-        )
+        center_x, center_y = self._anchor_local_coords_for_size(self.width, self.height)
         circle_left = center_x - self.CIRCLE_RADIUS
         circle_top = center_y - self.CIRCLE_RADIUS
 
@@ -1063,9 +1025,7 @@ class Aim(BaseWidget):
                     self.CIRCLE_SIZE,
                 ),
                 "get_keys": lambda: self.final_keys.copy(),
-                "set_keys": lambda keys: setattr(
-                    self, "final_keys", set(keys) if keys else set()
-                ),
+                "set_keys": lambda keys: setattr(self, "final_keys", set(keys) if keys else set()),
             }
         ]
 

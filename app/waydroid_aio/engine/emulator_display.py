@@ -37,9 +37,7 @@ def load_display_mode(settings, key):
 
 
 def store_display_mode(settings, key, mode):
-    return settings.set_value(
-        key, GLib.Variant("(iii)", (mode.width, mode.height, mode.dpi))
-    )
+    return settings.set_value(key, GLib.Variant("(iii)", (mode.width, mode.height, mode.dpi)))
 
 
 def startup_display_mode(settings):
@@ -90,18 +88,16 @@ NATIVE_SIZE_PROPERTIES = ("persist.waydroid.width", "persist.waydroid.height")
 
 
 async def read_native_size(properties: PropertyManager):
-    return tuple(
-        await asyncio.gather(*(properties.get(name) for name in NATIVE_SIZE_PROPERTIES))
-    )
+    return tuple(await asyncio.gather(*(properties.get(name) for name in NATIVE_SIZE_PROPERTIES)))
 
 
 async def clear_conflicting_native_size(properties: PropertyManager, previous, desired):
     """Remove fixed dimensions that prevent HWC from using the Wayland output."""
-    if all(not old or old == str(size) for old, size in zip(previous, desired)):
+    if all(not old or old == str(size) for old, size in zip(previous, desired, strict=False)):
         return False
     changed = []
     try:
-        for name, old in zip(NATIVE_SIZE_PROPERTIES, previous):
+        for name, old in zip(NATIVE_SIZE_PROPERTIES, previous, strict=False):
             if old:
                 changed.append((name, old))
                 await properties.set(name, "")
@@ -224,7 +220,7 @@ class DisplaySettingsPage(Adw.Bin):
 
     def _sync_fields(self, mode):
         custom = self.combo.get_selected() == self.custom_index
-        for field, value in zip(self.fields, (mode.width, mode.height, mode.dpi)):
+        for field, value in zip(self.fields, (mode.width, mode.height, mode.dpi), strict=False):
             row = (
                 field
                 if isinstance(field, Adw.PreferencesRow)
@@ -269,9 +265,7 @@ class DisplaySettingsPage(Adw.Bin):
 
     def _needs_restart(self):
         return (
-            self.connected
-            and self.saved_mode is not None
-            and self.saved_mode != self.active_mode
+            self.connected and self.saved_mode is not None and self.saved_mode != self.active_mode
         )
 
     def _update_banner(self):
@@ -280,9 +274,7 @@ class DisplaySettingsPage(Adw.Bin):
             self.banner.set_title(_("Could not save display settings."))
             self.banner.set_button_label(_("Retry"))
         elif needs_restart:
-            self.banner.set_title(
-                _("Restart Android to apply the new resolution and DPI.")
-            )
+            self.banner.set_title(_("Restart Android to apply the new resolution and DPI."))
             self.banner.set_button_label(_("Restart Now"))
         self.banner.set_revealed(self._save_failed or needs_restart)
 

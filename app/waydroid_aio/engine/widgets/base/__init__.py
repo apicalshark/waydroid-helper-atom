@@ -4,6 +4,7 @@
 
 __all__ = ["BaseWidget"]
 
+
 def __getattr__(name: str):
     """Expose BaseWidget lazily so helper modules can be imported alone."""
     if name == "BaseWidget":

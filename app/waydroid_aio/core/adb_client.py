@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 import shlex
+from collections.abc import Callable
 
 from .host import adb_environment, system_command
 from .log import logger

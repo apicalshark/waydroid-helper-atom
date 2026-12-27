@@ -2,8 +2,8 @@
 
 from gettext import gettext as _
 
-from waydroid_aio.engine.core.key_system import KeyCombination, bound_trigger
 from waydroid_aio.engine.core.event_bus import EventType
+from waydroid_aio.engine.core.key_system import KeyCombination, bound_trigger
 from waydroid_aio.engine.widgets.base.placed_path import PlacedPath
 from waydroid_aio.engine.widgets.base.touch_control import TouchControl
 from waydroid_aio.engine.widgets.decorators import Editable
@@ -13,9 +13,7 @@ from waydroid_aio.engine.widgets.decorators import Editable
 class TriggerPath(PlacedPath, TouchControl):
     EMBEDDED_ONLY = True
     REQUIRES_ANALOG_TRIGGER = True
-    PLACED_HINT = _(
-        "Squeeze the trigger you want to bind to this path"
-    )
+    PLACED_HINT = _("Squeeze the trigger you want to bind to this path")
 
     DEFAULT_TRIGGER = "Pad_RT"
 
@@ -26,7 +24,9 @@ class TriggerPath(PlacedPath, TouchControl):
 
     def __init__(self, *args, default_keys=None, **kwargs):
         if default_keys is None:
-            combo = KeyCombination.from_names([self.DEFAULT_TRIGGER], kwargs["runtime_context"].key_registry)
+            combo = KeyCombination.from_names(
+                [self.DEFAULT_TRIGGER], kwargs["runtime_context"].key_registry
+            )
             default_keys = [combo] if combo else []
         super().__init__(*args, default_keys=default_keys, **kwargs)
         if self.final_keys and not self.text:
@@ -36,7 +36,11 @@ class TriggerPath(PlacedPath, TouchControl):
 
     def _axis(self, event):
         sample = event.data
-        if not self.mapping_mode or not sample.analog or sample.name != bound_trigger(self.final_keys):
+        if (
+            not self.mapping_mode
+            or not sample.analog
+            or sample.name != bound_trigger(self.final_keys)
+        ):
             return
         if self.device is not None and self.device != sample.device:
             return

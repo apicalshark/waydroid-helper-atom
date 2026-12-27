@@ -119,9 +119,7 @@ def _urllib_download_file(
             f"SHA-256 mismatch for {label}: expected {sha256}, got {sha_hasher.hexdigest()}"
         )
     if md5_hasher and md5 and md5_hasher.hexdigest().lower() != md5.strip().lower():
-        raise ValueError(
-            f"MD5 mismatch for {label}: expected {md5}, got {md5_hasher.hexdigest()}"
-        )
+        raise ValueError(f"MD5 mismatch for {label}: expected {md5}, got {md5_hasher.hexdigest()}")
 
 
 class ExtensionDownloader:
@@ -200,7 +198,11 @@ class ExtensionDownloader:
 
                     if downloaded == 0:
                         raise ValueError(f"Downloaded file is empty: {url}")
-                    if sha_hasher and sha256 and sha_hasher.hexdigest().lower() != sha256.strip().lower():
+                    if (
+                        sha_hasher
+                        and sha256
+                        and sha_hasher.hexdigest().lower() != sha256.strip().lower()
+                    ):
                         raise ValueError(
                             f"SHA-256 mismatch for {label}: "
                             f"expected {sha256}, got {sha_hasher.hexdigest()}"

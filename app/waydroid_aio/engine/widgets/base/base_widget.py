@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from gettext import gettext as _
-from typing import TYPE_CHECKING, Any, Callable, TypeVar, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Callable, TypedDict, TypeVar, cast
 
 import gi
 
@@ -22,15 +22,15 @@ from gi.repository import Gdk, GObject, Gtk
 from waydroid_aio.engine.core import Event, EventType, KeyCombination
 from waydroid_aio.engine.core.utils import is_point_in_rect
 from waydroid_aio.engine.widgets.base import control_art as art
-from waydroid_aio.engine.widgets.base.edit_controls import (
-    EditControls,
-)
-from waydroid_aio.engine.widgets.base.edit_interaction import EditControlInteraction
 from waydroid_aio.engine.widgets.base.decorator_contracts import (
     EditableWidgetBehavior,
     ResizableWidgetBehavior,
     WidgetDecoratorBehavior,
 )
+from waydroid_aio.engine.widgets.base.edit_controls import (
+    EditControls,
+)
+from waydroid_aio.engine.widgets.base.edit_interaction import EditControlInteraction
 from waydroid_aio.engine.widgets.base.mode_layout import WidgetModeLayout
 from waydroid_aio.engine.widgets.config import (
     ConfigManager,
@@ -40,6 +40,7 @@ from waydroid_aio.engine.widgets.config import (
 
 if TYPE_CHECKING:
     from cairo import Context, Surface
+
     from waydroid_aio.engine.core.handler import InputEvent
     from waydroid_aio.engine.widgets.config import ConfigItem
 from cairo import FontSlant, FontWeight
@@ -90,34 +91,34 @@ class BaseWidget(Gtk.DrawingArea):
 
     def __init__(
         self,
-        x:int=0,
-        y:int=0,
-        width:int=150,
-        height:int=100,
-        title:str="Component",
-        text:str="",
-        default_keys:set[KeyCombination]|None=None,
-        min_width:int=100,
-        min_height:int=100,
+        x: int = 0,
+        y: int = 0,
+        width: int = 150,
+        height: int = 100,
+        title: str = "Component",
+        text: str = "",
+        default_keys: set[KeyCombination] | None = None,
+        min_width: int = 100,
+        min_height: int = 100,
         *,
         runtime_context: ControllerRuntimeContext,
     ):
         super().__init__()
 
         # 基础属性
-        self.original_width:int = width  # 保存原始尺寸
-        self.original_height:int = height
-        self.title:str = title
-        self.text:str = text  # 显示文本，独立于按键映射
+        self.original_width: int = width  # 保存原始尺寸
+        self.original_height: int = height
+        self.title: str = title
+        self.text: str = text  # 显示文本，独立于按键映射
 
         # 编辑模式下的坐标也是业务实际使用的坐标
-        self.x:int = x  # 编辑模式下x坐标
-        self.y:int = y  # 编辑模式下y坐标
-        self.width:int = width  # 编辑模式下宽度
-        self.height:int = height  # 编辑模式下高度
+        self.x: int = x  # 编辑模式下x坐标
+        self.y: int = y  # 编辑模式下y坐标
+        self.width: int = width  # 编辑模式下宽度
+        self.height: int = height  # 编辑模式下高度
 
-        self.min_width:int = min_width
-        self.min_height:int = min_height
+        self.min_width: int = min_width
+        self.min_height: int = min_height
 
         # 按键映射属性
         self.final_keys: set[KeyCombination] = (
@@ -130,9 +131,9 @@ class BaseWidget(Gtk.DrawingArea):
         self.capture_preview = None
         self.capture_region = None
         self.caret_visible = False
-        self.is_dragging:bool = False
-        self.drag_start_x:int = 0
-        self.drag_start_y:int = 0
+        self.is_dragging: bool = False
+        self.drag_start_x: int = 0
+        self.drag_start_y: int = 0
         self._skip_delayed_bring_to_front: bool = False
 
         # 设置大小
@@ -163,9 +164,7 @@ class BaseWidget(Gtk.DrawingArea):
 
         self._edit_interaction = EditControlInteraction(
             self._edit_controls,
-            on_delete=lambda host: event_bus.emit(
-                Event(EventType.DELETE_WIDGET, host, host)
-            ),
+            on_delete=lambda host: event_bus.emit(Event(EventType.DELETE_WIDGET, host, host)),
             on_settings=lambda host, auto_hide: event_bus.emit(
                 Event(EventType.SETTINGS_WIDGET, host, auto_hide)
             ),
@@ -179,12 +178,8 @@ class BaseWidget(Gtk.DrawingArea):
     def enable_hint_settings(self):
         if not self.HAS_MAPPING_HINT:
             return
-        self.add_config_item(
-            create_switch_config("show_hint", _("Show control hint"), True)
-        )
-        self.add_config_item(
-            create_text_config("hint_note", _("Hint label"), "", max_length=40)
-        )
+        self.add_config_item(create_switch_config("show_hint", _("Show control hint"), True))
+        self.add_config_item(create_text_config("hint_note", _("Hint label"), "", max_length=40))
         self.add_config_change_callback("show_hint", lambda *_: self.queue_draw())
         self.add_config_change_callback("hint_note", self.refresh_mapping_hint)
 
@@ -226,7 +221,7 @@ class BaseWidget(Gtk.DrawingArea):
         self.queue_draw()
 
     def set_default_keys(self, default_keys: set[KeyCombination]):
-        self.final_keys = (set(default_keys))
+        self.final_keys = set(default_keys)
 
     def register_widget_behavior(
         self,
@@ -241,10 +236,7 @@ class BaseWidget(Gtk.DrawingArea):
         feature-specific state.
         """
         if not isinstance(behavior, contract):
-            raise TypeError(
-                f"{type(behavior).__name__} does not implement "
-                f"{contract.__name__}"
-            )
+            raise TypeError(f"{type(behavior).__name__} does not implement {contract.__name__}")
         self._widget_behaviors[contract] = behavior
 
     def get_widget_behavior(
@@ -340,7 +332,9 @@ class BaseWidget(Gtk.DrawingArea):
         """获取配置值"""
         return self.config_manager.get_value(key)
 
-    def add_config_change_callback(self, key: str, callback: Callable[[str, Any, bool], None]) -> None:
+    def add_config_change_callback(
+        self, key: str, callback: Callable[[str, Any, bool], None]
+    ) -> None:
         """添加配置变更回调"""
         self.config_manager.add_change_callback(key, callback)
 
@@ -362,7 +356,9 @@ class BaseWidget(Gtk.DrawingArea):
 
     def _on_clicked(self, controller, n_press, x, y):
         """处理删除按钮的点击事件"""
-        if not self.mapping_mode and (self.adjust_at(x, y) or self._edit_interaction.handle_click(self, x, y)):
+        if not self.mapping_mode and (
+            self.adjust_at(x, y) or self._edit_interaction.handle_click(self, x, y)
+        ):
             controller.set_state(Gtk.EventSequenceState.CLAIMED)
             return True
         return False
@@ -389,7 +385,14 @@ class BaseWidget(Gtk.DrawingArea):
         self.queue_draw()
         self._edit_interaction.handle_leave(self)
 
-    def draw_func(self, widget:Gtk.DrawingArea, cr:'Context[Surface]', width:int, height:int, user_data:Any):
+    def draw_func(
+        self,
+        widget: Gtk.DrawingArea,
+        cr: "Context[Surface]",
+        width: int,
+        height: int,
+        user_data: Any,
+    ):
         """基础绘制函数 - 调用子类的具体绘制方法"""
         from waydroid_aio.engine.widgets.base import control_art
 
@@ -402,9 +405,10 @@ class BaseWidget(Gtk.DrawingArea):
                 # Fit the custom hint into the existing mapping badge. The
                 # control's Android target geometry is independent of the text.
                 badge_w, badge_h = self._mapping_badge_size(width, height)
-                control_art.rounded(cr, (width - badge_w) / 2, (height - badge_h) / 2,
-                                    badge_w, badge_h, 8)
-                cr.set_source_rgba(.16, .17, .18, .80)
+                control_art.rounded(
+                    cr, (width - badge_w) / 2, (height - badge_h) / 2, badge_w, badge_h, 8
+                )
+                cr.set_source_rgba(0.16, 0.17, 0.18, 0.80)
                 cr.fill()
                 from gi.repository import Pango, PangoCairo
 
@@ -422,6 +426,7 @@ class BaseWidget(Gtk.DrawingArea):
             self.draw_widget_content(cr, width, height)
             if self.supports_editing_interaction():
                 from waydroid_aio.engine.widgets.base import binding_art
+
                 for region in self.get_editable_regions():
                     binding_art.paint(self, cr, region)
             else:
@@ -429,10 +434,9 @@ class BaseWidget(Gtk.DrawingArea):
             self.draw_selection_indicators(cr, width, height)
 
     def draw_widget_content(self, cr, width, height):
-        art.disc(cr, width / 2, height / 2, min(width, height)/2 - 6,
-                 art.BODY, art.OUTLINE)
+        art.disc(cr, width / 2, height / 2, min(width, height) / 2 - 6, art.BODY, art.OUTLINE)
 
-    def draw_text_content(self, cr:'Context[Surface]', width:int, height:int)->None:
+    def draw_text_content(self, cr: "Context[Surface]", width: int, height: int) -> None:
         """绘制文本内容 - 公共逻辑"""
         if self.text:
             raise NotImplementedError("子类必须实现draw_text_content方法")
@@ -447,16 +451,16 @@ class BaseWidget(Gtk.DrawingArea):
             cr.move_to(x, y)
             cr.show_text(self.title)
 
-    def draw_selection_indicators(self, cr:'Context[Surface]', width:int, height:int):
+    def draw_selection_indicators(self, cr: "Context[Surface]", width: int, height: int):
         """绘制选择状态指示器"""
         if self.is_selected or self.is_hovered:
             self.draw_selection_border(cr, width, height)
             self._edit_controls.draw(self, cr)
 
     def draw_selection_border(self, cr, width, height):
-        art.ring(cr, width / 2, height / 2, min(width, height)/2 - 6, self.is_selected)
+        art.ring(cr, width / 2, height / 2, min(width, height) / 2 - 6, self.is_selected)
 
-    def draw_mapping_mode(self, cr:'Context[Surface]', width:int, height:int)->None:
+    def draw_mapping_mode(self, cr: "Context[Surface]", width: int, height: int) -> None:
         """映射模式下的精简绘制"""
         # 绘制统一的背景
         self.draw_mapping_mode_background(cr, width, height)
@@ -471,8 +475,14 @@ class BaseWidget(Gtk.DrawingArea):
 
     def draw_mapping_mode_background(self, cr, width, height):
         cap_width, cap_height = self._mapping_badge_size(width, height)
-        art.rounded(cr, (width-cap_width)/2, (height-cap_height)/2,
-                    cap_width, cap_height, cap_height/2)
+        art.rounded(
+            cr,
+            (width - cap_width) / 2,
+            (height - cap_height) / 2,
+            cap_width,
+            cap_height,
+            cap_height / 2,
+        )
         cr.set_source_rgba(*art.HINT)
         cr.fill()
 
@@ -489,12 +499,12 @@ class BaseWidget(Gtk.DrawingArea):
                     break
         art.caption(cr, width / 2, height / 2, text, 11)
 
-    def set_selected(self, selected: bool)->None:
+    def set_selected(self, selected: bool) -> None:
         """设置选择状态"""
         self.is_selected = selected
         self.queue_draw()
 
-    def set_mapping_mode(self, mapping_mode: bool)->None:
+    def set_mapping_mode(self, mapping_mode: bool) -> None:
         """设置映射模式"""
         self._mode_layout.set_mapping_mode(self, mapping_mode)
 
@@ -502,25 +512,28 @@ class BaseWidget(Gtk.DrawingArea):
         """获取widget的边界信息"""
         return self._mode_layout.get_widget_bounds(self)
 
-    def draw_delete_button(self, cr:'Context[Surface]'):
+    def draw_delete_button(self, cr: "Context[Surface]"):
         """绘制删除按钮"""
         self._edit_controls.draw_delete_button(self, cr)
 
-    def draw_settings_button(self, cr:'Context[Surface]'):
+    def draw_settings_button(self, cr: "Context[Surface]"):
         """绘制一个更清晰的齿轮设置按钮"""
         self._edit_controls.draw_settings_button(self, cr)
-
 
     def get_edit_chrome_radius(self):
         return max(1, min(self.width, self.height) / 2 - 3)
 
     def get_delete_button_bounds(self) -> tuple[int, int, int, int]:
         """获取删除按钮的边界 (x, y, w, h) - 子类可以重写"""
-        return self._edit_controls.default_delete_button_bounds(self.width, self.height, self.get_edit_chrome_radius())
+        return self._edit_controls.default_delete_button_bounds(
+            self.width, self.height, self.get_edit_chrome_radius()
+        )
 
     def get_settings_button_bounds(self) -> tuple[int, int, int, int]:
         """获取设置按钮的边界 (x, y, w, h) - 子类可以重写"""
-        return self._edit_controls.default_settings_button_bounds(self.width, self.height, self.get_edit_chrome_radius())
+        return self._edit_controls.default_settings_button_bounds(
+            self.width, self.height, self.get_edit_chrome_radius()
+        )
 
     def on_widget_clicked(self, x, y):
         """widget被点击时的回调 - 子类可以重写"""
@@ -540,7 +553,7 @@ class BaseWidget(Gtk.DrawingArea):
 
     def on_key_triggered(
         self,
-        key_combination: KeyCombination|None = None,
+        key_combination: KeyCombination | None = None,
         event: "InputEvent | None" = None,
     ) -> bool:
         """按键触发时调用的方法（按键按下）
@@ -552,7 +565,7 @@ class BaseWidget(Gtk.DrawingArea):
 
     def on_key_released(
         self,
-        key_combination: KeyCombination|None = None,
+        key_combination: KeyCombination | None = None,
         event: "InputEvent | None" = None,
     ) -> bool:
         """按键弹起时调用的方法（按键弹起）
@@ -595,20 +608,27 @@ class BaseWidget(Gtk.DrawingArea):
             ...
         ]
         """
-        return [dict(id="default", name=self.WIDGET_NAME,
-                     bounds=(0, 0, self.width, self.height),
-                     get_keys=self.get_layout_key_mappings, set_keys=self.set_default_keys)]
+        return [
+            dict(
+                id="default",
+                name=self.WIDGET_NAME,
+                bounds=(0, 0, self.width, self.height),
+                get_keys=self.get_layout_key_mappings,
+                set_keys=self.set_default_keys,
+            )
+        ]
 
-    def get_region_at_position(self, x:int|float, y:int|float) -> EditableRegion|None:
+    def get_region_at_position(self, x: int | float, y: int | float) -> EditableRegion | None:
         """获取指定位置的区域ID - 支持多区域编辑的widget应重写此方法"""
         from waydroid_aio.engine.widgets.base import binding_art
+
         if self.supports_editing_interaction():
             for region in self.get_editable_regions():
                 if binding_art.keycap(self, region).contains(x, y):
                     return region
         return None
 
-    def is_point_in_delete_button(self, x:int|float, y:int|float) -> bool:
+    def is_point_in_delete_button(self, x: int | float, y: int | float) -> bool:
         """检查点是否在删除按钮区域内"""
         if not self._edit_controls.is_active(self):
             return False

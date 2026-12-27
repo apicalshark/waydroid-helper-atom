@@ -31,7 +31,7 @@ class MappingPanel:
             labels = (_("Keyboard and mouse"), _("Gamepad"))
             if hasattr(Adw, "ToggleGroup"):
                 self.tabs = Adw.ToggleGroup(homogeneous=True)
-                for kind, label in zip(ProfileLibrary.INPUTS, labels):
+                for kind, label in zip(ProfileLibrary.INPUTS, labels, strict=False):
                     self.tabs.add(Adw.Toggle(name=kind, label=label))
                 self.tabs.connect(
                     "notify::active-name",
@@ -40,11 +40,9 @@ class MappingPanel:
                 root.append(self.tabs)
             else:
                 self.tabs = Adw.ViewStack()
-                for kind, label in zip(ProfileLibrary.INPUTS, labels):
+                for kind, label in zip(ProfileLibrary.INPUTS, labels, strict=False):
                     self.tabs.add_titled(Gtk.Box(), kind, label)
-                root.append(
-                    Adw.ViewSwitcher(stack=self.tabs, policy=Adw.ViewSwitcherPolicy.WIDE)
-                )
+                root.append(Adw.ViewSwitcher(stack=self.tabs, policy=Adw.ViewSwitcherPolicy.WIDE))
                 root.append(self.tabs)
                 self.tabs.connect(
                     "notify::visible-child-name",
@@ -56,9 +54,7 @@ class MappingPanel:
         self.empty.add_css_class("compact")
         create = Gtk.Button(label=_("New profile"), halign=Gtk.Align.CENTER)
         create.add_css_class("suggested-action")
-        create.connect(
-            "clicked", lambda *_: self.act(lambda: window.edit_profile(new=True))
-        )
+        create.connect("clicked", lambda *_: self.act(lambda: window.edit_profile(new=True)))
         self.empty.set_child(create)
         self.pages.add_named(self.empty, "empty")
 
@@ -84,9 +80,7 @@ class MappingPanel:
             "notify::active", lambda *_: window.toggle_all_widgets_transparency()
         )
         opacity = add_hint_opacity(hint_group, _("Opacity"), window.preferences)
-        self.hints.bind_property(
-            "active", opacity, "sensitive", GObject.BindingFlags.SYNC_CREATE
-        )
+        self.hints.bind_property("active", opacity, "sensitive", GObject.BindingFlags.SYNC_CREATE)
         self.popover.connect("show", lambda *_: self.refresh())
 
     def act(self, callback):
@@ -118,15 +112,11 @@ class MappingPanel:
         library = workspace.library()
         self.entries = library.entries()
         self.empty.set_title(
-            _("No gamepad profiles")
-            if kind == "gamepad"
-            else _("No keyboard and mouse profiles")
+            _("No gamepad profiles") if kind == "gamepad" else _("No keyboard and mouse profiles")
         )
         self.pages.set_visible_child_name("profiles" if self.entries else "empty")
         with self.choices.handler_block(self.choice_handler):
-            self.choices.set_model(
-                Gtk.StringList.new([name for _, name, _ in self.entries])
-            )
+            self.choices.set_model(Gtk.StringList.new([name for _, name, _ in self.entries]))
             active = library.active()
             self.choices.set_selected(
                 next(
@@ -135,16 +125,12 @@ class MappingPanel:
                 )
             )
         with self.hints.handler_block(self.hint_handler):
-            self.hints.set_active(
-                not self.window.widget_transparency_controller.is_transparent
-            )
+            self.hints.set_active(not self.window.widget_transparency_controller.is_transparent)
 
 
 class MappingEditorBar:
     def __init__(self, window):
-        self.widget = Adw.HeaderBar(
-            show_start_title_buttons=False, show_end_title_buttons=False
-        )
+        self.widget = Adw.HeaderBar(show_start_title_buttons=False, show_end_title_buttons=False)
         self.window = window
         self.widget.add_css_class("flat")
         if hasattr(self.widget, "set_show_title"):
@@ -153,9 +139,7 @@ class MappingEditorBar:
             self.widget.set_title_widget(Gtk.Box())
         actions = Gtk.Box(spacing=4)
         self.widget.pack_end(actions)
-        self.title = Gtk.Label(
-            xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END
-        )
+        self.title = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         self.widget.pack_start(self.title)
         self.tools = []
         for label, icon, callback in [

@@ -9,6 +9,7 @@ gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, Gtk
 
+from waydroid_aio.core.log import logger
 from waydroid_aio.engine.android.input import AMotionEventButtons
 from waydroid_aio.engine.core.handler.event_handlers import (
     InputEvent,
@@ -17,7 +18,6 @@ from waydroid_aio.engine.core.handler.event_handlers import (
     InputModifierState,
 )
 from waydroid_aio.engine.core.key_system import Key, KeyRegistry
-from waydroid_aio.core.log import logger
 
 
 class GdkKeySymbolResolver:
@@ -42,8 +42,9 @@ class GtkInputEventFactory:
     changing widget behavior or backend handlers.
     """
 
-    def __init__(self, widget: Gtk.Widget, key_registry: KeyRegistry,
-                 surface_to_widget: bool = False):
+    def __init__(
+        self, widget: Gtk.Widget, key_registry: KeyRegistry, surface_to_widget: bool = False
+    ):
         self._surface_to_widget = surface_to_widget
         self._widget = widget
         self._key_registry = key_registry
@@ -162,6 +163,7 @@ class GtkInputEventFactory:
             # Convert through the native widget so CSD shadows, the header and
             # the viewport transform are all accounted for by GTK itself.
             from gi.repository import Graphene
+
             native = self._widget.get_native()
             dx, dy = native.get_surface_transform()
             ok, point = native.compute_point(self._widget, Graphene.Point().init(x - dx, y - dy))
@@ -231,10 +233,7 @@ class GtkInputEventFactory:
     ) -> InputEvent:
         event = controller.get_current_event()
         state = event.get_modifier_state() if event is not None else 0
-        is_touchpad = (
-            event is not None
-            and event.get_event_type() == Gdk.EventType.TOUCHPAD_PINCH
-        )
+        is_touchpad = event is not None and event.get_event_type() == Gdk.EventType.TOUCHPAD_PINCH
 
         return InputEvent(
             event_type=InputEventType.MOUSE_ZOOM,
@@ -286,9 +285,7 @@ class GtkInputEventFactory:
     def _create_key_from_keyval(self, keyval: int) -> Key | None:
         return self._key_registry.create_from_symbol(Gdk.keyval_name(keyval), keyval)
 
-    def _collect_modifier_keys(
-        self, modifier_state: InputModifierState
-    ) -> list[Key]:
+    def _collect_modifier_keys(self, modifier_state: InputModifierState) -> list[Key]:
         modifiers: list[Key] = []
         modifier_names = (
             (InputModifierState.CTRL, "Ctrl_L"),

@@ -9,9 +9,9 @@ from dataclasses import dataclass
 from enum import Enum, IntEnum, IntFlag
 from typing import Any
 
+from waydroid_aio.core.log import logger
 from waydroid_aio.engine.core.gamepad_right_stick import GamepadRightStick
 from waydroid_aio.engine.core.key_system import Key
-from waydroid_aio.core.log import logger
 
 
 class EventHandlerPriority(IntEnum):

@@ -4,7 +4,6 @@ from waydroid_aio.engine.android.input import AMotionEventAction
 from waydroid_aio.engine.core.control_msg import InjectTouchEventMsg
 from waydroid_aio.engine.core.event_bus import Event, EventType
 from waydroid_aio.engine.widgets.base.base_widget import BaseWidget
-from waydroid_aio.engine.widgets.base import control_art as art
 
 
 class TouchControl(BaseWidget):
@@ -13,15 +12,7 @@ class TouchControl(BaseWidget):
     MAPPING_MODE_HEIGHT = 36
 
     def __init__(
-        self,
-        x=0,
-        y=0,
-        width=100,
-        height=100,
-        text="",
-        default_keys=None,
-        *,
-        runtime_context
+        self, x=0, y=0, width=100, height=100, text="", default_keys=None, *, runtime_context
     ):
         super().__init__(
             x,

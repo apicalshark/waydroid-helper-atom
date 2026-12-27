@@ -61,9 +61,7 @@ class NewInstanceDialog(Adw.Dialog):
         basic_group = Adw.PreferencesGroup(title=_("Android Instance Details"))
         self.name_row = Adw.EntryRow(title=_("Instance Name"))
         next_slot = store.allocate_slot()
-        default_name = (
-            f"{clone_source.name} Copy" if clone_source else f"Instance {next_slot}"
-        )
+        default_name = f"{clone_source.name} Copy" if clone_source else f"Instance {next_slot}"
         self.name_row.set_text(default_name)
         basic_group.add(self.name_row)
 

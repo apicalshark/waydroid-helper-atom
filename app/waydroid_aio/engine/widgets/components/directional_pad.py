@@ -2,20 +2,20 @@ from __future__ import annotations
 
 import asyncio
 from enum import Enum
-from gettext import gettext as _, pgettext
+from gettext import gettext as _
+from gettext import pgettext
 from typing import TYPE_CHECKING, Callable, TypedDict, cast
 
-from waydroid_aio.engine.widgets.base import control_art as art
-
 from waydroid_aio.engine.core.handler.event_handlers import InputEvent
+from waydroid_aio.engine.widgets.base import control_art as art
 
 if TYPE_CHECKING:
     from cairo import Context, Surface
-    from gi.repository import Gtk
+
     from waydroid_aio.engine.widgets.base.base_widget import EditableRegion
 
-from waydroid_aio.engine.android.input import (AMotionEventAction,
-                                                      AMotionEventButtons)
+from waydroid_aio.core.log import logger
+from waydroid_aio.engine.android.input import AMotionEventAction, AMotionEventButtons
 from waydroid_aio.engine.core import (
     ControllerRuntimeContext,
     KeyCombination,
@@ -27,20 +27,22 @@ from waydroid_aio.engine.widgets.config import (
     create_dropdown_config,
     create_slider_config,
 )
-from waydroid_aio.engine.widgets.decorators import (Editable, Resizable,
-                                                           ResizableDecorator)
-from waydroid_aio.core.log import logger
+from waydroid_aio.engine.widgets.decorators import Editable, Resizable, ResizableDecorator
+
 
 class MovementMode(Enum):
     SMOOTH = "smooth"
     INSTANT = "instant"
     PAN = "pan"
 
+
 class MovementState(Enum):
     """方向盘移动状态"""
-    IDLE = "idle"           # 空闲状态
-    MOVING = "moving"       # 正在移动
-    STOPPING = "stopping"   # 正在停止
+
+    IDLE = "idle"  # 空闲状态
+    MOVING = "moving"  # 正在移动
+    STOPPING = "stopping"  # 正在停止
+
 
 class DirectionalPadEditableRegion(TypedDict):
     """可编辑区域信息"""
@@ -116,7 +118,7 @@ class DirectionalPad(BaseWidget):
         for key_combo in self.direction_keys.values():
             if key_combo:
                 all_keys.add(key_combo)
-        
+
         self.set_default_keys(all_keys)
 
         self.pressed_directions: dict[str, bool] = {
@@ -168,12 +170,8 @@ class DirectionalPad(BaseWidget):
             options=[mode.value for mode in MovementMode],
             option_labels={
                 MovementMode.PAN.value: _("Camera pan"),
-                MovementMode.SMOOTH.value: pgettext(
-                    "Controller Widgets", "Slide control"
-                ),
-                MovementMode.INSTANT.value: pgettext(
-                    "Controller Widgets", "Click control"
-                ),
+                MovementMode.SMOOTH.value: pgettext("Controller Widgets", "Slide control"),
+                MovementMode.INSTANT.value: pgettext("Controller Widgets", "Click control"),
             },
             value=MovementMode.SMOOTH.value,
             description=pgettext(
@@ -182,15 +180,17 @@ class DirectionalPad(BaseWidget):
             ),
         )
         self.add_config_item(movement_mode_config)
-        self.add_config_item(
-            create_slider_config("pan_speed", _("Camera speed (%)"), 100, 10, 400)
-        )
+        self.add_config_item(create_slider_config("pan_speed", _("Camera speed (%)"), 100, 10, 400))
         self.config_manager.set_visible("pan_speed", False)
-        self.add_config_change_callback("movement_mode", lambda key, value, restoring: self.set_movement_mode(value))
+        self.add_config_change_callback(
+            "movement_mode", lambda key, value, restoring: self.set_movement_mode(value)
+        )
         self.swipehold_radius_factor = 1
 
-        self.event_bus.subscribe(EventType.SWIPEHOLD_RADIUS, self.on_swipehold_radius_changed, subscriber=self)
-    
+        self.event_bus.subscribe(
+            EventType.SWIPEHOLD_RADIUS, self.on_swipehold_radius_changed, subscriber=self
+        )
+
     def on_swipehold_radius_changed(self, event: Event[float]):
         """滑动半径系数设置"""
         self.swipehold_radius_factor = event.data
@@ -198,7 +198,7 @@ class DirectionalPad(BaseWidget):
         # 如果摇杆处于激活状态且有按键按下，立即移动到新的目标位置
         if self._joystick_active and any(self.pressed_directions.values()):
             new_target = self._get_target_position()
-            self._move_to(new_target, smooth=False)     
+            self._move_to(new_target, smooth=False)
 
     def set_movement_params(self, interval: int, max_steps: int):
         """设置平滑移动的参数"""
@@ -253,9 +253,7 @@ class DirectionalPad(BaseWidget):
 
     def _get_target_position(self) -> tuple[float, float]:
         """根据当前按键状态获取目标位置"""
-        key_state = tuple(
-            self.pressed_directions[d] for d in ["up", "left", "down", "right"]
-        )
+        key_state = tuple(self.pressed_directions[d] for d in ["up", "left", "down", "right"])
         key_state = cast(tuple[bool, bool, bool, bool], key_state)
         return self._target_points_map.get(key_state, lambda: self.center)()
 
@@ -276,14 +274,10 @@ class DirectionalPad(BaseWidget):
 
         if use_smooth:
             # 创建平滑移动任务
-            self._movement_task = asyncio.create_task(
-                self._smooth_move_to(target)
-            )
+            self._movement_task = asyncio.create_task(self._smooth_move_to(target))
         else:
             # 创建瞬间移动任务
-            self._movement_task = asyncio.create_task(
-                self._instant_move_to(target)
-            )
+            self._movement_task = asyncio.create_task(self._instant_move_to(target))
 
     async def _instant_move_to(self, target: tuple[float, float]) -> None:
         """瞬间移动到目标位置"""
@@ -465,11 +459,9 @@ class DirectionalPad(BaseWidget):
         """重写文本绘制 - 显示按键映射信息"""
 
     def draw_mapping_mode_background(self, cr, width, height):
-        art.disc(cr, width/2, height/2, min(width, height)/2 - 2, art.HINT)
+        art.disc(cr, width / 2, height / 2, min(width, height) / 2 - 2, art.HINT)
 
-    def draw_mapping_mode_content(
-        self, cr: "Context[Surface]", width: int, height: int
-    ):
+    def draw_mapping_mode_content(self, cr: "Context[Surface]", width: int, height: int):
         """映射模式下的内容绘制 - 只显示四个方向的按键文字"""
         center_x = width / 2
         center_y = height / 2
@@ -533,7 +525,9 @@ class DirectionalPad(BaseWidget):
         )
         self.event_bus.emit(Event(EventType.CONTROL_MSG, self, msg))
 
-    def on_key_triggered(self, key_combination: KeyCombination | None = None, event: "InputEvent | None" = None) -> bool:
+    def on_key_triggered(
+        self, key_combination: KeyCombination | None = None, event: "InputEvent | None" = None
+    ) -> bool:
         """当映射的按键被触发时的行为 - 根据按键确定方向"""
         if not key_combination:
             return False
@@ -559,7 +553,9 @@ class DirectionalPad(BaseWidget):
         else:
             return False
 
-    def on_key_released(self, key_combination: KeyCombination | None = None, event: "InputEvent | None" = None) -> bool:
+    def on_key_released(
+        self, key_combination: KeyCombination | None = None, event: "InputEvent | None" = None
+    ) -> bool:
         """当映射的按键被弹起时的行为 - 根据按键确定方向"""
         if not key_combination:
             return False
@@ -595,8 +591,8 @@ class DirectionalPad(BaseWidget):
     def draw_widget_content(self, cr, width, height):
         x, y, radius = width / 2, height / 2, min(width, height) / 2 - 6
         art.disc(cr, x, y, radius, art.BODY, art.OUTLINE)
-        art.cross_pad(cr, x, y, radius * .84)
-        art.compass(cr, x, y, radius * .22)
+        art.cross_pad(cr, x, y, radius * 0.84)
+        art.compass(cr, x, y, radius * 0.22)
 
     @property
     def center(self) -> tuple[float, float]:
@@ -638,22 +634,22 @@ class DirectionalPad(BaseWidget):
         r = min(self.width, self.height) / 2
         return (self.center[0] + 0.7071 * r, self.center[1] + 0.7071 * r)
 
-     # 乘了系数的左
+    # 乘了系数的左
     @property
     def left_with_factor(self):
-        return (self.center[0]-self.width/2*self.swipehold_radius_factor, self.center[1])
+        return (self.center[0] - self.width / 2 * self.swipehold_radius_factor, self.center[1])
 
     @property
     def right_with_factor(self):
-        return (self.center[0]+self.width/2*self.swipehold_radius_factor, self.center[1])
+        return (self.center[0] + self.width / 2 * self.swipehold_radius_factor, self.center[1])
 
     @property
     def top_with_factor(self):
-        return (self.center[0], self.center[1]-self.height/2*self.swipehold_radius_factor)
+        return (self.center[0], self.center[1] - self.height / 2 * self.swipehold_radius_factor)
 
     @property
     def bottom_with_factor(self):
-        return (self.center[0], self.center[1]+self.height/2*self.swipehold_radius_factor)
+        return (self.center[0], self.center[1] + self.height / 2 * self.swipehold_radius_factor)
 
     @property
     def top_left_with_factor(self) -> tuple[float, float]:
@@ -674,7 +670,6 @@ class DirectionalPad(BaseWidget):
     def bottom_right_with_factor(self) -> tuple[float, float]:
         r = min(self.width, self.height) / 2 * self.swipehold_radius_factor
         return (self.center[0] + 0.7071 * r, self.center[1] + 0.7071 * r)
-
 
     def on_delete(self):
         """清理资源"""

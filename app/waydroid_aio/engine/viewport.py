@@ -17,11 +17,7 @@ class EmulatorViewport(Gtk.Widget):
             and self.get_display().__gtype__.name == "GdkWaylandDisplay"
         )
         self.offload_enabled = self.can_offload
-        self.compositor = (
-            Gtk.GraphicsOffload.new(compositor)
-            if self.can_offload
-            else compositor
-        )
+        self.compositor = Gtk.GraphicsOffload.new(compositor) if self.can_offload else compositor
         self.guest = compositor
         self.canvas = canvas
         self.mapping_size = self.DEFAULT_WINDOW_SIZE
@@ -83,18 +79,14 @@ class EmulatorViewport(Gtk.Widget):
         # hardware composer treats a new wl_output mode as a display hotplug.
         # Latch the initial allocation for instances without a configured mode
         # so dragging a corner never reconfigures SurfaceFlinger.
-        guest_w, guest_h = (
-            self.configured_output or self.output_size or (view_w, view_h)
-        )
+        guest_w, guest_h = self.configured_output or self.output_size or (view_w, view_h)
         self.compositor.allocate(
             guest_w, guest_h, -1, position.scale(view_w / guest_w, view_h / guest_h)
         )
 
         # Stored controls have their own stable coordinate system. Their GTK
         # transform maps both drawing and pointer events to the visible output.
-        self.canvas.allocate(
-            map_w, map_h, -1, position.scale(view_w / map_w, view_h / map_h)
-        )
+        self.canvas.allocate(map_w, map_h, -1, position.scale(view_w / map_w, view_h / map_h))
         if self.output_size != (guest_w, guest_h):
             self.output_size = (guest_w, guest_h)
             self.emit("output-resized")

@@ -4,12 +4,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
 import os
-from pathlib import Path
 import re
 import secrets
 import shlex
+from collections.abc import Callable
+from pathlib import Path
 
 from waydroid_aio.core.adb_client import AdbClient
 from waydroid_aio.core.log import logger

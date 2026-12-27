@@ -128,8 +128,16 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 ("list-add-symbolic", _("New Android Instance…"), self.open_new_instance_dialog),
                 ("folder-download-symbolic", _("Base Image Pool…"), self.open_base_image_dialog),
                 None,
-                ("media-playback-start-symbolic", _("Batch Start Selected"), lambda: asyncio.create_task(self.batch_start_selected())),
-                ("media-playback-stop-symbolic", _("Stop All Running"), lambda: asyncio.create_task(self.stop_all_running())),
+                (
+                    "media-playback-start-symbolic",
+                    _("Batch Start Selected"),
+                    lambda: asyncio.create_task(self.batch_start_selected()),
+                ),
+                (
+                    "media-playback-stop-symbolic",
+                    _("Stop All Running"),
+                    lambda: asyncio.create_task(self.stop_all_running()),
+                ),
             ],
         )
         edit_btn = self._build_icon_menu_button(
@@ -144,12 +152,32 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         view_btn = self._build_icon_menu_button(
             label=_("View"),
             items=[
-                ("computer-symbolic", _("Instances"), lambda: self.view_stack.set_visible_child_name("instances")),
-                ("application-x-addon-symbolic", _("Extensions"), lambda: self.view_stack.set_visible_child_name("extensions")),
-                ("drive-harddisk-symbolic", _("Base Image Pool"), lambda: self.view_stack.set_visible_child_name("pool")),
+                (
+                    "computer-symbolic",
+                    _("Instances"),
+                    lambda: self.view_stack.set_visible_child_name("instances"),
+                ),
+                (
+                    "application-x-addon-symbolic",
+                    _("Extensions"),
+                    lambda: self.view_stack.set_visible_child_name("extensions"),
+                ),
+                (
+                    "drive-harddisk-symbolic",
+                    _("Base Image Pool"),
+                    lambda: self.view_stack.set_visible_child_name("pool"),
+                ),
                 None,
-                ("system-search-symbolic", _("Toggle Search"), lambda: self.search_toggle.set_active(not self.search_toggle.get_active())),
-                ("view-refresh-symbolic", _("Refresh Status"), lambda: asyncio.create_task(self.probe_all_status())),
+                (
+                    "system-search-symbolic",
+                    _("Toggle Search"),
+                    lambda: self.search_toggle.set_active(not self.search_toggle.get_active()),
+                ),
+                (
+                    "view-refresh-symbolic",
+                    _("Refresh Status"),
+                    lambda: asyncio.create_task(self.probe_all_status()),
+                ),
             ],
         )
         for btn in (file_btn, edit_btn, view_btn):
@@ -166,9 +194,21 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             tooltip_text=_("Main Menu"),
             primary=True,
             items=[
-                ("media-playback-start-symbolic", _("Batch Start Selected"), lambda: asyncio.create_task(self.batch_start_selected())),
-                ("media-playback-stop-symbolic", _("Stop All Running"), lambda: asyncio.create_task(self.stop_all_running())),
-                ("view-refresh-symbolic", _("Refresh Status"), lambda: asyncio.create_task(self.probe_all_status())),
+                (
+                    "media-playback-start-symbolic",
+                    _("Batch Start Selected"),
+                    lambda: asyncio.create_task(self.batch_start_selected()),
+                ),
+                (
+                    "media-playback-stop-symbolic",
+                    _("Stop All Running"),
+                    lambda: asyncio.create_task(self.stop_all_running()),
+                ),
+                (
+                    "view-refresh-symbolic",
+                    _("Refresh Status"),
+                    lambda: asyncio.create_task(self.probe_all_status()),
+                ),
                 None,
                 ("dialog-password-symbolic", _("Retrieve GSF ID…"), self.open_gsf_dialog),
                 ("help-about-symbolic", _("About Waydroid AIO"), self.open_about_dialog),
@@ -223,9 +263,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             button_label=_("View Fix"),
             revealed=self._should_show_selinux_banner(),
         )
-        self.selinux_banner.connect(
-            "button-clicked", lambda *_: self.open_selinux_binder_dialog()
-        )
+        self.selinux_banner.connect("button-clicked", lambda *_: self.open_selinux_binder_dialog())
         toolbar_view.add_top_bar(self.selinux_banner)
 
         # Page 1: Instances
@@ -253,7 +291,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         self._refresh_image_pool_ui()
 
     @staticmethod
-    def _normal_label(text: str, *, xalign: float | None = None, hexpand: bool = False) -> Gtk.Label:
+    def _normal_label(
+        text: str, *, xalign: float | None = None, hexpand: bool = False
+    ) -> Gtk.Label:
         lbl = Gtk.Label(label=text, hexpand=hexpand)
         if xalign is not None:
             lbl.set_xalign(xalign)
@@ -464,7 +504,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
     def _is_selinux_enforcing() -> bool:
         try:
             enforce_path = Path("/sys/fs/selinux/enforce")
-            return enforce_path.is_file() and enforce_path.read_text(encoding="utf-8").strip() == "1"
+            return (
+                enforce_path.is_file() and enforce_path.read_text(encoding="utf-8").strip() == "1"
+            )
         except Exception:
             return False
 
@@ -693,9 +735,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
     # --- Lifecycle actions (BridgeClient + InstanceService) ---
 
     async def batch_start_selected(self) -> None:
-        selected = [
-            cfg for cfg in self.store.list_instances() if cfg.id in self._selected_ids
-        ]
+        selected = [cfg for cfg in self.store.list_instances() if cfg.id in self._selected_ids]
         if not selected:
             self.show_toast(_("Select one or more Android Instances first"))
             return
@@ -710,9 +750,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             first = missing[0]
             missing_dir = first.effective_images_path(self.store.aio_home)
             names = ", ".join(cfg.name for cfg in missing)
-            reason = _(
-                "Cannot start {names}: system.img / vendor.img not found in {path}."
-            ).format(names=names, path=missing_dir)
+            reason = _("Cannot start {names}: system.img / vendor.img not found in {path}.").format(
+                names=names, path=missing_dir
+            )
             self.open_base_image_dialog(
                 target_instance=first if first.images_path else None,
                 reason=reason,

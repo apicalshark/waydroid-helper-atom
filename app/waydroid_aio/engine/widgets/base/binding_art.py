@@ -16,9 +16,7 @@ class Keycap:
     layout: Pango.Layout
 
     def contains(self, x, y):
-        return (
-            abs(x - self.cx) <= self.width / 2 and abs(y - self.cy) <= self.height / 2
-        )
+        return abs(x - self.cx) <= self.width / 2 and abs(y - self.cy) <= self.height / 2
 
 
 def keycap(widget, region, *, compact=False):
@@ -26,7 +24,9 @@ def keycap(widget, region, *, compact=False):
     keys = region["get_keys"]()
     if widget.capture_region == region["id"] and widget.capture_preview is not None:
         keys = {widget.capture_preview}
-    label = " / ".join(sorted(combo.format_keycap(widget.key_registry.keycap_labels) for combo in keys))
+    label = " / ".join(
+        sorted(combo.format_keycap(widget.key_registry.keycap_labels) for combo in keys)
+    )
     layout = widget.create_pango_layout(label)
     size = 10 if compact else 13
     font = Pango.FontDescription.from_string("Sans Bold")
@@ -63,9 +63,7 @@ def paint(widget, cr, region, *, compact=False):
         cr.set_source_rgba(0, 0, 0, 0.52 if editing else 0.32)
         cr.fill()
     _, logical = box.layout.get_pixel_extents()
-    cr.move_to(
-        box.cx - box.layout.get_width() / Pango.SCALE / 2, box.cy - logical.height / 2
-    )
+    cr.move_to(box.cx - box.layout.get_width() / Pango.SCALE / 2, box.cy - logical.height / 2)
     cr.set_source_rgba(1, 1, 1, 0.96)
     PangoCairo.show_layout(cr, box.layout)
     if editing and widget.caret_visible:

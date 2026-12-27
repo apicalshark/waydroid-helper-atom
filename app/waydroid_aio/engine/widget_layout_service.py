@@ -8,12 +8,12 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
+from waydroid_aio.core.log import logger
+from waydroid_aio.engine.core.runtime import ControllerRuntimeContext
 from waydroid_aio.engine.widget_layout_key_codec import (
     WidgetLayoutKeyCodec,
 )
-from waydroid_aio.engine.core.runtime import ControllerRuntimeContext
 from waydroid_aio.engine.widgets.base import BaseWidget
-from waydroid_aio.core.log import logger
 
 if TYPE_CHECKING:
     from waydroid_aio.engine.widgets.factory import WidgetFactory
@@ -35,9 +35,7 @@ class WidgetLayoutService:
             logger.exception("Failed to save layout to %s", file_path)
 
     def serialize_layout(self, widgets: Iterable[BaseWidget]) -> dict[str, Any]:
-        screen_width, screen_height = (
-            self.runtime_context.screen_geometry.get_host_resolution()
-        )
+        screen_width, screen_height = self.runtime_context.screen_geometry.get_host_resolution()
         return {
             "version": BaseWidget.WIDGET_VERSION,
             "screen_resolution": {"width": screen_width, "height": screen_height},
@@ -93,10 +91,7 @@ class WidgetLayoutService:
         create_widget_at_position: Callable[[BaseWidget, float, float], None],
     ) -> int:
         """Restore a decoded layout using the same scaling as a JSON file."""
-        if (
-            "version" in layout_data
-            and layout_data["version"] != BaseWidget.WIDGET_VERSION
-        ):
+        if "version" in layout_data and layout_data["version"] != BaseWidget.WIDGET_VERSION:
             logger.warning(
                 "Layout file version mismatch: %s != %s",
                 layout_data.get("version"),
@@ -129,9 +124,7 @@ class WidgetLayoutService:
         return layout_data
 
     def _calculate_scale(self, layout_data: dict[str, Any]) -> tuple[float, float]:
-        current_width, current_height = (
-            self.runtime_context.screen_geometry.get_host_resolution()
-        )
+        current_width, current_height = self.runtime_context.screen_geometry.get_host_resolution()
         saved_resolution = layout_data.get("screen_resolution") or {}
         saved_width = saved_resolution.get("width") or current_width or 1
         saved_height = saved_resolution.get("height") or current_height or 1

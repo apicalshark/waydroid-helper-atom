@@ -10,8 +10,12 @@ from waydroid_aio.engine.widgets.config import ConfigItem
 
 class TriggerThresholds(ConfigItem):
     def validate(self, value):
-        return (isinstance(value, (list, tuple)) and len(value) == 2
-                and all(type(v) is int for v in value) and 1 <= value[0] < value[1] <= 100)
+        return (
+            isinstance(value, (list, tuple))
+            and len(value) == 2
+            and all(type(v) is int for v in value)
+            and 1 <= value[0] < value[1] <= 100
+        )
 
     def create_ui_widget(self, changed):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -46,7 +50,7 @@ class TriggerThresholds(ConfigItem):
         def draw(area, cr, width, height):
             y = height / 2
             color = area.get_style_context().get_color()
-            cr.set_source_rgba(color.red, color.green, color.blue, .35)
+            cr.set_source_rgba(color.red, color.green, color.blue, 0.35)
             cr.set_line_width(3)
             cr.move_to(8, y)
             cr.line_to(width - 8, y)
@@ -54,7 +58,7 @@ class TriggerThresholds(ConfigItem):
             for value in self.get_value_from_ui(box):
                 cr.new_sub_path()
                 cr.arc(8 + value / 100 * (width - 16), y, 5, 0, tau)
-                cr.set_source_rgba(color.red, color.green, color.blue, .95)
+                cr.set_source_rgba(color.red, color.green, color.blue, 0.95)
                 cr.fill()
 
         def percent(x):
@@ -69,7 +73,9 @@ class TriggerThresholds(ConfigItem):
         track.set_draw_func(draw)
         drag = Gtk.GestureDrag(button=1)
         drag.connect("drag-begin", begin)
-        drag.connect("drag-update", lambda g, dx, dy: spins[g.thumb].set_value(percent(g.origin + dx)))
+        drag.connect(
+            "drag-update", lambda g, dx, dy: spins[g.thumb].set_value(percent(g.origin + dx))
+        )
         track.add_controller(drag)
         return box
 

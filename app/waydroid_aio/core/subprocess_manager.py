@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections import deque
-from dataclasses import dataclass, field
 import os
 import shlex
+from collections import deque
+from dataclasses import dataclass, field
 from typing import TypedDict
 from weakref import WeakKeyDictionary
 
@@ -33,9 +33,7 @@ class SubprocessError(RuntimeError):
 
     def __init__(self, returncode: int, stderr: str | bytes):
         self.returncode: int = returncode
-        self.stderr: str = (
-            stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr
-        )
+        self.stderr: str = stderr.decode(errors="replace") if isinstance(stderr, bytes) else stderr
         super().__init__(f"Command failed with return code {returncode}: {self.stderr}")
 
 

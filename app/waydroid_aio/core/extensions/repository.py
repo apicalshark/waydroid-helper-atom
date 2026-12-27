@@ -55,9 +55,7 @@ class ExtensionRepository:
     ) -> None:
         self.storage_dir = Path(storage_dir or host_data_dir() / "waydroid-aio" / "extensions")
         raw_remote = (
-            remote_base
-            or os.environ.get("WAYDROID_EXTENSIONS_REMOTE")
-            or DEFAULT_REMOTE_BASE
+            remote_base or os.environ.get("WAYDROID_EXTENSIONS_REMOTE") or DEFAULT_REMOTE_BASE
         )
         self.remote_base = raw_remote if raw_remote.endswith("/") else f"{raw_remote}/"
         self.index_cache_path = self.storage_dir / "extension-catalog.json"
@@ -116,9 +114,7 @@ class ExtensionRepository:
         if urlparse(self.remote_base).scheme == "file":
             return None
         try:
-            raw_text = await asyncio.to_thread(
-                self.index_cache_path.read_text, encoding="utf-8"
-            )
+            raw_text = await asyncio.to_thread(self.index_cache_path.read_text, encoding="utf-8")
             data = json.loads(raw_text)
             return Catalog.from_dict(data)
         except FileNotFoundError:
@@ -191,9 +187,9 @@ class ExtensionRepository:
                         legacy_hooks: dict[str, Any] | None = None
                         install_file = entry / "install"
                         if install_file.is_file():
-                            legacy_hooks = _parse_yaml(
-                                install_file.read_text(encoding="utf-8")
-                            ) or {}
+                            legacy_hooks = (
+                                _parse_yaml(install_file.read_text(encoding="utf-8")) or {}
+                            )
                         pkg = InstalledPackage.from_legacy_desc(
                             desc=desc_data,
                             legacy_dir_name=entry.name,
@@ -203,9 +199,7 @@ class ExtensionRepository:
                         if pkg.extension_id not in installed:
                             installed[pkg.extension_id] = pkg
                     except Exception as exc:
-                        logger.warning(
-                            "Skipping unreadable legacy record %s: %s", desc_path, exc
-                        )
+                        logger.warning("Skipping unreadable legacy record %s: %s", desc_path, exc)
 
             return installed
 
