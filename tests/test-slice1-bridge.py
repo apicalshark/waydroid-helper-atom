@@ -245,3 +245,135 @@ def test_manager_window_defers_pkexec_and_avoids_predictable_tmp_cil() -> None:
     ).read_text(encoding="utf-8")
     assert "_init_bridge_session" not in mgr
     assert "/tmp/waydroid-aio-binder.cil" not in mgr
+
+
+def test_slice1_bridge_security_concurrency_and_cgroup_invariants() -> None:
+    bridge = (REPO_ROOT / "runtime" / "waydroid-aio-bridge").read_text(encoding="utf-8")
+    # Safe trap handler without SC2064 shell interpolation
+    assert "SC2064" not in bridge
+    assert "trap '_ensure_single_instance_trap' ERR RETURN" in bridge
+    # Root-owned LXC config regeneration & mountinfo validation
+    assert "_is_verified_mountpoint" in bridge
+    assert "/proc/self/mountinfo" in bridge
+    assert "validate_appdir" in bridge
+    assert "O_NOFOLLOW" in bridge
+    assert "S_ISSOCK" in bridge
+    # Concurrent serve with ThreadPoolExecutor, per-slot locks, lockfile, and multi-process leases
+    assert "ThreadPoolExecutor" in bridge
+    assert "register-lease" in bridge
+    assert "release-lease" in bridge
+    assert "LOCK_NB" in bridge
+    # Fast D-Bus discovery
+    assert "NameHasNoOwner" in bridge
+    assert "ListNames" in bridge
+    assert "seq 0 14" not in bridge
+    # Cgroup v2 limits and opt-in Polkit helper
+    assert "cmd_apply_limits" in bridge
+    assert "/sys/fs/cgroup/lxc.payload.waydroid-slot" in bridge
+    assert "cmd_install_polkit_policy" in bridge
+    # Dotfile ownership reclamation
+    assert ".![!.]*" in bridge or ".[!.]*" in bridge
+    # Root-owned tx staging dir
+    assert "/run/waydroid-aio" in bridge
+
+
+def test_slice1_patches_move_lxc_to_runtime_and_fail_closed_dbus() -> None:
+    p1 = (REPO_ROOT / "patches" / "waydroid" / "01-instance-root-env.patch").read_text(
+        encoding="utf-8"
+    )
+    p4 = (REPO_ROOT / "patches" / "waydroid" / "04-multi-instance-dbus-lxc.patch").read_text(
+        encoding="utf-8"
+    )
+    assert 'defaults["lxc"] = _aio_runtime_dir + "/lxc"' in p1
+    assert "os.replace(tmp_cfg" in p1
+    assert "Missing WAYDROID_AIO_OWNER_UID" in p4
+    assert "Failed to verify D-Bus sender identity" in p4
+    assert 'lxc_path + "/config_session"' in p4
+
+
+def test_slice1_run_ext_tx_rejects_symlink_waydroid_cfg_and_ini_injection(tmp_path: Path) -> None:
+    import json
+    import subprocess
+
+    bridge = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+    appdir = tmp_path / "AppDir"
+    (appdir / "bin").mkdir(parents=True)
+    aio_home = tmp_path / "aio"
+    inst_dir = aio_home / "instances" / "inst1"
+    for sub in ("overlay", "overlay_rw", "data"):
+        (inst_dir / sub).mkdir(parents=True)
+
+    # 1. INI section/newline injection in set_props must fail
+    bad_props_plan = aio_home / "bad_props.json"
+    bad_props_plan.write_text(
+        json.dumps({"steps": [{"action": "set_props", "set": {"foo\n[evil]\nbar": "1"}}]}),
+        encoding="utf-8",
+    )
+    res = subprocess.run(
+        [
+            "bash",
+            str(bridge),
+            "run-ext-tx",
+            "--appdir",
+            str(appdir),
+            "--aio-home",
+            str(aio_home),
+            "--instance",
+            "inst1",
+            "--slot",
+            "0",
+            "--plan",
+            str(bad_props_plan),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+
+    # 2. Symlinked waydroid.cfg must fail dry-run validation
+    outside = tmp_path / "outside.cfg"
+    outside.write_text("[waydroid]\n", encoding="utf-8")
+    (inst_dir / "waydroid.cfg").symlink_to(outside)
+    good_plan = aio_home / "good.json"
+    good_plan.write_text(
+        json.dumps({"steps": [{"action": "set_props", "set": {"ro.test": "1"}}]}),
+        encoding="utf-8",
+    )
+    res2 = subprocess.run(
+        [
+            "bash",
+            str(bridge),
+            "run-ext-tx",
+            "--appdir",
+            str(appdir),
+            "--aio-home",
+            str(aio_home),
+            "--instance",
+            "inst1",
+            "--slot",
+            "0",
+            "--plan",
+            str(good_plan),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res2.returncode != 0
+
+
+def test_bridge_client_apply_limits_and_uid_propagation(tmp_path: Path) -> None:
+    client = BridgeClient(appdir=Path("/opt/app"), aio_home=tmp_path / "aio")
+    argv_limits = client.build_argv("apply-limits", slot=2, cpu_cores=4, ram_mb=4096, eco=True)
+    assert argv_limits[2] == "apply-limits"
+    assert "--slot" in argv_limits and "2" in argv_limits
+    assert "--cpu-cores" in argv_limits and "4" in argv_limits
+    assert "--ram-mb" in argv_limits and "4096" in argv_limits
+    assert "--eco" in argv_limits and "1" in argv_limits
+
+    argv_stop_all = client.build_argv("stop-all")
+    assert "--uid" in argv_stop_all
+    assert "--gid" in argv_stop_all

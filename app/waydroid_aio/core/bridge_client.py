@@ -138,10 +138,21 @@ class BridgeClient:
                     str(kwargs["instance"]),
                     "--slot",
                     str(kwargs["slot"]),
+                    "--uid",
+                    str(kwargs.get("uid", os.getuid())),
+                    "--gid",
+                    str(kwargs.get("gid", os.getgid())),
                 ]
             )
         elif subcmd == "stop-all":
-            pass
+            argv.extend(
+                [
+                    "--uid",
+                    str(kwargs.get("uid", os.getuid())),
+                    "--gid",
+                    str(kwargs.get("gid", os.getgid())),
+                ]
+            )
         elif subcmd == "init-images":
             argv.extend(
                 [
@@ -171,6 +182,8 @@ class BridgeClient:
                     str(kwargs["plan"]),
                 ]
             )
+            if "uid" in kwargs and "gid" in kwargs:
+                argv.extend(["--uid", str(kwargs["uid"]), "--gid", str(kwargs["gid"])])
         elif subcmd == "delete-instance":
             argv.extend(
                 [
@@ -178,6 +191,23 @@ class BridgeClient:
                     str(kwargs["instance"]),
                     "--slot",
                     str(kwargs["slot"]),
+                    "--uid",
+                    str(kwargs.get("uid", os.getuid())),
+                    "--gid",
+                    str(kwargs.get("gid", os.getgid())),
+                ]
+            )
+        elif subcmd == "apply-limits":
+            argv.extend(
+                [
+                    "--slot",
+                    str(kwargs["slot"]),
+                    "--cpu-cores",
+                    str(int(kwargs.get("cpu_cores", 0))),
+                    "--ram-mb",
+                    str(int(kwargs.get("ram_mb", 0))),
+                    "--eco",
+                    "1" if kwargs.get("eco", False) else "0",
                 ]
             )
         else:
@@ -317,15 +347,40 @@ class BridgeClient:
                 ),
             )
 
-    def stop_session_sync(self) -> None:
-        """Best-effort synchronous shutdown of the session bridge on window close."""
+    async def register_lease(self) -> bool:
+        """Register this process's PID lease with the running Host Bridge session."""
+        if not self.socket_path.exists():
+            return False
+        try:
+            resp = await self._rpc("register-lease", timeout=2.0)
+            return resp.get("rc") == 0
+        except Exception:
+            return False
+
+    def release_lease_sync(self) -> None:
+        """Release this process's PID lease (bridge stays alive while other leased processes exist)."""
         if not self.socket_path.exists():
             return
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(1.0)
                 sock.connect(str(self.socket_path))
-                sock.sendall(b'{"subcmd":"shutdown"}\n')
+                sock.sendall(b'{"subcmd":"release-lease"}\n')
+        except OSError:
+            pass
+
+    def stop_session_sync(self, *, force: bool = False) -> None:
+        """Best-effort synchronous lease release / shutdown of the Host Bridge on window close."""
+        if not self.socket_path.exists():
+            return
+        payload = (
+            b'{"subcmd":"shutdown","force":true}\n' if force else b'{"subcmd":"release-lease"}\n'
+        )
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(1.0)
+                sock.connect(str(self.socket_path))
+                sock.sendall(payload)
         except OSError:
             pass
 
@@ -363,13 +418,28 @@ class BridgeClient:
             if self.socket_path.exists():
                 try:
                     return await self._session_call(argv)
-                except (OSError, ConnectionError, asyncio.TimeoutError):
-                    pass  # stale socket / dead session -> restart below
+                except asyncio.TimeoutError as exc:
+                    raise BridgeError(
+                        124,
+                        f"Timed out waiting for Host Bridge command '{argv[2]}'.",
+                        title="Host Bridge Timeout",
+                    ) from exc
+                except (OSError, ConnectionError):
+                    # Verify whether the bridge is actually still alive before restarting
+                    if await self.ping_session():
+                        return await self._session_call(argv)
             if await self._ensure_session():
                 try:
                     return await self._session_call(argv)
-                except (OSError, ConnectionError, asyncio.TimeoutError):
-                    pass
+                except asyncio.TimeoutError as exc:
+                    raise BridgeError(
+                        124,
+                        f"Timed out waiting for Host Bridge command '{argv[2]}'.",
+                        title="Host Bridge Timeout",
+                    ) from exc
+                except (OSError, ConnectionError):
+                    if await self.ping_session():
+                        return await self._session_call(argv)
 
         proc = await asyncio.create_subprocess_exec(
             *argv,
@@ -441,6 +511,8 @@ class BridgeClient:
                 instance=instance_id,
                 slot=slot,
                 plan=plan_path,
+                uid=os.getuid(),
+                gid=os.getgid(),
             )
         )
 
@@ -450,5 +522,23 @@ class BridgeClient:
                 "delete-instance",
                 instance=cfg.id,
                 slot=cfg.slot,
+            )
+        )
+
+    async def apply_limits(
+        self,
+        slot: int,
+        *,
+        cpu_cores: int = 0,
+        ram_mb: int = 0,
+        eco: bool = False,
+    ) -> str:
+        return await self._run(
+            self.build_argv(
+                "apply-limits",
+                slot=slot,
+                cpu_cores=cpu_cores,
+                ram_mb=ram_mb,
+                eco=eco,
             )
         )

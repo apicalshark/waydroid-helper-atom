@@ -13,10 +13,12 @@ set -euo pipefail
 #   waydroid-aio-bridge ensure-instance  --appdir <dir> --aio-home <dir> --instance <id> --slot <N> --uid <uid> --gid <gid>
 #   waydroid-aio-bridge ensure-instances --appdir <dir> --aio-home <dir> --instances <id:slot,...> --uid <uid> --gid <gid>
 #   waydroid-aio-bridge stop-instance    --appdir <dir> --aio-home <dir> --instance <id> --slot <N> [--uid <uid> --gid <gid>]
-#   waydroid-aio-bridge stop-all         --appdir <dir> --aio-home <dir>
-#   waydroid-aio-bridge delete-instance  --appdir <dir> --aio-home <dir> --instance <id> --slot <N>
+#   waydroid-aio-bridge stop-all         --appdir <dir> --aio-home <dir> [--uid <uid> --gid <gid>]
+#   waydroid-aio-bridge delete-instance  --appdir <dir> --aio-home <dir> --instance <id> --slot <N> [--uid <uid> --gid <gid>]
 #   waydroid-aio-bridge init-images      --appdir <dir> --aio-home <dir> --instance <id> --slot <N> --system-type <VANILLA|GAPPS> --uid <uid> --gid <gid> [--images-path <dir>]
 #   waydroid-aio-bridge run-ext-tx       --appdir <dir> --aio-home <dir> --instance <id> --slot <N> --plan <plan.json> [--dry-run] [--uid <uid> --gid <gid>]
+#   waydroid-aio-bridge apply-limits     --appdir <dir> --aio-home <dir> --slot <N> [--cpu-cores <N>] [--ram-mb <N>] [--eco <0|1>]
+#   waydroid-aio-bridge install-polkit-policy --appdir <dir> [--uninstall]
 
 export PATH="/usr/sbin:/sbin:/usr/bin:/bin:${PATH:-}"
 
@@ -124,18 +126,115 @@ validate_instance_path() {
     printf '%s\n' "$resolved_inst"
 }
 
-# Validate an images directory path (must be absolute, non-root, and not a symlink).
+# Validate that no ancestor component of a path is a symlink.
+_assert_no_symlink_ancestors() {
+    local target="$1"
+    local cur=""
+    local IFS='/'
+    local -a parts=()
+    read -r -a parts <<< "$target"
+    local part
+    for part in "${parts[@]}"; do
+        [[ -n "$part" ]] || continue
+        cur="${cur}/${part}"
+        if [[ -L "$cur" ]]; then
+            die "Refusing symlink component in path: $cur"
+        fi
+    done
+}
+
+# Derive/verify canonical --appdir. When running as root, require root ownership
+# unless running from a read-only AppImage mount matching $0's own AppDir.
+validate_appdir() {
+    local raw_appdir="$1"
+    local self_real self_appdir
+    self_real="$(realpath -- "$0" 2>/dev/null || true)"
+    self_appdir=""
+    if [[ -n "$self_real" ]]; then
+        self_appdir="$(dirname -- "$(dirname -- "$self_real")")"
+    fi
+    if [[ -z "$raw_appdir" ]]; then
+        raw_appdir="$self_appdir"
+    fi
+    [[ -n "$raw_appdir" ]] || die "Missing --appdir."
+    if [[ -L "$raw_appdir" ]]; then
+        die "Refusing symlinked --appdir: $raw_appdir"
+    fi
+    local resolved
+    resolved="$(realpath -- "$raw_appdir" 2>/dev/null || true)"
+    [[ -n "$resolved" && "$resolved" != "/" && -d "$resolved" ]] || die "Invalid --appdir '$raw_appdir'."
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+        local owner_uid mode_oct
+        owner_uid="$(stat -c '%u' -- "$resolved" 2>/dev/null || printf '65534')"
+        mode_oct="$(stat -c '%a' -- "$resolved" 2>/dev/null || printf '777')"
+        if [[ "$owner_uid" != "0" ]]; then
+            # Allow self-contained AppImage FUSE mount only if it matches $0's own AppDir and is not world-writable
+            if [[ -z "$self_appdir" || "$resolved" != "$self_appdir" ]]; then
+                die "Refusing non-root-owned --appdir '$resolved' (owner UID $owner_uid)."
+            fi
+        fi
+        # Reject world-writable appdir
+        if [[ "$(( 8#$mode_oct & 8#0002 ))" -ne 0 ]]; then
+            die "Refusing world-writable --appdir '$resolved' (mode $mode_oct)."
+        fi
+    fi
+    printf '%s\n' "$resolved"
+}
+
+# Verify that a path is a real mountpoint listed in /proc/self/mountinfo with no symlink ancestors.
+_is_verified_mountpoint() {
+    local raw_mnt="$1"
+    [[ -n "$raw_mnt" && -e "$raw_mnt" && ! -L "$raw_mnt" ]] || return 1
+    local cur=""
+    local IFS='/'
+    local -a parts=()
+    read -r -a parts <<< "$raw_mnt"
+    local part
+    for part in "${parts[@]}"; do
+        [[ -n "$part" ]] || continue
+        cur="${cur}/${part}"
+        if [[ -L "$cur" ]]; then
+            return 1
+        fi
+    done
+    local canonical
+    canonical="$(realpath -- "$raw_mnt" 2>/dev/null || true)"
+    [[ -n "$canonical" && "$canonical" != "/" ]] || return 1
+    awk -v target="$canonical" '$5 == target { found = 1; exit } END { exit(found ? 0 : 1) }' /proc/self/mountinfo 2>/dev/null
+}
+
+# Validate an images directory path: symlink-free ancestors, and either jailed inside
+# $aio_home or an existing directory owned by the calling UID.
 validate_images_path() {
     local raw_path="$1"
+    local aio_home="${2:-}"
+    local caller_uid="${3:-}"
     [[ -n "$raw_path" ]] || die "Empty images path."
-    if [[ -L "$raw_path" ]]; then
-        die "Refusing symlinked images directory: $raw_path"
+    if [[ "$raw_path" != /* ]]; then
+        die "Images path must be absolute: $raw_path"
     fi
+    _assert_no_symlink_ancestors "$raw_path"
     local resolved
     resolved="$(realpath -m -- "$raw_path")"
     [[ -n "$resolved" && "$resolved" != "/" ]] || die "Invalid images path: $raw_path"
     if [[ -L "$resolved/system.img" || -L "$resolved/vendor.img" ]]; then
         die "Refusing symlinked image file in $resolved"
+    fi
+    if [[ -n "$aio_home" ]]; then
+        local canonical_home
+        canonical_home="$(realpath -m -- "$aio_home")"
+        if [[ "$resolved" != "$canonical_home" && "$resolved" != "${canonical_home}/"* ]]; then
+            if [[ ! -d "$resolved" ]]; then
+                die "External images path must already exist: $resolved"
+            fi
+            if [[ -n "$caller_uid" ]]; then
+                local dir_uid
+                dir_uid="$(stat -c '%u' -- "$resolved" 2>/dev/null || printf '')"
+                if [[ "$dir_uid" != "$caller_uid" && "$dir_uid" != "0" ]]; then
+                    die "External images path '$resolved' is not owned by caller UID $caller_uid"
+                fi
+            fi
+        fi
     fi
     printf '%s\n' "$resolved"
 }
@@ -243,8 +342,9 @@ ensure_slot_runtime_dir() {
     local slot="$1"
     local runtime_dir
     runtime_dir="$(get_slot_runtime_dir "$slot")"
-    install -d -m 0755 /run/waydroid-aio
-    install -d -m 0755 "$runtime_dir"
+    install -d -m 0755 -o 0 -g 0 /run/waydroid-aio
+    install -d -m 0755 -o 0 -g 0 "$runtime_dir"
+    install -d -m 0755 -o 0 -g 0 "$runtime_dir/lxc"
     printf '%s\n' "$runtime_dir"
 }
 
@@ -254,7 +354,6 @@ prepare_instance_dirs() {
     local gid="$3"
 
     mkdir -p \
-        "$inst_dir/lxc" \
         "$inst_dir/overlay" \
         "$inst_dir/overlay_rw" \
         "$inst_dir/data" \
@@ -262,7 +361,6 @@ prepare_instance_dirs() {
 
     chown -h "$uid:$gid" \
         "$inst_dir" \
-        "$inst_dir/lxc" \
         "$inst_dir/overlay" \
         "$inst_dir/overlay_rw" \
         "$inst_dir/data" \
@@ -281,7 +379,7 @@ ensure_binderfs_mount() {
     # Unmount any legacy in-home mountpoints left by older versions so $inst_dir stays free of kernel mounts.
     local legacy_mnt
     for legacy_mnt in "$inst_dir/binderfs" "$inst_dir/lxc-mount"; do
-        if mountpoint -q "$legacy_mnt" 2>/dev/null; then
+        if _is_verified_mountpoint "$legacy_mnt"; then
             log "Unmounting legacy mountpoint $legacy_mnt"
             umount "$legacy_mnt" 2>/dev/null || umount -l "$legacy_mnt" 2>/dev/null || true
         fi
@@ -541,7 +639,7 @@ get_dbus_bus_name() {
 }
 
 # Query org.freedesktop.DBus.GetConnectionUnixProcessID for the slot's D-Bus name.
-# Prints the owning PID (or empty string if unowned).
+# Prints the owning PID (or empty string if unowned). Returns immediately on NameHasNoOwner.
 get_dbus_owner_pid() {
     local appdir="$1"
     local slot="$2"
@@ -551,8 +649,8 @@ get_dbus_owner_pid() {
     local py_bin="$appdir/bin/python3"
     [[ -x "$py_bin" ]] || py_bin="$(command -v python3 2>/dev/null || true)"
     if [[ -n "$py_bin" ]]; then
-        local pid
-        pid="$("$py_bin" - "$bus_name" <<'PY' 2>/dev/null || true
+        local py_out py_rc=0
+        py_out="$("$py_bin" - "$bus_name" <<'PY' 2>/dev/null
 import sys
 bus_name = sys.argv[1]
 try:
@@ -567,12 +665,24 @@ try:
         (bus_name,),
     )
     print(int(pid))
-except Exception:
-    pass
+except Exception as exc:
+    name = ""
+    if hasattr(exc, "get_dbus_name"):
+        try:
+            name = exc.get_dbus_name() or ""
+        except Exception:
+            name = ""
+    if name == "org.freedesktop.DBus.Error.NameHasNoOwner" or "NameHasNoOwner" in str(exc):
+        sys.exit(3)
+    sys.exit(1)
 PY
-)"
-        if [[ "$pid" =~ ^[0-9]+$ ]]; then
-            printf '%s\n' "$pid"
+)" || py_rc=$?
+        if (( py_rc == 3 )); then
+            # Authoritative NameHasNoOwner from D-Bus: do not fall back to busctl/dbus-send.
+            return 0
+        fi
+        if (( py_rc == 0 )) && [[ "$py_out" =~ ^[0-9]+$ ]]; then
+            printf '%s\n' "$py_out"
             return 0
         fi
     fi
@@ -596,6 +706,38 @@ PY
             return 0
         fi
     fi
+}
+
+# List active Waydroid container D-Bus slot numbers via a single ListNames query.
+list_active_dbus_slots() {
+    local appdir="$1"
+    local py_bin="$appdir/bin/python3"
+    [[ -x "$py_bin" ]] || py_bin="$(command -v python3 2>/dev/null || true)"
+    [[ -n "$py_bin" ]] || return 0
+    "$py_bin" - <<'PY' 2>/dev/null || true
+import re
+try:
+    import dbus
+    bus = dbus.SystemBus()
+    names = bus.call_blocking(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "ListNames",
+        "",
+        (),
+    )
+    for name in names:
+        s = str(name)
+        if s == "id.waydro.Container":
+            print(0)
+        else:
+            m = re.fullmatch(r"id\.waydro\.Container\.slot(\d+)", s)
+            if m:
+                print(int(m.group(1)))
+except Exception:
+    pass
+PY
 }
 
 # Inspect /proc for running `waydroid container start` processes belonging to this instance/slot.
@@ -765,7 +907,10 @@ read_instance_images_path() {
     local inst_dir="$2"
     local cfg="$inst_dir/waydroid.cfg"
 
-    if [[ -r "$cfg" ]]; then
+    if [[ -L "$cfg" ]]; then
+        die "Refusing symlinked waydroid.cfg: $cfg"
+    fi
+    if [[ -f "$cfg" && -r "$cfg" ]]; then
         local parsed
         parsed="$(awk -F= '/^[[:space:]]*images_path[[:space:]]*=/{val=$2; gsub(/^[[:space:]]+|[[:space:]]+$/, "", val); print val; exit}' "$cfg" 2>/dev/null || true)"
         if [[ -n "$parsed" ]]; then
@@ -807,20 +952,21 @@ restore_instance_ownership() {
     [[ -d "$inst_dir" && ! -L "$inst_dir" ]] || return 0
     chown -h "$uid:$gid" "$inst_dir" 2>/dev/null || true
     local child
-    for child in "$inst_dir"/*; do
+    for child in "$inst_dir"/* "$inst_dir"/.[!.]* "$inst_dir"/..?*; do
         [[ -e "$child" || -L "$child" ]] || continue
         if [[ -L "$child" ]]; then
             chown -h "$uid:$gid" "$child" 2>/dev/null || true
             continue
         fi
-        if mountpoint -q "$child" 2>/dev/null; then
+        if _is_verified_mountpoint "$child"; then
             continue
         fi
         chown -hR "$uid:$gid" "$child" 2>/dev/null || true
     done
 }
 
-# Initialize or refresh instance configs (waydroid.cfg, waydroid_base.prop, lxc/waydroid-slot<N>/config)
+# Initialize or refresh instance configs (waydroid.cfg, waydroid_base.prop,
+# and root-owned /run/waydroid-aio/slot-<N>/lxc/waydroid-slot<N>/config)
 # using already-downloaded local images without re-downloading over the network.
 ensure_instance_initialized() {
     local appdir="$1"
@@ -832,26 +978,23 @@ ensure_instance_initialized() {
     local uid="$7"
     local gid="$8"
 
-    local lxc_cfg="$inst_dir/lxc/waydroid-slot${slot}/config"
-    local need_init=0
-    local reason=""
+    local runtime_dir
+    runtime_dir="$(ensure_slot_runtime_dir "$slot")"
+    local lxc_cfg="$runtime_dir/lxc/waydroid-slot${slot}/config"
+    local need_init=1
+    local reason="regenerating root-owned LXC config in $runtime_dir/lxc"
 
     if [[ ! -f "$lxc_cfg" ]]; then
-        need_init=1
         reason="missing $lxc_cfg"
     elif [[ ! -d "$inst_dir/rootfs" ]]; then
-        need_init=1
         reason="missing rootfs directory"
     elif [[ ! -f "$inst_dir/waydroid_base.prop" ]]; then
-        need_init=1
         reason="missing waydroid_base.prop"
     elif needs_gpu_prop_refresh "$inst_dir"; then
-        need_init=1
         reason="stale nouveau GPU config while amdgpu/i915/xe render node is available"
     elif grep -Fq "$inst_dir/binderfs" "$inst_dir/waydroid.cfg" "$lxc_cfg" 2>/dev/null \
         || grep -Fq "$inst_dir/lxc-mount" "$lxc_cfg" 2>/dev/null; then
-        need_init=1
-        reason="migrating legacy binderfs/lxc-mount paths to $(get_slot_runtime_dir "$slot")"
+        reason="migrating legacy binderfs/lxc-mount paths to $runtime_dir"
     fi
 
     if (( need_init == 0 )); then
@@ -1000,6 +1143,27 @@ _rollback_failed_start() {
     stop_single_instance "$appdir" "$aio_home" "$instance_id" "$slot" "$uid" "$gid" >/dev/null 2>&1 || true
 }
 
+_ENSURE_START_OK=0
+_ENSURE_ROLLBACK_APPDIR=""
+_ENSURE_ROLLBACK_AIO_HOME=""
+_ENSURE_ROLLBACK_INSTANCE=""
+_ENSURE_ROLLBACK_SLOT=""
+_ENSURE_ROLLBACK_UID=""
+_ENSURE_ROLLBACK_GID=""
+
+_ensure_single_instance_trap() {
+    if (( _ENSURE_START_OK == 0 )); then
+        _rollback_failed_start \
+            "$_ENSURE_ROLLBACK_APPDIR" \
+            "$_ENSURE_ROLLBACK_AIO_HOME" \
+            "$_ENSURE_ROLLBACK_INSTANCE" \
+            "$_ENSURE_ROLLBACK_SLOT" \
+            "$_ENSURE_ROLLBACK_UID" \
+            "$_ENSURE_ROLLBACK_GID"
+    fi
+    trap - ERR RETURN
+}
+
 ensure_single_instance() {
     local appdir="$1"
     local aio_home="$2"
@@ -1016,24 +1180,29 @@ ensure_single_instance() {
     local inst_dir target_images
     inst_dir="$(validate_instance_path "$aio_home" "$instance_id")"
     target_images="$(read_instance_images_path "$aio_home" "$inst_dir")"
-    target_images="$(validate_images_path "$target_images")"
+    target_images="$(validate_images_path "$target_images" "$aio_home" "$uid")"
 
-    local _start_ok=0
-    # shellcheck disable=SC2064
-    trap 'if (( _start_ok == 0 )); then _rollback_failed_start "'"$appdir"'" "'"$aio_home"'" "'"$instance_id"'" "'"$slot"'" "'"$uid"'" "'"$gid"'"; fi; trap - ERR RETURN' ERR RETURN
+    _ENSURE_START_OK=0
+    _ENSURE_ROLLBACK_APPDIR="$appdir"
+    _ENSURE_ROLLBACK_AIO_HOME="$aio_home"
+    _ENSURE_ROLLBACK_INSTANCE="$instance_id"
+    _ENSURE_ROLLBACK_SLOT="$slot"
+    _ENSURE_ROLLBACK_UID="$uid"
+    _ENSURE_ROLLBACK_GID="$gid"
+    trap '_ensure_single_instance_trap' ERR RETURN
 
     prepare_instance_dirs "$inst_dir" "$uid" "$gid"
     ensure_binderfs_mount "$appdir" "$inst_dir" "$slot"
     ensure_instance_initialized "$appdir" "$aio_home" "$instance_id" "$inst_dir" "$slot" "$target_images" "$uid" "$gid"
     setup_instance_network "$appdir" "$inst_dir" "$slot"
     start_container_service "$appdir" "$aio_home" "$instance_id" "$inst_dir" "$slot" "$target_images" "$uid"
-    _start_ok=1
+    _ENSURE_START_OK=1
     trap - ERR RETURN
 }
 
 _unmount_path() {
     local mnt="$1"
-    if mountpoint -q "$mnt" 2>/dev/null; then
+    if _is_verified_mountpoint "$mnt"; then
         log "Unmounting $mnt"
         umount "$mnt" 2>/dev/null || umount -l "$mnt" 2>/dev/null || true
     fi
@@ -1145,6 +1314,7 @@ cmd_ensure_instance() {
     [[ -n "$appdir" && -n "$aio_home" && -n "$instance_id" && -n "$slot" && -n "$uid" && -n "$gid" ]] || usage
 
     require_root
+    appdir="$(validate_appdir "$appdir")"
     ensure_kernel_binder
     sync_dbus_policy "$appdir" "$uid"
     ensure_single_instance "$appdir" "$aio_home" "$instance_id" "$slot" "$uid" "$gid"
@@ -1166,6 +1336,7 @@ cmd_ensure_instances() {
     [[ -n "$appdir" && -n "$aio_home" && -n "$instances_csv" && -n "$uid" && -n "$gid" ]] || usage
 
     require_root
+    appdir="$(validate_appdir "$appdir")"
     ensure_kernel_binder
     sync_dbus_policy "$appdir" "$uid"
 
@@ -1205,6 +1376,7 @@ cmd_stop_instance() {
     [[ -n "$appdir" && -n "$aio_home" && -n "$instance_id" && -n "$slot" ]] || usage
 
     require_root
+    appdir="$(validate_appdir "$appdir")"
     stop_single_instance "$appdir" "$aio_home" "$instance_id" "$slot" "$uid" "$gid"
     cleanup_dbus_policy_if_idle "$appdir"
 }
@@ -1226,6 +1398,7 @@ cmd_delete_instance() {
     [[ -n "$appdir" && -n "$aio_home" && -n "$instance_id" && -n "$slot" ]] || usage
 
     require_root
+    appdir="$(validate_appdir "$appdir")"
     validate_instance_id "$instance_id"
     validate_slot "$slot"
 
@@ -1235,7 +1408,7 @@ cmd_delete_instance() {
     stop_single_instance "$appdir" "$aio_home" "$instance_id" "$slot" "$uid" "$gid" || true
 
     if [[ -d "$inst_dir" && ! -L "$inst_dir" ]]; then
-        if mountpoint -q "$inst_dir/binderfs" 2>/dev/null || mountpoint -q "$inst_dir/lxc-mount" 2>/dev/null; then
+        if _is_verified_mountpoint "$inst_dir/binderfs" || _is_verified_mountpoint "$inst_dir/lxc-mount"; then
             die "Refusing to delete '$inst_dir' while mountpoints are still active."
         fi
         log "Removing instance directory '$inst_dir'"
@@ -1245,11 +1418,13 @@ cmd_delete_instance() {
 }
 
 cmd_stop_all() {
-    local appdir="" aio_home=""
+    local appdir="" aio_home="" uid="" gid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --appdir)   appdir="${2:-}"; shift 2 ;;
             --aio-home) aio_home="${2:-}"; shift 2 ;;
+            --uid)      uid="${2:-}"; shift 2 ;;
+            --gid)      gid="${2:-}"; shift 2 ;;
             *)          die "Unknown option for stop-all: $1" ;;
         esac
     done
@@ -1257,12 +1432,19 @@ cmd_stop_all() {
     [[ -n "$appdir" && -n "$aio_home" ]] || usage
 
     require_root
+    appdir="$(validate_appdir "$appdir")"
+    if [[ -n "$uid" ]]; then
+        validate_numeric_id "uid" "$uid"
+    fi
+    if [[ -n "$gid" ]]; then
+        validate_numeric_id "gid" "$gid"
+    fi
 
     declare -A seen_slots=()
 
     # 1. Stop all instances recorded in instances.json
     local instances_json="$aio_home/instances.json"
-    if [[ -r "$instances_json" ]]; then
+    if [[ -r "$instances_json" && ! -L "$instances_json" ]]; then
         local py_bin="$appdir/bin/python3"
         [[ -x "$py_bin" ]] || py_bin="$(command -v python3 2>/dev/null || true)"
         if [[ -n "$py_bin" ]]; then
@@ -1270,7 +1452,7 @@ cmd_stop_all() {
             while read -r inst_id inst_slot; do
                 [[ -n "$inst_id" && "$inst_slot" =~ ^[0-9]+$ ]] || continue
                 seen_slots["$inst_slot"]=1
-                stop_single_instance "$appdir" "$aio_home" "$inst_id" "$inst_slot" || true
+                stop_single_instance "$appdir" "$aio_home" "$inst_id" "$inst_slot" "$uid" "$gid" || true
             done < <("$py_bin" - "$instances_json" <<'PY' 2>/dev/null || true
 import json, sys
 with open(sys.argv[1], "r", encoding="utf-8") as f:
@@ -1297,21 +1479,23 @@ PY
         [[ "$slot_num" =~ ^[0-9]+$ ]] || continue
         if [[ -z "${seen_slots[$slot_num]:-}" ]]; then
             seen_slots["$slot_num"]=1
-            stop_single_instance "$appdir" "$aio_home" "slot-${slot_num}" "$slot_num" || true
+            stop_single_instance "$appdir" "$aio_home" "slot-${slot_num}" "$slot_num" "$uid" "$gid" || true
         fi
     done
 
-    for slot_num in $(seq 0 14); do
-        if [[ -z "${seen_slots[$slot_num]:-}" ]] && [[ -n "$(get_dbus_owner_pid "$appdir" "$slot_num")" ]]; then
+    # Single org.freedesktop.DBus.ListNames query instead of 15 sequential D-Bus probes
+    while read -r slot_num; do
+        [[ "$slot_num" =~ ^[0-9]+$ ]] || continue
+        if [[ -z "${seen_slots[$slot_num]:-}" ]]; then
             seen_slots["$slot_num"]=1
-            stop_single_instance "$appdir" "$aio_home" "slot-${slot_num}" "$slot_num" || true
+            stop_single_instance "$appdir" "$aio_home" "slot-${slot_num}" "$slot_num" "$uid" "$gid" || true
         fi
-    done
+    done < <(list_active_dbus_slots "$appdir")
 
     # 3. Sweep any remaining legacy in-home mounts and /run/waydroid-aio/slot-*
     local legacy_dir
     for legacy_dir in "$aio_home"/instances/*; do
-        [[ -d "$legacy_dir" ]] || continue
+        [[ -d "$legacy_dir" && ! -L "$legacy_dir" ]] || continue
         _unmount_path "$legacy_dir/binderfs"
         _unmount_path "$legacy_dir/lxc-mount"
     done
@@ -1343,6 +1527,7 @@ cmd_init_images() {
     [[ -n "$appdir" && -n "$aio_home" && -n "$instance_id" && -n "$slot" && -n "$system_type" && -n "$uid" && -n "$gid" ]] || usage
 
     require_root
+    appdir="$(validate_appdir "$appdir")"
     validate_instance_id "$instance_id"
     validate_slot "$slot"
     validate_system_type "$system_type"
@@ -1351,7 +1536,7 @@ cmd_init_images() {
 
     local inst_dir target_images
     inst_dir="$(validate_instance_path "$aio_home" "$instance_id")"
-    target_images="$(validate_images_path "${images_path:-$aio_home/images}")"
+    target_images="$(validate_images_path "${images_path:-$aio_home/images}" "$aio_home" "$uid")"
 
     mkdir -p "$target_images"
     prepare_instance_dirs "$inst_dir" "$uid" "$gid"
@@ -1370,8 +1555,14 @@ cmd_init_images() {
     local rc=0
     "$appdir/bin/python3" -u "$appdir/bin/waydroid" init -s "$system_type" -f || rc=$?
 
-    # Restore user ownership on images/ and instance directory (no-dereference, skipping active mountpoints).
-    chown -hR "$uid:$gid" "$target_images" 2>/dev/null || true
+    # Restore user ownership strictly on target_images and verified non-symlink image files.
+    chown -h "$uid:$gid" "$target_images" 2>/dev/null || true
+    local img_file
+    for img_file in system.img vendor.img image-meta.json; do
+        if [[ -f "$target_images/$img_file" && ! -L "$target_images/$img_file" ]]; then
+            chown -h "$uid:$gid" "$target_images/$img_file" 2>/dev/null || true
+        fi
+    done
     restore_instance_ownership "$inst_dir" "$uid" "$gid"
 
     if (( rc != 0 )); then
@@ -1401,25 +1592,55 @@ cmd_run_ext_tx() {
 
     validate_instance_id "$instance_id"
     validate_slot "$slot"
-    [[ -f "$plan_path" ]] || die "Transaction plan not found: $plan_path"
+    if (( dry_run == 0 )); then
+        require_root
+        appdir="$(validate_appdir "$appdir")"
+    fi
+    [[ -f "$plan_path" && ! -L "$plan_path" ]] || die "Transaction plan not found or is a symlink: $plan_path"
 
-    local inst_dir="$aio_home/instances/$instance_id"
+    local inst_dir
+    inst_dir="$(validate_instance_path "$aio_home" "$instance_id")"
     local py_bin="$appdir/bin/python3"
     [[ -x "$py_bin" ]] || py_bin="$(command -v python3 2>/dev/null || true)"
     [[ -n "$py_bin" ]] || die "python3 binary not found for run-ext-tx."
 
-    # Validate plan & enforce strict path-jail BEFORE requiring root or touching the filesystem.
-    "$py_bin" - "$aio_home" "$instance_id" "$plan_path" <<'PY' || die "Extension transaction plan validation failed."
+    if (( dry_run == 0 )); then
+        local target_images
+        target_images="$(read_instance_images_path "$aio_home" "$inst_dir")"
+        target_images="$(validate_images_path "$target_images" "$aio_home" "$uid")"
+        export WAYDROID_AIO_HOME="$aio_home"
+        export WAYDROID_AIO_IMAGE_POOL="$target_images"
+        export WAYDROID_AIO_INSTANCE="$instance_id"
+        export WAYDROID_AIO_INSTANCE_DIR="$inst_dir"
+        export WAYDROID_AIO_SLOT="$slot"
+        WAYDROID_AIO_RUNTIME_DIR="$(get_slot_runtime_dir "$slot")"
+        export WAYDROID_AIO_RUNTIME_DIR
+    fi
+
+    # Unified single-read (O_NOFOLLOW + S_ISREG) validation and dirfd-pinned execution.
+    "$py_bin" - "$appdir" "$aio_home" "$instance_id" "$slot" "$plan_path" "$dry_run" <<'PY' || die "Extension transaction failed."
+import configparser
+import errno
+import fcntl
+import glob
 import json
 import os
 import re
+import shutil
+import stat
+import subprocess
 import sys
 import tarfile
+import tempfile
+from contextlib import contextmanager, nullcontext
 from pathlib import Path, PurePosixPath
 
-aio_home = Path(sys.argv[1]).resolve()
-instance_id = sys.argv[2]
-plan_file = Path(sys.argv[3])
+appdir = Path(sys.argv[1]).resolve()
+aio_home = Path(sys.argv[2]).resolve()
+instance_id = sys.argv[3]
+slot = sys.argv[4]
+plan_file = Path(sys.argv[5])
+dry_run = sys.argv[6] == "1"
 
 instances_root = aio_home / "instances"
 inst_raw = instances_root / instance_id
@@ -1430,6 +1651,11 @@ inst_dir = inst_raw.resolve()
 if inst_dir == instances_root or not inst_dir.is_relative_to(instances_root):
     sys.stderr.write(f"[waydroid-aio-bridge] ERROR: Instance directory escapes {instances_root}: {inst_dir}\n")
     sys.exit(1)
+
+if not dry_run:
+    if plan_file.is_symlink() or not plan_file.resolve().is_relative_to(aio_home):
+        sys.stderr.write(f"[waydroid-aio-bridge] ERROR: Plan file must reside inside {aio_home}: {plan_file}\n")
+        sys.exit(1)
 
 ALLOWED_ACTIONS = {
     "rm_overlay_manifest",
@@ -1446,21 +1672,50 @@ ALLOWED_ACTIONS = {
 }
 SYSCALL_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 PACKAGE_RE = re.compile(r"^[A-Za-z0-9_.]+$")
+PROP_KEY_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
-overlay_dir = inst_dir / "overlay"
-overlay_rw_dir = inst_dir / "overlay_rw"
+overlay = inst_dir / "overlay"
+overlay_rw = inst_dir / "overlay_rw"
 data_dir = inst_dir / "data"
+cache_root = (aio_home / "cache").resolve()
 for jail_name, jail_path in (
-    ("overlay", overlay_dir),
-    ("overlay_rw", overlay_rw_dir),
+    ("overlay", overlay),
+    ("overlay_rw", overlay_rw),
     ("data", data_dir),
 ):
     if jail_path.is_symlink() or jail_path.resolve() != jail_path:
         sys.stderr.write(f"[waydroid-aio-bridge] ERROR: Jail root {jail_name!r} must not be a symlink: {jail_path}\n")
         sys.exit(1)
 
+if (inst_dir / "waydroid.cfg").is_symlink():
+    sys.stderr.write(f"[waydroid-aio-bridge] ERROR: Refusing symlinked waydroid.cfg: {inst_dir / 'waydroid.cfg'}\n")
+    sys.exit(1)
 
-def validate_jailed(base: Path, raw_path: object, ctx: str) -> Path:
+
+def _open_regular_nofollow(path: Path, dir_fd: int | None = None) -> int:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(path), flags, dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Refusing non-regular file: {path}")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_plan_once(path: Path) -> dict:
+    fd = _open_regular_nofollow(path)
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        raw = fh.read()
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("steps"), list):
+        raise ValueError("Transaction plan must be a JSON object with a 'steps' list")
+    return parsed
+
+
+def jailed(base: Path, raw_path: object, ctx: str = "tx") -> Path:
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise ValueError(f"{ctx}: path must be a non-empty string")
     if "\x00" in raw_path:
@@ -1485,11 +1740,20 @@ def validate_jailed(base: Path, raw_path: object, ctx: str) -> Path:
     return normalized
 
 
-try:
-    plan = json.loads(plan_file.read_text(encoding="utf-8"))
-    if not isinstance(plan, dict) or not isinstance(plan.get("steps"), list):
-        raise ValueError("Transaction plan must be a JSON object with a 'steps' list")
+def validate_prop_key(key: object, ctx: str) -> str:
+    if not isinstance(key, str) or not PROP_KEY_RE.fullmatch(key):
+        raise ValueError(f"{ctx}: invalid property key: {key!r}")
+    return key
 
+
+def validate_prop_value(value: object, ctx: str) -> str:
+    s = str(value)
+    if any(ch in s for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"{ctx}: property value contains forbidden control characters")
+    return s
+
+
+def validate_plan(plan: dict) -> None:
     for idx, step in enumerate(plan["steps"]):
         if not isinstance(step, dict):
             raise ValueError(f"Step {idx} must be a JSON object")
@@ -1502,7 +1766,7 @@ try:
             if not isinstance(files, list):
                 raise ValueError(f"Step {idx} ({op}): 'files' must be a list")
             for rel in files:
-                validate_jailed(overlay_dir, rel, f"step {idx} ({op})")
+                jailed(overlay, rel, f"step {idx} ({op})")
         elif op == "extract_overlay":
             archive = step.get("archive")
             if not isinstance(archive, str) or not archive.strip():
@@ -1510,46 +1774,49 @@ try:
             archive_path = Path(archive)
             if archive_path.is_symlink():
                 raise ValueError(f"Step {idx} (extract_overlay): archive must not be a symlink")
+            if not dry_run and not archive_path.resolve().is_relative_to(cache_root):
+                raise ValueError(f"Step {idx}: extract_overlay: archive escapes staging cache {cache_root}: {archive!r}")
             if archive_path.is_file():
-                with tarfile.open(archive_path, "r:*") as tf:
-                    members = tf.getmembers()
-                    symlink_paths = set()
-                    member_paths = []
-                    for member in members:
-                        if member.isdev() or member.isfifo():
-                            raise ValueError(f"step {idx} (extract_overlay): special file rejected: {member.name!r}")
-                        if member.name in (".", "./"):
-                            continue
-                        norm_member = validate_jailed(overlay_dir, member.name, f"step {idx} (extract_overlay)")
-                        member_paths.append(norm_member)
-                        if member.issym():
-                            if not member.linkname or "\x00" in member.linkname or member.linkname.startswith("/") or PurePosixPath(member.linkname).is_absolute():
-                                raise ValueError(f"step {idx} (extract_overlay): unsafe symlink target {member.linkname!r}")
-                            sym_target = Path(os.path.normpath(norm_member.parent / member.linkname))
-                            if sym_target != overlay_dir and not sym_target.is_relative_to(overlay_dir):
-                                raise ValueError(f"step {idx} (extract_overlay): symlink target escapes {overlay_dir}: {member.linkname!r}")
-                            symlink_paths.add(norm_member)
-                        if member.islnk() and member.linkname:
-                            validate_jailed(overlay_dir, member.linkname, f"step {idx} (extract_overlay hardlink)")
-                    if symlink_paths:
-                        for norm_member in member_paths:
-                            for parent in norm_member.parents:
-                                if parent == overlay_dir:
-                                    break
-                                if parent in symlink_paths:
-                                    raise ValueError(f"step {idx} (extract_overlay): member traverses archive symlink {parent}")
+                fd = _open_regular_nofollow(archive_path)
+                with os.fdopen(fd, "rb") as raw_fh:
+                    with tarfile.open(fileobj=raw_fh, mode="r:*") as tf:
+                        symlink_paths = set()
+                        member_paths = []
+                        for member in tf.getmembers():
+                            if member.isdev() or member.isfifo():
+                                raise ValueError(f"step {idx} (extract_overlay): special file rejected: {member.name!r}")
+                            if member.name in (".", "./"):
+                                continue
+                            norm_member = jailed(overlay, member.name, f"step {idx} (extract_overlay)")
+                            member_paths.append(norm_member)
+                            if member.issym():
+                                if not member.linkname or "\x00" in member.linkname or member.linkname.startswith("/") or PurePosixPath(member.linkname).is_absolute():
+                                    raise ValueError(f"step {idx} (extract_overlay): unsafe symlink target {member.linkname!r}")
+                                sym_target = Path(os.path.normpath(norm_member.parent / member.linkname))
+                                if sym_target != overlay and not sym_target.is_relative_to(overlay):
+                                    raise ValueError(f"step {idx} (extract_overlay): symlink target escapes {overlay}: {member.linkname!r}")
+                                symlink_paths.add(norm_member)
+                            if member.islnk() and member.linkname:
+                                jailed(overlay, member.linkname, f"step {idx} (extract_overlay hardlink)")
+                        if symlink_paths:
+                            for norm_member in member_paths:
+                                for parent in norm_member.parents:
+                                    if parent == overlay:
+                                        break
+                                    if parent in symlink_paths:
+                                        raise ValueError(f"step {idx} (extract_overlay): member traverses archive symlink {parent}")
         elif op == "rm_overlay_rw":
             paths = step.get("paths")
             if not isinstance(paths, list):
                 raise ValueError(f"Step {idx} (rm_overlay_rw): 'paths' must be a list")
             for rel in paths:
-                validate_jailed(overlay_rw_dir, rel, f"step {idx} (rm_overlay_rw)")
+                jailed(overlay_rw, rel, f"step {idx} (rm_overlay_rw)")
         elif op == "rm_data":
             paths = step.get("paths")
             if not isinstance(paths, list):
                 raise ValueError(f"Step {idx} (rm_data): 'paths' must be a list")
             for rel in paths:
-                validate_jailed(data_dir, rel, f"step {idx} (rm_data)")
+                jailed(data_dir, rel, f"step {idx} (rm_data)")
         elif op == "cp_to_data":
             src = step.get("src")
             dest = step.get("dest")
@@ -1558,12 +1825,24 @@ try:
             src_path = Path(src)
             if src_path.is_symlink():
                 raise ValueError(f"Step {idx} (cp_to_data): source must not be a symlink: {src!r}")
-            cache_root = (aio_home / "cache").resolve()
             if not src_path.resolve().is_relative_to(cache_root):
-                raise ValueError(f"Step {idx} (cp_to_data): source escapes staging cache {cache_root}: {src!r}")
-            dest_path = validate_jailed(data_dir, dest, f"step {idx} (cp_to_data)")
+                raise ValueError(f"Step {idx} (cp_to_data): Copy source escapes staging cache {cache_root}: {src!r}")
+            dest_path = jailed(data_dir, dest, f"step {idx} (cp_to_data)")
             if dest_path.is_symlink():
                 raise ValueError(f"Step {idx} (cp_to_data): destination is a symlink: {dest!r}")
+        elif op == "set_props":
+            remove_keys = step.get("remove", [])
+            if not isinstance(remove_keys, list):
+                raise ValueError(f"Step {idx} (set_props): 'remove' must be a list")
+            for k in remove_keys:
+                validate_prop_key(k, f"step {idx} (set_props remove)")
+            set_map = step.get("set", {})
+            if not isinstance(set_map, dict):
+                raise ValueError(f"Step {idx} (set_props): 'set' must be a dict")
+            for k, v in set_map.items():
+                validate_prop_key(k, f"step {idx} (set_props set)")
+                if v is not None and v != "":
+                    validate_prop_value(v, f"step {idx} (set_props set)")
         elif op == "update_seccomp":
             for field in ("allow", "restore"):
                 names = step.get(field, [])
@@ -1577,71 +1856,21 @@ try:
                 isinstance(pkg, str) and PACKAGE_RE.fullmatch(pkg) for pkg in apks
             ):
                 raise ValueError(f"Step {idx} ({op}): 'apks' must be a list of valid Android package names")
+
+
+try:
+    plan = _read_plan_once(plan_file)
+    validate_plan(plan)
 except Exception as exc:
     sys.stderr.write(f"[waydroid-aio-bridge] ERROR: {exc}\n")
     sys.exit(1)
-PY
 
-    if (( dry_run == 1 )); then
-        log "Dry-run validation passed for instance '$instance_id' (slot $slot)."
-        return 0
-    fi
+if dry_run:
+    sys.exit(0)
 
-    require_root
-
-    local target_images
-    target_images="$(read_instance_images_path "$aio_home" "$inst_dir")"
-
-    export WAYDROID_AIO_HOME="$aio_home"
-    export WAYDROID_AIO_IMAGE_POOL="$target_images"
-    export WAYDROID_AIO_INSTANCE="$instance_id"
-    export WAYDROID_AIO_INSTANCE_DIR="$inst_dir"
-    export WAYDROID_AIO_SLOT="$slot"
-    WAYDROID_AIO_RUNTIME_DIR="$(get_slot_runtime_dir "$slot")"
-    export WAYDROID_AIO_RUNTIME_DIR
-
-    "$py_bin" - "$appdir" "$aio_home" "$instance_id" "$slot" "$plan_path" <<'PY'
-import configparser
-import errno
-import fcntl
-import glob
-import json
-import os
-import re
-import shutil
-import subprocess
-import sys
-import tarfile
-import tempfile
-from contextlib import contextmanager, nullcontext
-from pathlib import Path, PurePosixPath
-
-appdir = Path(sys.argv[1]).resolve()
-aio_home = Path(sys.argv[2]).resolve()
-instance_id = sys.argv[3]
-slot = sys.argv[4]
-plan_file = Path(sys.argv[5])
-
-instances_root = aio_home / "instances"
-inst_raw = instances_root / instance_id
-if inst_raw.is_symlink():
-    sys.exit(f"Error: Instance directory must not be a symlink: {inst_raw}")
-inst_dir = inst_raw.resolve()
-if inst_dir == instances_root or not inst_dir.is_relative_to(instances_root):
-    sys.exit(f"Error: Instance directory escapes {instances_root}: {inst_dir}")
-
-overlay = inst_dir / "overlay"
-overlay_rw = inst_dir / "overlay_rw"
-data_dir = inst_dir / "data"
-for jail_name, jail_path in (
-    ("overlay", overlay),
-    ("overlay_rw", overlay_rw),
-    ("data", data_dir),
-):
-    if jail_path.is_symlink() or jail_path.resolve() != jail_path:
-        sys.exit(f"Error: Jail root {jail_name!r} must not be a symlink: {jail_path}")
-
-seccomp_profile = inst_dir / "lxc" / f"waydroid-slot{slot}" / "waydroid.seccomp"
+# Live root execution using pinned directory file descriptors (dirfd) and root-owned /run/waydroid-aio/tx-* staging.
+seccomp_dir = Path(f"/run/waydroid-aio/slot-{slot}/lxc/waydroid-slot{slot}")
+seccomp_profile = seccomp_dir / "waydroid.seccomp"
 disabled_rule = b"# Waydroid AIO seccomp_allow: "
 waydroid_py = str(appdir / "bin" / "python3") if (appdir / "bin" / "python3").is_file() else sys.executable
 waydroid_bin = str(appdir / "bin" / "waydroid") if (appdir / "bin" / "waydroid").is_file() else "waydroid"
@@ -1653,25 +1882,10 @@ def waydroid_cmd(*args: str) -> list[str]:
     return ["waydroid", *args]
 
 
-def jailed(base: Path, relative: str) -> Path:
-    if not isinstance(relative, str) or not relative.strip() or "\x00" in relative:
-        raise ValueError(f"Invalid path in {base}: {relative!r}")
-    if relative.startswith("/") or PurePosixPath(relative).is_absolute():
-        raise ValueError(f"Absolute path rejected in {base}: {relative!r}")
-    if ".." in PurePosixPath(relative).parts:
-        raise ValueError(f"Path traversal rejected in {base}: {relative!r}")
-    path = Path(os.path.normpath(base / relative))
-    if not path.is_relative_to(base) or path == base:
-        raise ValueError(f"Invalid path in {base}: {relative!r}")
-    ancestor = path.parent
-    while ancestor != base and not ancestor.exists() and not ancestor.is_symlink():
-        if ancestor == ancestor.parent:
-            break
-        ancestor = ancestor.parent
-    if ancestor.exists() or ancestor.is_symlink():
-        if not ancestor.resolve().is_relative_to(base):
-            raise ValueError(f"Path leaves {base}: {relative!r}")
-    return path
+def _open_dirfd(path: Path) -> int:
+    path.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+    return os.open(str(path), flags)
 
 
 def tree(path: Path):
@@ -1681,16 +1895,22 @@ def tree(path: Path):
             yield from tree(child)
 
 
-def remove(path: Path) -> None:
-    if path.is_symlink() or not path.is_dir():
-        path.unlink(missing_ok=True)
-    else:
-        shutil.rmtree(path)
-
-
-def remove_empty(path: Path) -> bool:
+def _unlink_in_dirfd(dir_fd: int, base: Path, target: Path) -> None:
+    rel = str(target.relative_to(base))
     try:
-        path.rmdir()
+        st = os.lstat(rel, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+        shutil.rmtree(target)
+    else:
+        os.unlink(rel, dir_fd=dir_fd)
+
+
+def _rmdir_empty_in_dirfd(dir_fd: int, base: Path, target: Path) -> bool:
+    rel = str(target.relative_to(base))
+    try:
+        os.rmdir(rel, dir_fd=dir_fd)
         return True
     except FileNotFoundError:
         return False
@@ -1705,30 +1925,20 @@ def run(*argv: str) -> None:
 
 
 def syscall_names(names) -> set[str]:
-    if not isinstance(names, list) or not all(
-        isinstance(n, str) and re.fullmatch(r"[a-z_][a-z0-9_]*", n) for n in names
-    ):
-        raise ValueError("Expected a list of syscall names")
     return set(names)
 
 
 def package_names(names) -> list[str]:
-    if not isinstance(names, list) or not all(
-        isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9_.]+", n) for n in names
-    ):
-        raise ValueError("Expected a list of valid Android package names")
     return list(names)
 
 
 @contextmanager
-def seccomp_lock():
-    inst_dir.mkdir(parents=True, exist_ok=True)
-    fd = os.open(inst_dir, os.O_DIRECTORY | os.O_RDONLY)
+def seccomp_lock(inst_fd: int):
+    fcntl.flock(inst_fd, fcntl.LOCK_EX)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
-        os.close(fd)
+        fcntl.flock(inst_fd, fcntl.LOCK_UN)
 
 
 def update_seccomp_rules(original: bytes, allow: set[str], restore: set[str]) -> bytes:
@@ -1748,9 +1958,10 @@ def update_seccomp_rules(original: bytes, allow: set[str], restore: set[str]) ->
 
 
 class Journal:
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, base_fds: dict[Path, int]) -> None:
         self.directory = directory
-        self.entries: list[tuple[Path, dict[Path, bool], set[Path], tuple[Path, ...]]] = []
+        self.base_fds = base_fds
+        self.entries: list[tuple[Path, Path, dict[Path, bool], set[Path], tuple[Path, ...]]] = []
 
     def save(self, base: Path, paths, removed_trees=()) -> None:
         path_set = set(paths)
@@ -1780,94 +1991,118 @@ class Journal:
                 input=names,
                 check=True,
             )
-        self.entries.append((archive, existing, missing, tuple(removed_trees)))
+        self.entries.append((base, archive, existing, missing, tuple(removed_trees)))
 
     def restore(self) -> None:
-        for archive, existing, missing, removed_trees in reversed(self.entries):
+        for base, archive, existing, missing, removed_trees in reversed(self.entries):
+            dfd = self.base_fds.get(base)
             for p in removed_trees:
-                remove(p)
+                if dfd is not None and p.is_relative_to(base) and p != base:
+                    _unlink_in_dirfd(dfd, base, p)
+                elif p.is_symlink() or not p.is_dir():
+                    p.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(p, ignore_errors=True)
             for p in sorted(missing, key=lambda item: len(item.parts), reverse=True):
                 if p.is_dir() and not p.is_symlink():
-                    remove_empty(p)
+                    if dfd is not None and p.is_relative_to(base) and p != base:
+                        _rmdir_empty_in_dirfd(dfd, base, p)
+                    else:
+                        try:
+                            p.rmdir()
+                        except OSError:
+                            pass
                 else:
-                    p.unlink(missing_ok=True)
+                    if dfd is not None and p.is_relative_to(base) and p != base:
+                        try:
+                            os.unlink(str(p.relative_to(base)), dir_fd=dfd)
+                        except FileNotFoundError:
+                            pass
+                    else:
+                        p.unlink(missing_ok=True)
             for p, was_dir in existing.items():
                 if os.path.lexists(p) and (p.is_symlink() or not p.is_dir() or not was_dir):
-                    remove(p)
+                    if dfd is not None and p.is_relative_to(base) and p != base:
+                        _unlink_in_dirfd(dfd, base, p)
+                    elif p.is_symlink() or not p.is_dir():
+                        p.unlink(missing_ok=True)
+                    else:
+                        shutil.rmtree(p, ignore_errors=True)
             if existing:
                 run("tar", "-C", "/", "--delay-directory-restore", "-xpf", str(archive))
 
 
-def apply_step(step: dict, journal: Journal) -> None:
+def apply_step(step: dict, journal: Journal, base_fds: dict[Path, int]) -> None:
     op = step["action"]
+    inst_fd = base_fds[inst_dir]
+    overlay_fd = base_fds[overlay]
+    data_fd = base_fds[data_dir]
+
     if op in ("rm_overlay_manifest", "rm_overlay"):
         paths = [jailed(overlay, name) for name in step["files"] if name]
         journal.save(inst_dir, paths)
         for p in paths:
             if op == "rm_overlay":
-                remove(p)
+                _unlink_in_dirfd(overlay_fd, overlay, p)
                 continue
             if not os.path.lexists(p):
                 continue
             if p.is_dir() and not p.is_symlink():
-                remove_empty(p)
+                _rmdir_empty_in_dirfd(overlay_fd, overlay, p)
             else:
-                p.unlink(missing_ok=True)
+                try:
+                    os.unlink(str(p.relative_to(overlay)), dir_fd=overlay_fd)
+                except FileNotFoundError:
+                    pass
             parent = p.parent
-            while parent != overlay and remove_empty(parent):
+            while parent != overlay and _rmdir_empty_in_dirfd(overlay_fd, overlay, parent):
                 parent = parent.parent
     elif op == "extract_overlay":
-        archive = step["archive"]
-        archive_path = Path(archive)
-        if archive_path.is_symlink():
-            raise ValueError(f"extract_overlay: archive must not be a symlink: {archive}")
-        cache_root = (aio_home / "cache").resolve()
-        if not archive_path.resolve().is_relative_to(cache_root):
-            raise ValueError(f"extract_overlay: archive escapes staging cache {cache_root}: {archive}")
-        # Open pinned FD once (O_NOFOLLOW) so validation, journaling, and extraction are single-pass and TOCTOU-free.
-        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(archive_path), open_flags)
-        try:
-            with os.fdopen(fd, "rb") as raw_fh:
-                fd = -1
-                with tarfile.open(fileobj=raw_fh, mode="r:*") as tf:
-                    members = tf.getmembers()
-                    paths = {overlay}
-                    symlink_paths = set()
-                    member_paths = []
-                    for member in members:
+        archive_path = Path(step["archive"])
+        fd = _open_regular_nofollow(archive_path)
+        with os.fdopen(fd, "rb") as raw_fh:
+            is_uncompressed = archive_path.name.endswith(".tar")
+            mode = "r|" if is_uncompressed else "r:*"
+            if is_uncompressed:
+                # Single-pass streaming extraction into overlay with rollback journal
+                extracted_paths: list[Path] = []
+                symlink_paths: set[Path] = set()
+                with tarfile.open(fileobj=raw_fh, mode=mode) as tf:
+                    for member in tf:
                         if member.isdev() or member.isfifo():
                             raise ValueError(f"extract_overlay: special file rejected: {member.name!r}")
-                        if member.name not in (".", "./"):
-                            norm_member = jailed(overlay, member.name)
-                            paths.add(norm_member)
-                            member_paths.append(norm_member)
-                            if member.issym():
-                                if not member.linkname or "\x00" in member.linkname or member.linkname.startswith("/") or PurePosixPath(member.linkname).is_absolute():
-                                    raise ValueError(f"extract_overlay: unsafe symlink target {member.linkname!r}")
-                                sym_target = Path(os.path.normpath(norm_member.parent / member.linkname))
-                                if sym_target != overlay and not sym_target.is_relative_to(overlay):
-                                    raise ValueError(f"extract_overlay: symlink target escapes {overlay}: {member.linkname!r}")
-                                symlink_paths.add(norm_member)
+                        if member.name in (".", "./"):
+                            continue
+                        norm_member = jailed(overlay, member.name)
+                        for parent in norm_member.parents:
+                            if parent == overlay:
+                                break
+                            if parent in symlink_paths:
+                                raise ValueError(f"extract_overlay: member traverses archive symlink {parent}")
+                        if member.issym():
+                            if not member.linkname or "\x00" in member.linkname or member.linkname.startswith("/") or PurePosixPath(member.linkname).is_absolute():
+                                raise ValueError(f"extract_overlay: unsafe symlink target {member.linkname!r}")
+                            sym_target = Path(os.path.normpath(norm_member.parent / member.linkname))
+                            if sym_target != overlay and not sym_target.is_relative_to(overlay):
+                                raise ValueError(f"extract_overlay: symlink target escapes {overlay}: {member.linkname!r}")
+                            symlink_paths.add(norm_member)
                         if member.islnk() and member.linkname:
                             jailed(overlay, member.linkname)
-                    if symlink_paths:
-                        for norm_member in member_paths:
-                            for parent in norm_member.parents:
-                                if parent == overlay:
-                                    break
-                                if parent in symlink_paths:
-                                    raise ValueError(
-                                        f"extract_overlay: member traverses archive symlink {parent}"
-                                    )
+                        journal.save(inst_dir, [norm_member])
+                        tf.extract(member, path=overlay, filter="tar")
+                        extracted_paths.append(norm_member)
+            else:
+                with tarfile.open(fileobj=raw_fh, mode=mode) as tf:
+                    members = tf.getmembers()
+                    paths = {overlay}
+                    for member in members:
+                        if member.name not in (".", "./"):
+                            paths.add(jailed(overlay, member.name))
                     journal.save(inst_dir, paths)
-                    overlay.mkdir(parents=True, exist_ok=True)
                     tf.extractall(path=overlay, members=members, filter="tar")
-        finally:
-            if fd >= 0:
-                os.close(fd)
     elif op in ("rm_overlay_rw", "rm_data"):
         base = overlay_rw if op == "rm_overlay_rw" else data_dir
+        dfd = base_fds[base]
         matches = set()
         for pattern in step["paths"]:
             jailed(base, pattern)
@@ -1876,14 +2111,9 @@ def apply_step(step: dict, journal: Journal) -> None:
                     matches.add(jailed(base, match))
         journal.save(base, (entry for p in matches for entry in tree(p)), removed_trees=matches)
         for p in matches:
-            remove(p)
+            _unlink_in_dirfd(dfd, base, p)
     elif op == "cp_to_data":
         src = Path(step["src"])
-        if src.is_symlink():
-            raise ValueError(f"Copy source must not be a symbolic link: {src}")
-        cache_root = (aio_home / "cache").resolve()
-        if not src.resolve().is_relative_to(cache_root):
-            raise ValueError(f"Copy source escapes staging cache {cache_root}: {src}")
         dest = jailed(data_dir, step["dest"])
         if dest.is_symlink():
             raise ValueError(f"Copy destination is a symbolic link: {dest}")
@@ -1897,15 +2127,33 @@ def apply_step(step: dict, journal: Journal) -> None:
             paths.append(target)
         journal.save(data_dir, paths)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        run("cp", "-rT", "--remove-destination", "--", str(src), str(dest))
+        if src.is_file():
+            src_fd = _open_regular_nofollow(src)
+            with os.fdopen(src_fd, "rb") as sfh:
+                with tempfile.NamedTemporaryFile(mode="wb", dir=dest.parent, delete=False) as dfh:
+                    tmp_dest = Path(dfh.name)
+                    try:
+                        shutil.copyfileobj(sfh, dfh)
+                        dfh.flush()
+                        os.fsync(dfh.fileno())
+                        os.replace(tmp_dest, dest)
+                    finally:
+                        tmp_dest.unlink(missing_ok=True)
+        else:
+            run("cp", "-rT", "--remove-destination", "--", str(src), str(dest))
     elif op == "set_props":
         cfg = inst_dir / "waydroid.cfg"
         journal.save(inst_dir, [cfg])
         parser = configparser.ConfigParser()
         parser.optionxform = str  # type: ignore[assignment]
-        if cfg.exists():
-            with cfg.open(encoding="utf-8") as fh:
+        cfg_stat = None
+        try:
+            cfg_fd = _open_regular_nofollow(Path("waydroid.cfg"), dir_fd=inst_fd)
+            cfg_stat = os.fstat(cfg_fd)
+            with os.fdopen(cfg_fd, "r", encoding="utf-8") as fh:
                 parser.read_file(fh)
+        except FileNotFoundError:
+            pass
         if not parser.has_section("properties"):
             parser.add_section("properties")
         props = parser["properties"]
@@ -1915,42 +2163,38 @@ def apply_step(step: dict, journal: Journal) -> None:
             if value is None or value == "":
                 props.pop(key, None)
             else:
-                props[key] = str(value)
-        inst_dir.mkdir(parents=True, exist_ok=True)
-        cfg_stat = cfg.stat() if cfg.exists() else None
-        owner_stat = cfg_stat if cfg_stat is not None else inst_dir.stat()
+                props[key] = validate_prop_value(value, "set_props")
+        owner_stat = cfg_stat if cfg_stat is not None else os.fstat(inst_fd)
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=inst_dir, delete=False) as fh:
             tmp = Path(fh.name)
             try:
                 parser.write(fh)
                 fh.flush()
+                os.fsync(fh.fileno())
                 os.fchmod(fh.fileno(), cfg_stat.st_mode & 0o7777 if cfg_stat is not None else 0o644)
                 os.fchown(fh.fileno(), owner_stat.st_uid, owner_stat.st_gid)
-                tmp.replace(cfg)
+                os.replace(tmp, cfg)
             finally:
                 tmp.unlink(missing_ok=True)
     elif op == "update_seccomp":
         allow = syscall_names(step.get("allow", []))
         restore = syscall_names(step.get("restore", []))
-        for candidate in (inst_dir / "lxc", seccomp_profile.parent, seccomp_profile):
-            if candidate.is_symlink():
-                raise ValueError(f"update_seccomp: refusing symlink path: {candidate}")
-        if not seccomp_profile.resolve().is_relative_to(inst_dir):
-            raise ValueError(f"update_seccomp: profile escapes {inst_dir}: {seccomp_profile}")
-        if seccomp_profile.is_file():
-            original = seccomp_profile.read_bytes()
+        if seccomp_profile.is_file() and not seccomp_profile.is_symlink():
+            sc_fd = _open_regular_nofollow(seccomp_profile)
+            sc_stat = os.fstat(sc_fd)
+            with os.fdopen(sc_fd, "rb") as fh:
+                original = fh.read()
             updated = update_seccomp_rules(original, allow, restore)
             if updated != original:
-                journal.save(seccomp_profile.parent, [seccomp_profile])
-                with tempfile.NamedTemporaryFile(
-                    mode="wb", dir=seccomp_profile.parent, delete=False
-                ) as fh:
+                journal.save(seccomp_dir, [seccomp_profile])
+                with tempfile.NamedTemporaryFile(mode="wb", dir=seccomp_dir, delete=False) as fh:
                     tmp = Path(fh.name)
                     try:
                         fh.write(updated)
                         fh.flush()
-                        os.fchmod(fh.fileno(), seccomp_profile.stat().st_mode & 0o7777)
-                        tmp.replace(seccomp_profile)
+                        os.fsync(fh.fileno())
+                        os.fchmod(fh.fileno(), sc_stat.st_mode & 0o7777)
+                        os.replace(tmp, seccomp_profile)
                     finally:
                         tmp.unlink(missing_ok=True)
     elif op == "upgrade_offline":
@@ -1973,32 +2217,136 @@ def apply_step(step: dict, journal: Journal) -> None:
         raise ValueError(f"Unsupported transaction action: {op}")
 
 
-plan = json.loads(plan_file.read_text(encoding="utf-8"))
 steps = plan["steps"]
 actions = {s["action"] for s in steps}
 
-backup = Path(tempfile.mkdtemp(prefix="waydroid-aio-tx-"))
-journal = Journal(backup)
+tx_base = Path("/run/waydroid-aio")
+tx_base.mkdir(parents=True, exist_ok=True)
+os.chmod(tx_base, 0o755)
+backup = Path(tempfile.mkdtemp(prefix="tx-", dir=str(tx_base)))
+os.chmod(backup, 0o700)
+
+base_fds: dict[Path, int] = {}
 try:
-    with seccomp_lock() if (actions & {"upgrade_offline", "update_seccomp"}) else nullcontext():
-        for idx, step in enumerate(steps, start=1):
-            print(f"[TX_STEP {idx}/{len(steps)}] {step['action']}", flush=True)
-            apply_step(step, journal)
-except BaseException as exc:
+    base_fds[inst_dir] = _open_dirfd(inst_dir)
+    base_fds[overlay] = _open_dirfd(overlay)
+    base_fds[overlay_rw] = _open_dirfd(overlay_rw)
+    base_fds[data_dir] = _open_dirfd(data_dir)
+    journal = Journal(backup, base_fds)
     try:
-        journal.restore()
-    except Exception as rb_exc:
-        sys.exit(f"Error: {exc} (rollback failed, backup retained at {backup}: {rb_exc})")
+        with seccomp_lock(base_fds[inst_dir]) if (actions & {"upgrade_offline", "update_seccomp"}) else nullcontext():
+            for idx, step in enumerate(steps, start=1):
+                print(f"[TX_STEP {idx}/{len(steps)}] {step['action']}", flush=True)
+                apply_step(step, journal, base_fds)
+    except BaseException as exc:
+        try:
+            journal.restore()
+        except Exception as rb_exc:
+            sys.exit(f"Error: {exc} (rollback failed, backup retained at {backup}: {rb_exc})")
+        shutil.rmtree(backup, ignore_errors=True)
+        sys.exit(f"Error: {exc}")
     shutil.rmtree(backup, ignore_errors=True)
-    sys.exit(f"Error: {exc}")
-shutil.rmtree(backup, ignore_errors=True)
+finally:
+    for fd_val in base_fds.values():
+        try:
+            os.close(fd_val)
+        except OSError:
+            pass
 PY
+
+    if (( dry_run == 1 )); then
+        log "Dry-run validation passed for instance '$instance_id' (slot $slot)."
+        return 0
+    fi
 
     if [[ -n "$uid" && -n "$gid" ]]; then
         validate_numeric_id "uid" "$uid"
         validate_numeric_id "gid" "$gid"
         restore_instance_ownership "$inst_dir" "$uid" "$gid"
     fi
+}
+
+cmd_apply_limits() {
+    local appdir="" aio_home="" slot="" cpu_cores="0" ram_mb="0" eco="0"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --appdir)    appdir="${2:-}"; shift 2 ;;
+            --aio-home)  aio_home="${2:-}"; shift 2 ;;
+            --slot)      slot="${2:-}"; shift 2 ;;
+            --cpu-cores) cpu_cores="${2:-0}"; shift 2 ;;
+            --ram-mb)    ram_mb="${2:-0}"; shift 2 ;;
+            --eco)       eco="${2:-0}"; shift 2 ;;
+            *)           die "Unknown option for apply-limits: $1" ;;
+        esac
+    done
+
+    [[ -n "$appdir" && -n "$aio_home" && -n "$slot" ]] || usage
+    require_root
+    appdir="$(validate_appdir "$appdir")"
+    validate_slot "$slot"
+    validate_numeric_id "cpu-cores" "$cpu_cores"
+    validate_numeric_id "ram-mb" "$ram_mb"
+    if [[ "$eco" != "0" && "$eco" != "1" ]]; then
+        die "Invalid --eco '$eco' (expected 0 or 1)."
+    fi
+
+    local cgroup_dir="/sys/fs/cgroup/lxc.payload.waydroid-slot${slot}"
+    if [[ ! -d "$cgroup_dir" || -L "$cgroup_dir" ]]; then
+        log "Cgroup v2 path $cgroup_dir not present (instance may not be running); skipping limits."
+        return 0
+    fi
+
+    local cpu_max_val="max 100000"
+    if [[ "$eco" == "1" ]]; then
+        # Eco Mode throttles background container CPU to 25% of one core
+        cpu_max_val="25000 100000"
+    elif (( cpu_cores > 0 )); then
+        cpu_max_val="$(( cpu_cores * 100000 )) 100000"
+    fi
+    if [[ -w "$cgroup_dir/cpu.max" ]]; then
+        printf '%s\n' "$cpu_max_val" > "$cgroup_dir/cpu.max" 2>/dev/null || true
+    fi
+
+    local mem_max_val="max"
+    if (( ram_mb > 0 )); then
+        mem_max_val="$(( ram_mb * 1048576 ))"
+    fi
+    if [[ -w "$cgroup_dir/memory.max" ]]; then
+        printf '%s\n' "$mem_max_val" > "$cgroup_dir/memory.max" 2>/dev/null || true
+    fi
+    log "Applied cgroup v2 limits for slot $slot: cpu.max='$cpu_max_val' memory.max='$mem_max_val'"
+}
+
+cmd_install_polkit_policy() {
+    local appdir="" uninstall=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --appdir)    appdir="${2:-}"; shift 2 ;;
+            --uninstall) uninstall=1; shift ;;
+            *)           die "Unknown option for install-polkit-policy: $1" ;;
+        esac
+    done
+
+    require_root
+    local dst_bridge="/usr/local/libexec/waydroid-aio-bridge"
+    local dst_policy="/usr/share/polkit-1/actions/io.github.waydroid_aio.Desktop.bridge.policy"
+
+    if (( uninstall == 1 )); then
+        rm -f "$dst_bridge" "$dst_policy"
+        log "Removed host Polkit integration ($dst_bridge, $dst_policy)."
+        return 0
+    fi
+
+    appdir="$(validate_appdir "$appdir")"
+    local src_bridge="$appdir/bin/waydroid-aio-bridge"
+    local src_policy="$appdir/share/polkit-1/actions/io.github.waydroid_aio.Desktop.bridge.policy"
+    [[ -f "$src_bridge" ]] || die "Bridge binary not found at $src_bridge"
+    [[ -f "$src_policy" ]] || die "Polkit policy not found at $src_policy"
+
+    install -d -m 0755 -o 0 -g 0 /usr/local/libexec /usr/share/polkit-1/actions
+    install -m 0755 -o 0 -g 0 "$src_bridge" "$dst_bridge"
+    install -m 0644 -o 0 -g 0 "$src_policy" "$dst_policy"
+    log "Installed opt-in host Polkit integration ($dst_bridge, $dst_policy)."
 }
 
 cmd_serve() {
@@ -2028,10 +2376,8 @@ cmd_serve() {
     fi
 
     require_root
-
-    appdir="$(realpath -- "$appdir")"
+    appdir="$(validate_appdir "$appdir")"
     aio_home="$(realpath -m -- "$aio_home")"
-    [[ -d "$appdir" ]] || die "serve --appdir does not exist: $appdir"
     [[ -n "$aio_home" && "$aio_home" != "/" && ! -L "$aio_home" ]] || die "serve invalid --aio-home: $aio_home"
 
     local py_bin="$appdir/bin/python3"
@@ -2044,10 +2390,13 @@ cmd_serve() {
     self_bin="$(realpath -- "$0")"
 
     exec "$py_bin" - "$self_bin" "$appdir" "$aio_home" "$sock_path" "$uid" "$gid" "${parent_pid:-0}" <<'PY'
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import json
 import os
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -2065,10 +2414,11 @@ ALLOWED_SUBCMDS = {
     "ensure-instance": True,
     "ensure-instances": True,
     "stop-instance": True,
-    "stop-all": False,
+    "stop-all": True,
     "delete-instance": True,
     "init-images": True,
     "run-ext-tx": True,
+    "apply-limits": False,
 }
 PINNED_FLAGS = {"--appdir", "--aio-home", "--uid", "--gid"}
 
@@ -2082,44 +2432,104 @@ def _cleanup(*_args):
 signal.signal(signal.SIGTERM, _cleanup)
 signal.signal(signal.SIGINT, _cleanup)
 
+# Confine --socket to verified per-user runtime directory or <aio_home>/run with O_NOFOLLOW + S_ISSOCK checks.
 sock_dir = os.path.dirname(sock_path)
-if not sock_dir or sock_dir == "/tmp":
-    sys.exit("Refusing to bind Host Bridge socket directly in /tmp")
-
+if not sock_dir or sock_dir == "/tmp" or os.path.islink(sock_path):
+    sys.exit("Refusing unsafe Host Bridge socket path")
+allowed_roots = (
+    os.path.realpath(f"/run/user/{allowed_uid}"),
+    os.path.realpath(os.path.join(pinned_aio_home, "run")),
+)
 os.umask(0o077)
 os.makedirs(sock_dir, mode=0o700, exist_ok=True)
-os.chown(sock_dir, allowed_uid, allowed_gid)
-os.chmod(sock_dir, 0o700)
-
+real_sock_dir = os.path.realpath(sock_dir)
+if not any(real_sock_dir == r or real_sock_dir.startswith(r + os.sep) for r in allowed_roots):
+    sys.exit(f"Refusing Host Bridge socket outside verified per-user runtime dirs: {real_sock_dir}")
+dir_fd = os.open(real_sock_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
 try:
+    os.fchown(dir_fd, allowed_uid, allowed_gid)
+    os.fchmod(dir_fd, 0o700)
+finally:
+    os.close(dir_fd)
+
+# Acquire exclusive socket lockfile to prevent concurrent serve daemons clobbering the socket.
+lock_path = sock_path + ".lock"
+lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    os.close(lock_fd)
+    sys.exit("Another Host Bridge serve instance already holds the socket lock")
+
+if os.path.lexists(sock_path):
+    st = os.lstat(sock_path)
+    if not stat.S_ISSOCK(st.st_mode):
+        os.close(lock_fd)
+        sys.exit(f"Refusing to overwrite non-socket file at {sock_path}")
     os.unlink(sock_path)
-except FileNotFoundError:
-    pass
 
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 srv.bind(sock_path)
 os.chown(sock_path, allowed_uid, allowed_gid)
 os.chmod(sock_path, 0o600)
-srv.listen(8)
+srv.listen(16)
 srv.settimeout(1.5)
 
+leases_lock = threading.Lock()
+client_leases: set[int] = set()
+if parent_pid > 1:
+    client_leases.add(parent_pid)
 
-def _peer_uid(conn: socket.socket) -> int:
+slot_locks_guard = threading.Lock()
+slot_locks: dict[str, threading.Lock] = {}
+global_op_lock = threading.Lock()
+
+
+def _get_slot_lock(slot_key: str) -> threading.Lock:
+    with slot_locks_guard:
+        lock = slot_locks.get(slot_key)
+        if lock is None:
+            lock = threading.Lock()
+            slot_locks[slot_key] = lock
+        return lock
+
+
+def _extract_slot_key(subcmd: str, raw_args: list[str]) -> str | None:
+    if subcmd in ("stop-all", "ensure-instances"):
+        return None
+    for idx, tok in enumerate(raw_args):
+        if tok == "--slot" and idx + 1 < len(raw_args):
+            return raw_args[idx + 1]
+        if tok.startswith("--slot="):
+            return tok.split("=", 1)[1]
+    return "default"
+
+
+def _peer_creds(conn: socket.socket) -> tuple[int, int, int]:
     creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
-    _pid, uid, _gid = struct.unpack("3i", creds)
-    return uid
+    pid, uid, gid = struct.unpack("3i", creds)
+    return pid, uid, gid
 
 
-def _parent_alive() -> bool:
-    if parent_pid <= 1:
+def _pid_alive(pid: int) -> bool:
+    if pid <= 1:
         return True
     try:
-        os.kill(parent_pid, 0)
+        os.kill(pid, 0)
         return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+
+
+def _any_lease_alive() -> bool:
+    with leases_lock:
+        if not client_leases:
+            return parent_pid <= 1
+        dead = {p for p in client_leases if not _pid_alive(p)}
+        client_leases.difference_update(dead)
+        return bool(client_leases)
 
 
 def _validate_and_build_args(subcmd: str, raw_args: list[str]) -> list[str]:
@@ -2149,7 +2559,9 @@ def _validate_and_build_args(subcmd: str, raw_args: list[str]) -> list[str]:
 
 def _handle(conn: socket.socket) -> None:
     try:
-        if _peer_uid(conn) != allowed_uid:
+        conn.settimeout(10.0)
+        peer_pid, peer_uid, _peer_gid = _peer_creds(conn)
+        if peer_uid != allowed_uid:
             return
         data = b""
         while b"\n" not in data and len(data) < 65536:
@@ -2161,12 +2573,42 @@ def _handle(conn: socket.socket) -> None:
             return
         req = json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
         subcmd = str(req.get("subcmd", ""))
+        # Lock-free ping fast path
         if subcmd == "ping":
             resp = {"rc": 0, "stdout": "pong", "stderr": ""}
+        elif subcmd == "register-lease":
+            with leases_lock:
+                if peer_pid > 1:
+                    client_leases.add(peer_pid)
+                count = len(client_leases)
+            resp = {"rc": 0, "stdout": str(count), "stderr": ""}
+        elif subcmd == "release-lease":
+            with leases_lock:
+                client_leases.discard(peer_pid)
+                remaining = {p for p in client_leases if _pid_alive(p)}
+                client_leases.clear()
+                client_leases.update(remaining)
+                count = len(client_leases)
+            if count == 0:
+                stop_event.set()
+            resp = {"rc": 0, "stdout": str(count), "stderr": ""}
         elif subcmd == "shutdown":
-            resp = {"rc": 0, "stdout": "bye", "stderr": ""}
-            stop_event.set()
+            force = bool(req.get("force", False))
+            with leases_lock:
+                client_leases.discard(peer_pid)
+                remaining = {p for p in client_leases if _pid_alive(p)}
+                client_leases.clear()
+                client_leases.update(remaining)
+                should_stop = force or not client_leases
+            if should_stop:
+                stop_event.set()
+                resp = {"rc": 0, "stdout": "bye", "stderr": ""}
+            else:
+                resp = {"rc": 0, "stdout": f"active_leases={len(client_leases)}", "stderr": ""}
         elif subcmd in ALLOWED_SUBCMDS:
+            with leases_lock:
+                if peer_pid > 1:
+                    client_leases.add(peer_pid)
             raw_args = req.get("args", [])
             if not isinstance(raw_args, list) or not all(isinstance(a, str) for a in raw_args):
                 resp = {"rc": 2, "stdout": "", "stderr": "Invalid args"}
@@ -2176,14 +2618,17 @@ def _handle(conn: socket.socket) -> None:
                 except ValueError as val_exc:
                     resp = {"rc": 2, "stdout": "", "stderr": str(val_exc)}
                 else:
-                    proc = subprocess.run(
-                        cmd_argv,
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        check=False,
-                    )
+                    slot_key = _extract_slot_key(subcmd, raw_args)
+                    lock = global_op_lock if slot_key is None else _get_slot_lock(slot_key)
+                    with lock:
+                        proc = subprocess.run(
+                            cmd_argv,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            text=True,
+                            check=False,
+                        )
                     resp = {"rc": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
         else:
             resp = {"rc": 2, "stdout": "", "stderr": f"Disallowed subcommand: {subcmd}"}
@@ -2200,9 +2645,10 @@ def _handle(conn: socket.socket) -> None:
             pass
 
 
+pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="bridge-rpc")
 try:
     while not stop_event.is_set():
-        if not _parent_alive():
+        if not _any_lease_alive():
             break
         try:
             conn, _ = srv.accept()
@@ -2210,14 +2656,24 @@ try:
             continue
         except OSError:
             break
-        _handle(conn)
+        pool.submit(_handle, conn)
 finally:
+    pool.shutdown(wait=True, cancel_futures=False)
     try:
         srv.close()
     except Exception:
         pass
     try:
         os.unlink(sock_path)
+    except OSError:
+        pass
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    except OSError:
+        pass
+    try:
+        os.unlink(lock_path)
     except OSError:
         pass
 PY
@@ -2231,16 +2687,18 @@ main() {
     local cmd="$1"
     shift
     case "$cmd" in
-        ensure-instance)  cmd_ensure_instance "$@" ;;
-        ensure-instances) cmd_ensure_instances "$@" ;;
-        stop-instance)    cmd_stop_instance "$@" ;;
-        stop-all)         cmd_stop_all "$@" ;;
-        delete-instance)  cmd_delete_instance "$@" ;;
-        init-images)      cmd_init_images "$@" ;;
-        run-ext-tx)       cmd_run_ext_tx "$@" ;;
-        serve)            cmd_serve "$@" ;;
-        -h|--help)        usage ;;
-        *)                die "Unknown subcommand: $cmd" ;;
+        ensure-instance)       cmd_ensure_instance "$@" ;;
+        ensure-instances)      cmd_ensure_instances "$@" ;;
+        stop-instance)         cmd_stop_instance "$@" ;;
+        stop-all)              cmd_stop_all "$@" ;;
+        delete-instance)       cmd_delete_instance "$@" ;;
+        init-images)           cmd_init_images "$@" ;;
+        run-ext-tx)            cmd_run_ext_tx "$@" ;;
+        apply-limits)          cmd_apply_limits "$@" ;;
+        install-polkit-policy) cmd_install_polkit_policy "$@" ;;
+        serve)                 cmd_serve "$@" ;;
+        -h|--help)             usage ;;
+        *)                     die "Unknown subcommand: $cmd" ;;
     esac
 }
 
