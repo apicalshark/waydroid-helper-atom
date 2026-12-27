@@ -53,6 +53,7 @@ class Command(ABC):
 
     async def cancel(self, context: "Macro") -> None:
         """取消/释放命令的状态，默认实现为空操作"""
+        return None
 
 
 class KeyPressCommand(Command):

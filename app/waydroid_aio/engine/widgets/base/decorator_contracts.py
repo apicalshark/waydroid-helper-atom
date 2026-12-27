@@ -11,11 +11,11 @@ if TYPE_CHECKING:
     from waydroid_aio.engine.widgets.base.base_widget import EditableRegion
 
 
-class WidgetDecoratorBehavior(ABC):
+class WidgetDecoratorBehavior:
     """Marker base for behavior objects owned by widget decorators."""
 
 
-class EditableWidgetBehavior(WidgetDecoratorBehavior):
+class EditableWidgetBehavior(WidgetDecoratorBehavior, ABC):
     """Behavior contract for widgets that support key-capture editing."""
 
     def capture_at(self, x: float, y: float) -> None:

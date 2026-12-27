@@ -203,11 +203,11 @@ class MappingProfilesDialog(EmulatorPreferences):
             self.list_group.add(row)
             self.profile_rows.append(row)
 
-            def option(title, icon, callback, key=ident):
+            def option(title, icon, callback, key=ident, target_row=row):
                 action = Adw.ActionRow(title=title, activatable=True)
                 action.add_prefix(Gtk.Image(icon_name=icon))
                 action.connect("activated", lambda *_: self.run(lambda: callback(key)))
-                row.add_row(action)
+                target_row.add_row(action)
 
             option(_("Apply"), "object-select-symbolic", self.apply)
             option(

@@ -39,6 +39,7 @@ class PlatformBase(ABC):
         self, callback: Callable[[], None] | None
     ) -> None:
         """Optional callback invoked when the compositor unlocks the pointer."""
+        return None
 
 
 def get_platform(widget: Any) -> PlatformBase | None:

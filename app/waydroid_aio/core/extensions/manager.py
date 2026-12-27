@@ -239,6 +239,8 @@ def validate_tx_plan_paths(plan: dict[str, Any], instance_dir: Path) -> None:
             dest = step.get("dest")
             if not isinstance(src, str) or not src.strip():
                 raise ValueError(f"Step {idx} (cp_to_data): 'src' must be a non-empty string")
+            if not isinstance(dest, str) or not dest.strip():
+                raise ValueError(f"Step {idx} (cp_to_data): 'dest' must be a non-empty string")
             dest_path = _validate_jailed_rel_path(data_dir, dest, f"step {idx} (cp_to_data)")
             if dest_path.is_symlink():
                 raise ValueError(f"Step {idx} (cp_to_data): destination is a symlink: {dest!r}")

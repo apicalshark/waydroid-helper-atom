@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -21,6 +22,7 @@ def load_xapk_module():
     spec = importlib.util.spec_from_loader("waydroid_aio_xapk", loader)
     assert spec is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules["waydroid_aio_xapk"] = module
     loader.exec_module(module)
     return module
 

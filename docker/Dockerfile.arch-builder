@@ -2,7 +2,8 @@
 # Bakes system packages, debloated runtime libraries, Casilda + libmanette C subprojects,
 # quick-sharun bundling, and isolated fakeroot-tools into /opt/waydroid-aio-base-appdir
 # so incremental AppImage builds only overlay Python/data/patches/runtime and repack.
-FROM ghcr.io/pkgforge-dev/archlinux:latest
+# Pinned from ghcr.io/pkgforge-dev/archlinux:latest (verified 2026-12-27)
+FROM ghcr.io/pkgforge-dev/archlinux@sha256:970776d8bb0e2f1e100e0ef0e6bee9c2bca8058c265c7701583389caf0b4f3eb
 
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
@@ -66,10 +67,19 @@ RUN set -eu; \
         libdrm \
         libevdev \
         libgudev \
+        libglvnd \
         librsvg \
         libshumate \
+        libx11 \
+        libxcb \
+        libxcursor \
+        libxi \
         libxkbcommon \
         libxkbcommon-x11 \
+        libxkbfile \
+        libxpresent \
+        libxrandr \
+        libxshmfence \
         pixman \
         python \
         python-aiofiles \
@@ -84,19 +94,27 @@ RUN set -eu; \
         wayland \
         wayland-protocols \
         wlroots0.20; \
-    # Build AUR packages needed for X11 fallback (12to11) \
-    if command -v make-aur-package >/dev/null 2>&1; then \
-        make-aur-package 12to11-git; \
-    fi; \
-    # Ensure quick-sharun and get-debloated-pkgs are installed \
+    # Build 12to11 (X11 fallback) from a pinned upstream commit SHA \
+    TWELVETO11_COMMIT=808ed7fc751e6ea25eba4304965bf45d7658c90f; \
+    git clone --filter=blob:none --no-checkout https://github.com/fish4terrisa-MSDSM/12to11.git /tmp/12to11-src; \
+    git -C /tmp/12to11-src checkout --detach "$TWELVETO11_COMMIT"; \
+    make -C /tmp/12to11-src PREFIX=/usr ANALYZE=0; \
+    make -C /tmp/12to11-src PREFIX=/usr install; \
+    rm -rf /tmp/12to11-src; \
+    # Install quick-sharun and get-debloated-pkgs from a pinned commit with SHA-256 verification \
+    ANYLINUX_COMMIT=7fcc4d2154229c73990284c35fd7d3dedb49739a; \
+    QUICK_SHARUN_SHA256=42a8f55991c144a30b627ffe7036c177f45268c04b2d143923d2751b05bc2ecd; \
+    GET_DEBLOATED_SHA256=5c7959999b4240db8c1870372f07888e9518d85b86992f6d2d4cb77d54af2103; \
     if ! command -v quick-sharun >/dev/null 2>&1; then \
-        curl -fsSL https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/refs/heads/main/useful-tools/quick-sharun.sh \
+        curl -fsSL "https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/${ANYLINUX_COMMIT}/useful-tools/quick-sharun.sh" \
             -o /usr/local/bin/quick-sharun; \
+        printf '%s  %s\n' "$QUICK_SHARUN_SHA256" /usr/local/bin/quick-sharun | sha256sum -c -; \
         chmod +x /usr/local/bin/quick-sharun; \
     fi; \
     if ! command -v get-debloated-pkgs >/dev/null 2>&1; then \
-        curl -fsSL https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/refs/heads/main/useful-tools/get-debloated-pkgs.sh \
+        curl -fsSL "https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/${ANYLINUX_COMMIT}/useful-tools/get-debloated-pkgs.sh" \
             -o /usr/local/bin/get-debloated-pkgs; \
+        printf '%s  %s\n' "$GET_DEBLOATED_SHA256" /usr/local/bin/get-debloated-pkgs | sha256sum -c -; \
         chmod +x /usr/local/bin/get-debloated-pkgs; \
     fi; \
     pacman -Scc --noconfirm

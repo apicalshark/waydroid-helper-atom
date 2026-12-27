@@ -60,6 +60,7 @@ class ConfigItem(ABC):
 
     def bind_event_bus(self, event_bus: EventBus) -> None:
         """Bind shared services needed by advanced config widgets."""
+        return None
     
     def serialize(self) -> dict[str, Any]:
         """序列化配置项"""

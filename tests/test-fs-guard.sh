@@ -100,6 +100,7 @@ fi
 
 # 2. Sibling waydroid-aio.portable directory
 mkdir -p "$TMPDIR_TEST/portable-case/waydroid-aio.portable"
+# shellcheck disable=SC2016
 resolved=$(
     env -u WAYDROID_AIO_HOME \
     APPIMAGE="$TMPDIR_TEST/portable-case/Waydroid-AIO.AppImage" \
@@ -114,6 +115,7 @@ else
 fi
 
 # 3. Default XDG_DATA_HOME fallback
+# shellcheck disable=SC2016
 resolved=$(
     env -u WAYDROID_AIO_HOME -u APPIMAGE \
     XDG_DATA_HOME="$TMPDIR_TEST/xdg-data" \

@@ -39,13 +39,7 @@ class CancelCasting(CastCancelButton):
     def on_delete(self):
         """组件被删除时的清理"""
         super().on_delete()
-        
-        # 发送销毁通知
-        event_data = {
-            'widget_class': 'CancelCasting',
-            'widget_id': id(self)
-        }
-        
+
         from waydroid_aio.engine.widgets.components.skill_casting import SkillCasting
         SkillCasting.cancel_button_widget["widget"] = None
         SkillCasting.cancel_button_config.value = False

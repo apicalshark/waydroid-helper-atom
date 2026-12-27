@@ -3,8 +3,74 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import time
+from typing import Any
+
+
+def format_renderer_name(widget: Any = None) -> str | None:
+    """Resolve the active GSK renderer label from a widget or environment."""
+    if widget is not None and hasattr(widget, "get_root"):
+        root = widget.get_root()
+        if root is not None and hasattr(root, "get_renderer"):
+            renderer = root.get_renderer()
+            if renderer is not None:
+                gtype_name = renderer.__gtype__.name.lower()
+                if "vulkan" in gtype_name:
+                    return "Vulkan"
+                if "gl" in gtype_name:
+                    return "OpenGL"
+                if "cairo" in gtype_name:
+                    return "Cairo"
+    env_renderer = (
+        os.environ.get("GSK_RENDERER")
+        or os.environ.get("WAYDROID_AIO_ACTIVE_RENDERER")
+        or ""
+    ).strip().lower()
+    if env_renderer == "vulkan":
+        return "Vulkan"
+    if env_renderer in ("gl", "ngl", "opengl"):
+        return "OpenGL"
+    if env_renderer == "cairo":
+        return "Cairo"
+    return None
+
+
+def format_present_mode() -> str:
+    """Resolve the active Vulkan/WSI present mode label from environment."""
+    present = (
+        os.environ.get("MESA_VK_WSI_PRESENT_MODE")
+        or os.environ.get("WAYDROID_AIO_ACTIVE_PRESENT_MODE")
+        or "auto"
+    ).strip().lower()
+    labels = {
+        "mailbox": "Mailbox",
+        "fifo": "VSync",
+        "immediate": "No VSync",
+        "auto": "Auto",
+    }
+    return labels.get(present, present.capitalize())
+
+
+def format_graphics_label(
+    gpu_driver: str,
+    *,
+    viewport: Any = None,
+    widget: Any = None,
+) -> str:
+    """Build the Performance HUD graphics status summary string."""
+    parts = [gpu_driver]
+    renderer = format_renderer_name(viewport or widget)
+    if renderer:
+        parts.append(renderer)
+    parts.append(format_present_mode())
+    if viewport is not None and hasattr(viewport, "offload_enabled"):
+        offload_active = bool(viewport.offload_enabled)
+    else:
+        offload_active = bool(getattr(viewport, "can_offload", False))
+    parts.append("Offload" if offload_active else "Composited")
+    return " · ".join(parts)
 
 
 @dataclass(frozen=True)

@@ -40,11 +40,12 @@ class ArtworkPalette:
         )
         return sum(c * weight for c, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
 
+    @staticmethod
     @lru_cache(maxsize=256)
-    def source_color(self, value):
+    def _resolve_source_color(value, background_rgb, foreground_rgb, high_contrast):
         if value in ("none", "currentColor"):
             return value
-        if self.high_contrast:
+        if high_contrast:
             return "currentColor"
         if value == "black":
             return value
@@ -53,10 +54,10 @@ class ArtworkPalette:
         rgb = tuple(int(value[i : i + 2], 16) / 255 for i in (1, 3, 5))
         if max(rgb) == min(rgb):
             return value  # Preserve the original neutral thumbstick shading.
-        background = self._luminance(self.background_rgb)
+        background = ArtworkPalette._luminance(background_rgb)
 
         def contrast(candidate):
-            light = self._luminance(candidate)
+            light = ArtworkPalette._luminance(candidate)
             return (max(light, background) + 0.05) / (min(light, background) + 0.05)
 
         if contrast(rgb) >= 3:
@@ -64,22 +65,31 @@ class ArtworkPalette:
         # Steam's pastel glyphs suit its dark surface. Blend only insufficiently
         # contrasting colors toward GTK's foreground, preserving each glyph's
         # hue as far as possible instead of maintaining a second hardcoded theme.
-        if contrast(self.foreground_rgb) < 3:
+        if contrast(foreground_rgb) < 3:
             return "currentColor"
         low, high = 0.0, 1.0
         for _ in range(14):
             amount = (low + high) / 2
             candidate = tuple(
-                c + (ink - c) * amount for c, ink in zip(rgb, self.foreground_rgb)
+                c + (ink - c) * amount
+                for c, ink in zip(rgb, foreground_rgb, strict=False)
             )
             if contrast(candidate) >= 3:
                 high = amount
             else:
                 low = amount
         adjusted = tuple(
-            c + (ink - c) * high for c, ink in zip(rgb, self.foreground_rgb)
+            c + (ink - c) * high for c, ink in zip(rgb, foreground_rgb, strict=False)
         )
         return "rgb(%s)" % ",".join(f"{c * 255:.4f}" for c in adjusted)
+
+    def source_color(self, value):
+        return self._resolve_source_color(
+            value,
+            self.background_rgb,
+            self.foreground_rgb,
+            self.high_contrast,
+        )
 
 
 @dataclass(frozen=True)

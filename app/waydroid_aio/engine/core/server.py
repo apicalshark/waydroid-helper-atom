@@ -17,7 +17,7 @@ class Server:
         if event_bus:
             self.event_bus = event_bus
         else:
-            raise
+            raise ValueError("event_bus is required")
         self.event_bus.subscribe(EventType.CONTROL_MSG, self.send_msg, subscriber=self)
         self.server: asyncio.Server | None = None
         self.writers: list[asyncio.StreamWriter] = []
