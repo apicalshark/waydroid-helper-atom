@@ -288,7 +288,90 @@ def test_slice1_patches_move_lxc_to_runtime_and_fail_closed_dbus() -> None:
     assert "os.replace(tmp_cfg" in p1
     assert "Missing WAYDROID_AIO_OWNER_UID" in p4
     assert "Failed to verify D-Bus sender identity" in p4
-    assert 'lxc_path + "/config_session"' in p4
+    assert 'os.path.join(_session_tmp_dir, "config_session")' in p4
+
+
+def test_patch_04_hunk4_stages_config_session_and_supports_waydroid_162_and_163(
+    tmp_path: Path,
+) -> None:
+    import shutil
+    import subprocess
+
+    p4 = (REPO_ROOT / "patches" / "waydroid" / "04-multi-instance-dbus-lxc.patch").read_text(
+        encoding="utf-8"
+    )
+    # Extract the generate_session_lxc_config hunk from tools/helpers/lxc.py
+    start = p4.index("def generate_session_lxc_config(args, session):")
+    end = p4.index("\n@@ ", start)
+    hunk = p4[start:end]
+
+    # Must stage config_session under root-owned tools.config.defaults["lxc"], never args.work
+    assert '-    config_nodes_tmp_path = args.work + "/config_session"' in hunk
+    assert '+    _session_tmp_dir = os.path.join(tools.config.defaults["lxc"],' in hunk
+    assert "+    os.makedirs(_session_tmp_dir, mode=0o700, exist_ok=True)" in hunk
+    assert '+    config_nodes_tmp_path = os.path.join(_session_tmp_dir, "config_session")' in hunk
+    assert "+    config_nodes_tmp_path = args.work" not in hunk
+    # Must not delete Waydroid 1.6.3-only `with open(config_nodes_tmp_path, "w")` lines
+    # so the hunk applies cleanly against both Waydroid 1.6.2 and 1.6.3
+    assert '-    with open(config_nodes_tmp_path, "w")' not in hunk
+    assert '-    command = ["mv", config_nodes_tmp_path, lxc_path]' not in hunk
+
+    # Verify GNU patch applies Hunk #4 cleanly against both Waydroid 1.6.2 and 1.6.3 layouts
+    if shutil.which("patch"):
+        hunk_header_start = p4.rindex("\n@@ ", 0, start) + 1
+        mini_patch = (
+            "--- a/tools/helpers/lxc.py\n+++ b/tools/helpers/lxc.py\n"
+            + p4[hunk_header_start:end]
+            + "\n"
+        )
+        for ver, write_lines in (
+            (
+                "1.6.2",
+                [
+                    '    config_nodes = open(config_nodes_tmp_path, "w")',
+                    "    for node in nodes:",
+                    '        config_nodes.write(node + "\\n")',
+                    "    config_nodes.close()",
+                ],
+            ),
+            (
+                "1.6.3",
+                [
+                    '    with open(config_nodes_tmp_path, "w") as f:',
+                    '        f.writelines(node + "\\n" for node in nodes)',
+                ],
+            ),
+        ):
+            work = tmp_path / f"waydroid-{ver}"
+            lxc_py = work / "tools" / "helpers" / "lxc.py"
+            lxc_py.parent.mkdir(parents=True)
+            lines = (
+                ["# pad"] * 217
+                + [
+                    '    if not make_entry(session["waydroid_data"], "data", options="rbind 0 0"):',
+                    '        raise OSError("Failed to bind userdata")',
+                    "",
+                    '    lxc_path = tools.config.defaults["lxc"] + "/waydroid"',
+                    '    config_nodes_tmp_path = args.work + "/config_session"',
+                ]
+                + write_lines
+                + [
+                    '    command = ["mv", config_nodes_tmp_path, lxc_path]',
+                    "    tools.helpers.run.user(args, command)",
+                    "",
+                    "def make_base_props(args):",
+                ]
+            )
+            lxc_py.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            res = subprocess.run(
+                ["patch", "-p1", "--dry-run", "--fuzz=0"],
+                input=mini_patch,
+                text=True,
+                cwd=work,
+                capture_output=True,
+                check=False,
+            )
+            assert res.returncode == 0, f"Waydroid {ver}: {res.stdout}\n{res.stderr}"
 
 
 def test_slice1_run_ext_tx_rejects_symlink_waydroid_cfg_and_ini_injection(tmp_path: Path) -> None:
