@@ -210,12 +210,61 @@ class ProfileEdit:
 class ProfileWorkspace:
     """One foreground application, one input family and at most one editor."""
 
+    MAX_UNDO_DEPTH = 50
+
     def __init__(self, window, root):
         self.window = window
         self.root = root
         self.package = "home"
         self.kind = self.preferred_input(self.package)
         self.edit = None
+        self._undo_stack: list[tuple[str, dict]] = []
+        self._redo_stack: list[tuple[str, dict]] = []
+
+    def clear_history(self) -> None:
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+
+    def can_undo(self) -> bool:
+        return self.edit is not None and bool(self._undo_stack)
+
+    def can_redo(self) -> bool:
+        return self.edit is not None and bool(self._redo_stack)
+
+    def push_undo_snapshot(self) -> None:
+        if self.edit is None:
+            return
+        snap = (self.edit.name, deepcopy(self.capture()))
+        if self._undo_stack and self._undo_stack[-1] == snap:
+            return
+        self._undo_stack.append(snap)
+        if len(self._undo_stack) > self.MAX_UNDO_DEPTH:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+
+    def undo(self) -> bool:
+        if not self.can_undo() or self.edit is None:
+            return False
+        current = (self.edit.name, deepcopy(self.capture()))
+        self._redo_stack.append(current)
+        if len(self._redo_stack) > self.MAX_UNDO_DEPTH:
+            self._redo_stack.pop(0)
+        prev_name, prev_layout = self._undo_stack.pop()
+        self.edit.name = prev_name
+        self.restore(prev_layout)
+        return True
+
+    def redo(self) -> bool:
+        if not self.can_redo() or self.edit is None:
+            return False
+        current = (self.edit.name, deepcopy(self.capture()))
+        self._undo_stack.append(current)
+        if len(self._undo_stack) > self.MAX_UNDO_DEPTH:
+            self._undo_stack.pop(0)
+        next_name, next_layout = self._redo_stack.pop()
+        self.edit.name = next_name
+        self.restore(next_layout)
+        return True
 
     def library(self, kind=None):
         return ProfileLibrary(self.root, self.package, kind or self.kind)
@@ -307,6 +356,7 @@ class ProfileWorkspace:
             if new:
                 self.restore({"widgets": []})
         self.edit = ProfileEdit(target, name, name, self.capture(), previous)
+        self.clear_history()
 
     def dirty(self):
         return self.edit is not None and (
@@ -341,6 +391,7 @@ class ProfileWorkspace:
         elif edit.ident:
             self.library().select(edit.ident)
         self.edit = None
+        self.clear_history()
 
 
 MappingProfiles = ProfileWorkspace

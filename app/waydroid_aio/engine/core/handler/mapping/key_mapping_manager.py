@@ -19,6 +19,30 @@ from waydroid_aio.engine.core.key_system import Key, KeyCombination
 MappingTriggerCallback = Callable[[KeyCombination, InputEvent], bool]
 MappingReleaseCallback = Callable[[KeyCombination, InputEvent | None], bool]
 
+# Shared registry of Emulator Window shortcuts that cannot be captured by mapping controls.
+RESERVED_SHORTCUTS: dict[str, str] = {
+    "F1": "Toggle Input Profile Edit Mode",
+    "F2": "Toggle Keymap Hint Overlay",
+    "F3": "Toggle Performance HUD",
+    "F9": "Take Screenshot",
+    "Shift+F9": "Toggle Screen Recording",
+    "F11": "Toggle Fullscreen",
+    "Alt+F4": "Close Window",
+    "Ctrl+Q": "Quit Application",
+}
+
+
+def is_reserved_shortcut(combo: KeyCombination | str) -> str | None:
+    """Return the human-readable reason if `combo` collides with a reserved Emulator Window shortcut."""
+    label = str(combo).strip()
+    if label in RESERVED_SHORTCUTS:
+        return RESERVED_SHORTCUTS[label]
+    if isinstance(combo, KeyCombination):
+        names = "+".join(k.name for k in combo.keys)
+        if names in RESERVED_SHORTCUTS:
+            return RESERVED_SHORTCUTS[names]
+    return None
+
 
 @runtime_checkable
 class KeyMappingTarget(Protocol):
@@ -149,6 +173,42 @@ class KeyMappingManager:
                 self._combos_dirty = True
 
         return True
+
+    def find_duplicates(self) -> dict[KeyCombination, list[KeySubscription]]:
+        """Return every key combination currently bound to more than one distinct control."""
+        duplicates: dict[KeyCombination, list[KeySubscription]] = {}
+        for combo, subs in self._key_subscriptions.items():
+            distinct_ids = {s.target_id for s in subs}
+            if len(distinct_ids) > 1:
+                duplicates[combo] = list(subs)
+        return duplicates
+
+    def duplicate_target_ids(self) -> set[int]:
+        """Return target IDs participating in any duplicate key binding conflict."""
+        ids: set[int] = set()
+        for subs in self.find_duplicates().values():
+            for sub in subs:
+                ids.add(sub.target_id)
+        return ids
+
+    def resolve_duplicates(self) -> int:
+        """Keep the first subscription per conflicting key combination and remove duplicates."""
+        removed = 0
+        for combo, subs in list(self._key_subscriptions.items()):
+            seen: set[int] = set()
+            kept: list[KeySubscription] = []
+            for sub in subs:
+                if not seen:
+                    seen.add(sub.target_id)
+                    kept.append(sub)
+                elif sub.target_id in seen:
+                    kept.append(sub)
+                else:
+                    removed += 1
+            if len(kept) != len(subs):
+                self._key_subscriptions[combo] = kept
+                self._combos_dirty = True
+        return removed
 
     def unsubscribe_key(self, widget: KeyMappingTarget, key_combination: KeyCombination) -> bool:
         """取消widget的特定按键订阅"""

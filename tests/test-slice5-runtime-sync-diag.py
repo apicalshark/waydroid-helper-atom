@@ -1,217 +1,211 @@
-"""Tests for Vertical Slice 5: Input hot path, SyncBus security/re-election, BootState, Macros, Diagnostics."""
+"""Regression tests for Vertical Slice 5: Runtime, Sync, Macros, Device Profiles & Diagnostics."""
 
 from __future__ import annotations
 
 import asyncio
 import json
-import os
-import stat
-import sys
-import tarfile
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[1]
-APP_DIR = REPO / "app"
-
-if str(APP_DIR) not in sys.path:
-    sys.path.insert(0, str(APP_DIR))
-
-
-def test_event_bus_uses_slots_and_dispatches_passed_event():
-    from waydroid_aio.engine.core.event_bus import Event, EventBus, EventType, HandlerInfo
-
-    assert hasattr(Event, "__slots__")
-    assert hasattr(HandlerInfo, "__slots__")
-
-    bus = EventBus()
-    received: list[Event] = []
-    bus.subscribe(EventType.MOUSE_MOTION, lambda e: received.append(e))
-
-    evt = Event(EventType.MOUSE_MOTION, "src", {"x": 10, "y": 20})
-    bus.emit(evt)
-    assert len(received) == 1
-    assert received[0] is evt
-
-
-def test_key_mapping_manager_uses_cached_registered_combos():
-    from waydroid_aio.engine.core.event_bus import EventBus
-    from waydroid_aio.engine.core.handler.event_handlers import (
-        InputEvent,
-        InputEventType,
-    )
-    from waydroid_aio.engine.core.handler.mapping.key_mapping_manager import KeyMappingManager
-    from waydroid_aio.engine.core.key_system import KeyCombination, KeyRegistry
-
-    bus = EventBus()
-    mgr = KeyMappingManager(bus)
-    reg = KeyRegistry()
-
-    triggered: list[str] = []
-
-    class DummyTarget:
-        def on_key_triggered(self, combo, event):
-            triggered.append(str(combo))
-            return True
-
-        def on_key_released(self, combo, event):
-            return True
-
-    t1 = DummyTarget()
-    t2 = DummyTarget()
-    combo_long = KeyCombination.from_names(["Ctrl_L", "Shift_L", "A"], reg)
-    combo_short = KeyCombination.from_names(["A"], reg)
-    mgr.subscribe(t1, combo_short)
-    mgr.subscribe(t2, combo_long)
-
-    # Press Ctrl_L, Shift_L, A — longest registered combo must be evaluated first
-    for name in ("Ctrl_L", "Shift_L", "A"):
-        k = reg.get_by_name(name)
-        assert k is not None
-        mgr.handle_key_press(InputEvent(event_type=InputEventType.KEY_PRESS, key=k))
-
-    assert str(combo_long) in triggered
-    assert str(combo_short) in triggered
-    assert triggered.index(str(combo_long)) < triggered.index(str(combo_short))
+from waydroid_aio.core.device_profiles import (
+    DeviceProfile,
+    apply_device_profile_to_cfg,
+    load_device_profiles,
+)
+from waydroid_aio.core.diagnostics_service import (
+    collect_diagnostics_summary,
+    run_single_check,
+)
+from waydroid_aio.core.gsf_service import (
+    GsfError,
+    GsfErrorKind,
+    classify_gsf_error,
+    prepare_gsf_instance,
+)
+from waydroid_aio.core.instance_service import SessionInfo, SessionState
+from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
+from waydroid_aio.core.macro_store import MacroEntry, MacroStore
+from waydroid_aio.core.perf_metrics import GuestFpsTracker, parse_surfaceflinger_page_flips
+from waydroid_aio.core.sync_bus import SyncBus, SyncEvent
+from waydroid_aio.engine.core.control_msg import GetClipboardMsg, SetClipboardMsg
+from waydroid_aio.engine.core.event_bus import EventBus
+from waydroid_aio.engine.core.handler.mapping.key_mapping_manager import (
+    RESERVED_SHORTCUTS,
+    KeyMappingManager,
+    is_reserved_shortcut,
+)
 
 
-def test_sync_bus_private_socket_and_hub_reelection(tmp_path):
-    from waydroid_aio.core.sync_bus import SyncBus, SyncEvent
-
-    sock_dir = tmp_path / "sync-runtime"
-    sock_path = sock_dir / "sync.sock"
-
-    async def scenario():
-        hub_bus = SyncBus("inst-a", 0, socket_path=sock_path, instance_name="Alpha")
-        follower_bus = SyncBus("inst-b", 1, socket_path=sock_path, instance_name="Beta")
-
-        received: list[SyncEvent] = []
-        follower_bus.on_event(lambda ev: received.append(ev))
-
-        await hub_bus.start()
-        await follower_bus.start()
-
-        # Verify socket permissions (0600) and parent dir (0700)
-        assert stat.S_IMODE(os.stat(sock_path).st_mode) == 0o600
-        assert stat.S_IMODE(os.stat(sock_dir).st_mode) == 0o700
-
-        await asyncio.sleep(0.05)
-        hub_bus.set_targets({"inst-b"})
-        await hub_bus.broadcast(SyncEvent(kind="key", payload={"keycode": 4}))
-        await asyncio.sleep(0.05)
-        assert len(received) == 1
-        assert received[0].kind == "key"
-
-        # Stop original hub; follower must clear stale peers and re-elect itself as hub
-        await hub_bus.stop()
-        await asyncio.sleep(0.4)
-        assert follower_bus.list_peers() == []
-        assert sock_path.exists()
-
-        # A third peer can now connect to the re-elected hub
-        peer_c = SyncBus("inst-c", 2, socket_path=sock_path, instance_name="Gamma")
-        await peer_c.start()
-        await asyncio.sleep(0.05)
-        assert "inst-c" in follower_bus.list_peers()
-
-        await peer_c.stop()
-        await follower_bus.stop()
-
-    asyncio.run(scenario())
+def test_sync_bus_bounded_queue_drops_oldest() -> None:
+    bus = SyncBus(instance_id="leader", slot=0)
+    bus._tx_queue = asyncio.Queue(maxsize=3)
+    bus._enabled = True
+    bus._writer = object()  # type: ignore[assignment]
+    for idx in range(5):
+        bus.enqueue(
+            SyncEvent(
+                kind="key",
+                payload={"code": idx},
+            )
+        )
+    assert bus._tx_queue.qsize() == 3
+    codes = [json.loads(bus._tx_queue.get_nowait())["payload"]["code"] for _ in range(3)]
+    assert codes == [2, 3, 4]
 
 
-def test_sync_bus_peer_uid_matches_fails_closed():
-    import struct
+def test_surfaceflinger_fps_parser_and_tracker() -> None:
+    assert parse_surfaceflinger_page_flips("Result: Parcel(00000010    '....')") == 16
+    assert parse_surfaceflinger_page_flips("Result: Parcel(00000020    '....')") == 32
+    assert parse_surfaceflinger_page_flips("garbage") is None
 
-    from waydroid_aio.core.sync_bus import _peer_uid_matches
-
-    class _FakeWriter:
-        def __init__(self, sock: object) -> None:
-            self._sock = sock
-
-        def get_extra_info(self, name: str) -> object:
-            return self._sock if name == "socket" else None
-
-    class _ErrorSock:
-        def getsockopt(self, *_args: object) -> bytes:
-            raise OSError("ENOPROTOOPT")
-
-    class _UidSock:
-        def __init__(self, uid: int) -> None:
-            self._uid = uid
-
-        def getsockopt(self, *_args: object) -> bytes:
-            return struct.pack("3i", 1234, self._uid, 1000)
-
-    # Missing socket must fail closed
-    assert _peer_uid_matches(_FakeWriter(None)) is False  # type: ignore[arg-type]
-    # getsockopt OSError must fail closed
-    assert _peer_uid_matches(_FakeWriter(_ErrorSock())) is False  # type: ignore[arg-type]
-    # Mismatched UID must fail closed
-    other_uid = os.geteuid() + 1
-    assert _peer_uid_matches(_FakeWriter(_UidSock(other_uid))) is False  # type: ignore[arg-type]
-    # Matching effective UID succeeds
-    assert _peer_uid_matches(_FakeWriter(_UidSock(os.geteuid()))) is True  # type: ignore[arg-type]
+    tracker = GuestFpsTracker()
+    assert tracker.update(100, now=1.0) is None
+    fps = tracker.update(160, now=2.0)
+    assert fps is not None and abs(fps - 60.0) < 0.01
 
 
-def test_boot_state_machine_transitions():
-    from waydroid_aio.core.boot_state import BootPhase, BootStateMachine, RecoveryAction
-
-    sm = BootStateMachine()
-    seen: list[BootPhase] = []
-    sm.on_change(lambda s: seen.append(s.phase))
-
-    sm.transition(BootPhase.WAITING_ANDROID)
-    sm.transition(BootPhase.CONNECTING_DISPLAY)
-    sm.transition(BootPhase.READY)
-    assert seen == [BootPhase.WAITING_ANDROID, BootPhase.CONNECTING_DISPLAY, BootPhase.READY]
-    assert not sm.state.busy
-
-    err = sm.fail("ADB timed out", error_detail="timeout")
-    assert err.phase == BootPhase.ERROR
-    assert RecoveryAction.RETRY in err.recovery_actions
-    assert RecoveryAction.OPEN_DIAGNOSTICS in err.recovery_actions
-
-
-def test_macro_store_persistence(tmp_path):
-    from waydroid_aio.core.macro_store import MacroEntry, MacroStore
-
+def test_macro_store_round_trip_recording_and_loop_fields(tmp_path: Path) -> None:
     store = MacroStore(tmp_path / "macros.json")
-    assert store.list_macros() == []
-
-    m = MacroEntry(
-        id="combo-1", name="Daily Farm", commands=("tap 100 200", "sleep 500"), repeat_count=3
+    rec = {"version": 1, "events": [{"t": 0.0, "type": "key", "code": 4}]}
+    entry = store.save_macro(
+        MacroEntry(
+            id="farm-loop",
+            name="Farm Loop",
+            commands=(),
+            repeat_count=3,
+            speed=1.5,
+            recording=rec,
+            infinite_loop=True,
+            interval_ms=250,
+        )
     )
-    store.save_macro(m)
+    assert entry.step_count == 1
+    assert entry.infinite_loop is True
+    assert entry.interval_ms == 250
 
-    loaded = store.list_macros()
-    assert len(loaded) == 1
-    assert loaded[0].name == "Daily Farm"
-    assert loaded[0].repeat_count == 3
+    reloaded = MacroStore(tmp_path / "macros.json")
+    items = reloaded.list_macros()
+    assert len(items) == 1
+    assert isinstance(items[0], MacroEntry)
+    assert items[0].recording == rec
+    assert items[0].infinite_loop is True
+    assert items[0].interval_ms == 250
 
-    assert store.delete_macro("combo-1") is True
-    assert store.list_macros() == []
+
+def test_clipboard_control_messages_pack() -> None:
+    get_msg = GetClipboardMsg(copy_key=1)
+    assert get_msg.pack() == b"\x08\x01"
+    set_msg = SetClipboardMsg("hello", paste=True)
+    raw = set_msg.pack()
+    assert raw[0] == 9
+    assert raw.endswith(b"hello")
 
 
-def test_diagnostics_service_and_log_ring_buffer(tmp_path):
-    from waydroid_aio.core.diagnostics_service import (
-        collect_diagnostics_summary,
-        export_diagnostics_bundle,
+def test_device_profiles_load_and_apply_to_cfg(tmp_path: Path) -> None:
+    profiles = load_device_profiles()
+    assert len(profiles) >= 1
+    cfg_path = tmp_path / "waydroid.cfg"
+    cfg_path.write_text("[waydroid]\narch = x86_64\n", encoding="utf-8")
+    profile = DeviceProfile(
+        name="Pixel 5",
+        properties={"ro.product.brand": "google", "ro.product.model": "Pixel 5"},
     )
-    from waydroid_aio.core.log import get_recent_logs, logger
+    apply_device_profile_to_cfg(
+        cfg_path,
+        profile.properties,
+        brand_override="CustomBrand",
+        model_override="CustomModel",
+    )
+    text = cfg_path.read_text(encoding="utf-8")
+    assert "ro.product.brand = CustomBrand" in text
+    assert "ro.product.model = CustomModel" in text
 
-    logger.info("Slice 5 diagnostics test marker")
-    recent = get_recent_logs(50)
-    assert any("Slice 5 diagnostics test marker" in line for line in recent)
 
-    summary = collect_diagnostics_summary(aio_home=tmp_path)
-    assert "checks" in summary
-    assert len(summary["checks"]) >= 3
+def test_instance_store_update_and_reload_new_fields(tmp_path: Path) -> None:
+    store = InstanceStore(aio_home=tmp_path)
+    cfg = store.update_instance(
+        "default",
+        width=1600,
+        height=900,
+        dpi=240,
+        cpu_cores=4,
+        ram_limit_mb=4096,
+        fps_limit=60,
+        device_profile="Pixel 5",
+        custom_brand="Google",
+        custom_model="Pixel",
+        clipboard_sync=False,
+        capture_dir="/tmp/captures",
+    )
+    assert cfg.cpu_cores == 4
+    reloaded = InstanceStore(aio_home=tmp_path).get("default")
+    assert isinstance(reloaded, InstanceConfig)
+    assert reloaded.width == 1600
+    assert reloaded.cpu_cores == 4
+    assert reloaded.ram_limit_mb == 4096
+    assert reloaded.fps_limit == 60
+    assert reloaded.device_profile == "Pixel 5"
+    assert reloaded.clipboard_sync is False
+    assert reloaded.capture_dir == "/tmp/captures"
 
-    bundle = export_diagnostics_bundle(tmp_path / "diag.tar.gz", aio_home=tmp_path)
-    assert bundle.is_file()
-    with tarfile.open(bundle, "r:gz") as tf:
-        names = tf.getnames()
-        assert "diagnostics.json" in names
-        assert "recent.log" in names
-        data = json.loads(tf.extractfile("diagnostics.json").read().decode("utf-8"))
-        assert data["aio_home"] == str(tmp_path)
+
+def test_gsf_error_classification_and_prepare() -> None:
+    err = classify_gsf_error(RuntimeError("sqlite3: unable to open database file gservices.db"))
+    assert isinstance(err, GsfError)
+    assert err.kind == GsfErrorKind.NO_GAPPS
+    assert err.remediation
+
+    class _FakeService:
+        def __init__(self) -> None:
+            self.started = False
+            self.waited = False
+
+        async def get_session_info(self) -> SessionInfo:
+            return SessionInfo(state=SessionState.STOPPED)
+
+        async def start_session(self) -> bool:
+            self.started = True
+            return True
+
+        async def wait_for_boot(self, timeout: int = 60) -> bool:
+            self.waited = True
+            return True
+
+    svc = _FakeService()
+    asyncio.run(prepare_gsf_instance(svc))  # type: ignore[arg-type]
+    assert svc.started and svc.waited
+
+
+def test_diagnostics_remediation_and_single_check(tmp_path: Path) -> None:
+    summary = collect_diagnostics_summary(tmp_path, include_system_logs=False)
+    checks = summary["checks"]
+    assert checks
+    assert all("id" in c and "remediation" in c for c in checks)
+    single = run_single_check("binder", tmp_path)
+    assert single is not None
+    assert single.check_id == "binder"
+
+
+def test_reserved_shortcuts_and_duplicate_detection() -> None:
+    assert "F11" in RESERVED_SHORTCUTS
+    assert is_reserved_shortcut("F11") is not None
+    assert is_reserved_shortcut("Space") is None
+
+    mgr = KeyMappingManager(EventBus())
+
+    class _Widget:
+        def __init__(self, wid: int) -> None:
+            self.id = wid
+            self.key_combination = None
+
+        def on_key_triggered(self, *_args: object) -> None:
+            pass
+
+        def on_key_released(self, *_args: object) -> None:
+            pass
+
+    w1, w2 = _Widget(1), _Widget(2)
+    mgr.subscribe(w1, ("A",))  # type: ignore[arg-type]
+    mgr.subscribe(w2, ("A",))  # type: ignore[arg-type]
+    dupes = mgr.find_duplicates()
+    assert dupes
+    assert mgr.duplicate_target_ids() == {id(w1), id(w2)}

@@ -84,12 +84,14 @@ class RightClickToWalk(BaseWidget):
 
         self.set_default_keys(default_keys)
 
-        self.event_bus.subscribe(
-            EventType.MOUSE_MOTION, lambda event: (self.on_key_triggered(None, event.data), None)[1]
-        )
-
         # 摇杆状态管理
         self._joystick_state: JoystickState = JoystickState.INACTIVE
+
+        self.event_bus.subscribe(
+            EventType.MOUSE_MOTION,
+            self._on_mouse_motion,
+            subscriber=self,
+        )
         self._current_position: tuple[float, float] = (x + width / 2, y + height / 2)
         self._target_position: tuple[float, float] = (x + width / 2, y + height / 2)
         self.is_reentrant: bool = True
@@ -310,12 +312,23 @@ class RightClickToWalk(BaseWidget):
 
         return (px, py)
 
+    def _on_mouse_motion(self, event: Event[InputEvent]) -> None:
+        if self._joystick_state == JoystickState.INACTIVE:
+            return
+        self.on_key_triggered(None, event.data)
+
     def on_key_triggered(
         self,
         key_combination: KeyCombination | None = None,
         event: "InputEvent | None" = None,
     ):
         if not event or event.position is None:
+            return False
+
+        # Fast-path guard: ignore motion events when joystick is inactive
+        is_click_event = event.event_type == InputEventType.MOUSE_PRESS
+        is_motion_event = event.event_type == InputEventType.MOUSE_MOTION
+        if self._joystick_state == JoystickState.INACTIVE and not is_click_event:
             return False
 
         current_time = time.time()
@@ -340,10 +353,6 @@ class RightClickToWalk(BaseWidget):
             mouse_x,
             mouse_y,
         )
-
-        # 判断是点击事件还是移动事件
-        is_click_event = event.event_type == InputEventType.MOUSE_PRESS
-        is_motion_event = event.event_type == InputEventType.MOUSE_MOTION
 
         if self._joystick_state == JoystickState.INACTIVE:
             # 首次激活 - 只有点击事件才能激活

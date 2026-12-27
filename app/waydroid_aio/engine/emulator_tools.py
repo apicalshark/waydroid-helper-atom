@@ -75,6 +75,25 @@ class EmulatorTools:
         self.record_task = None
         self.record_pid = None
         self.record_ready = asyncio.Event()
+        self.on_recording_changed = None
+
+    def capture_dir(self) -> Path:
+        cfg = getattr(self.window, "instance_config", None)
+        custom = getattr(cfg, "capture_dir", "") if cfg is not None else ""
+        dest = Path(custom).expanduser() if custom else aio_shared_dir() / "Captures"
+        dest.mkdir(parents=True, exist_ok=True)
+        return dest
+
+    @property
+    def is_recording(self) -> bool:
+        return self.record_task is not None and not self.record_task.done()
+
+    def _emit_recording_changed(self, active: bool) -> None:
+        if callable(self.on_recording_changed):
+            try:
+                self.on_recording_changed(active)
+            except Exception:
+                pass
 
     @property
     def serial(self) -> str:
@@ -116,13 +135,19 @@ class EmulatorTools:
         else:
             dialog.open(self.window, None, lambda s, r: on_done(s, r, is_save=False))
 
-    def screenshot(self):
+    def screenshot(self, *, ask_location: bool = False):
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        self.pick_file(_("Screenshot"), "*.png", self._screenshot, f"Waydroid-{stamp}.png")
+        filename = f"Waydroid-{stamp}.png"
+        if ask_location:
+            self.pick_file(_("Screenshot"), "*.png", self._screenshot, filename)
+            return
+        dest = self.capture_dir() / filename
+        self.window.run_device_action(lambda: self._screenshot(dest))
 
     async def _screenshot(self, path: Path):
         raw = await self.adb_client.device_command("exec-out", "screencap", "-p")
         data = _extract_png_payload(raw)
+        path.parent.mkdir(parents=True, exist_ok=True)
         await asyncio.to_thread(
             Gio.File.new_for_path(str(path)).replace_contents,
             data,
@@ -131,7 +156,7 @@ class EmulatorTools:
             Gio.FileCreateFlags.NONE,
             None,
         )
-        self.window.show_notification(_("Screenshot saved"))
+        self.window.show_notification(_("Screenshot saved to {name}").format(name=path.name))
 
     def install_apk(self):
         patterns = [f"*{ext}" for ext in SUPPORTED_EXTENSIONS]
@@ -141,17 +166,22 @@ class EmulatorTools:
         await install_app_package(self.serial, path)
         self.window.show_notification(_("Package installed"))
 
-    def toggle_record(self):
+    def toggle_record(self, *, ask_location: bool = False):
         if self.record_task:
             self.window.run_device_action(self.stop_recording)
         else:
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-            self.pick_file(
-                _("Screen recording"),
-                "*.mp4",
-                self._record,
-                f"Waydroid-{stamp}.mp4",
-            )
+            filename = f"Waydroid-{stamp}.mp4"
+            if ask_location:
+                self.pick_file(
+                    _("Screen recording"),
+                    "*.mp4",
+                    self._record,
+                    filename,
+                )
+            else:
+                dest = self.capture_dir() / filename
+                self.window.run_device_action(lambda: self._record(dest))
 
     async def _record(self, path: Path):
         if self.record_task:
@@ -181,6 +211,7 @@ class EmulatorTools:
                 raise RuntimeError(_("Could not start screen recording."))
             self.record_pid = line.strip().decode()
             self.record_ready.set()
+            self._emit_recording_changed(True)
             self.window.show_notification(_("Recording started"))
             stdout, stderr = await asyncio.wait_for(proc.communicate(), 195)
             if proc.returncode not in (0, 130):
@@ -213,6 +244,7 @@ class EmulatorTools:
             finally:
                 self.record_task = self.record_pid = None
                 self.record_ready.set()
+                self._emit_recording_changed(False)
 
     async def stop_recording(self):
         task = self.record_task

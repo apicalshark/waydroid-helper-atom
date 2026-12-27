@@ -230,6 +230,7 @@ def test_base_image_service_rejects_sha256_mismatch(
         "https://ota.example/sys.json": sys_manifest,
         "https://ota.example/vnd.json": vnd_manifest,
         "https://cdn.example/system.zip": sys_zip,
+        "https://cdn.example/vendor.zip": sys_zip,
     }
 
     class _FakeResp(io.BytesIO):

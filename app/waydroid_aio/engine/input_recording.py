@@ -30,13 +30,29 @@ class InputRecording:
         "text": InjectTextMsg,
     }
 
-    def __init__(self, window):
+    def __init__(self, window, *, on_state_changed=None):
         self.window = window
         self.events = []
         self.started = None
         self.player = None
+        self._on_state_changed = on_state_changed
         window.event_bus.subscribe(EventType.COPY_RECORDING, self._copy, subscriber=self)
         window.event_bus.subscribe(EventType.PLAY_RECORDING, self._play_binding, subscriber=self)
+
+    @property
+    def is_recording(self) -> bool:
+        return self.started is not None
+
+    @property
+    def is_playing(self) -> bool:
+        return self.player is not None and not self.player.done()
+
+    def _notify_state(self) -> None:
+        if callable(self._on_state_changed):
+            try:
+                self._on_state_changed()
+            except Exception:
+                pass
 
     def snapshot(self):
         names = {cls: name for name, cls in self.TYPES.items()}
@@ -63,6 +79,7 @@ class InputRecording:
             self.started = time.monotonic()
             self.window.event_bus.subscribe(EventType.CONTROL_MSG, self._capture, subscriber=self)
             self.window.show_notification(_("Recording Android input"))
+            self._notify_state()
 
     def _capture(self, event):
         if type(event.data) in self.TYPES.values():
@@ -73,6 +90,7 @@ class InputRecording:
         self.started = None
         if self.player:
             self.player.cancel()
+        self._notify_state()
 
     def export(self):
         self.stop()
@@ -102,16 +120,27 @@ class InputRecording:
 
     @classmethod
     def decode_document(cls, document):
-        if document["version"] != 1 or not isinstance(document["events"], list):
+        if (
+            not isinstance(document, dict)
+            or document.get("version") != 1
+            or not isinstance(document.get("events"), list)
+        ):
             raise ValueError(_("Unknown recording format"))
         events = []
-        for timestamp, name, fields in document["events"]:
-            if not math.isfinite(timestamp) or timestamp < (events[-1][0] if events else 0):
+        for entry in document["events"]:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 3:
+                raise ValueError(_("Invalid recording entry"))
+            timestamp, name, fields = entry
+            if not isinstance(timestamp, (int, float)) or not math.isfinite(timestamp):
                 raise ValueError(_("Invalid recording timestamp"))
+            if timestamp < (events[-1][0] if events else 0):
+                raise ValueError(_("Invalid recording timestamp"))
+            if name not in cls.TYPES or not isinstance(fields, dict):
+                raise ValueError(_("Unknown recording event type"))
             message = cls.TYPES[name](**fields)
             if not isinstance(message, RecordedPinch):
                 message.pack()
-            events.append((timestamp, message))
+            events.append((float(timestamp), message))
         return events
 
     def load(self):
@@ -123,7 +152,15 @@ class InputRecording:
 
         self.window.tools.pick_file(_("Import recording"), "*.json", read)
 
-    async def play(self, events=None):
+    async def play(
+        self,
+        events=None,
+        *,
+        repeat_count: int = 1,
+        infinite: bool = False,
+        interval_ms: int = 0,
+        speed: float = 1.0,
+    ):
         if self.player:
             self.player.cancel()
             return
@@ -132,61 +169,76 @@ class InputRecording:
         if not events:
             self.window.show_notification(_("No recorded input"))
             return
+        safe_speed = max(0.25, min(4.0, float(speed)))
+        safe_repeats = max(1, int(repeat_count))
+        safe_interval = max(0, int(interval_ms)) / 1000.0
         self.player = asyncio.current_task()
+        self._notify_state()
         held = {}
         owners = set()
         try:
-            async for msg in self._playback_messages(events):
-                # Recorded IDs belong to the source workspace. Reserve fresh
-                # IDs so replay can overlap a live stick or a two-finger zoom.
-                if (
-                    isinstance(msg, InjectTouchEventMsg)
-                    and msg.pointer_id != PointerId.MOUSE
-                    and msg.action in (0, 1, 2, 3)
-                ):
-                    owner = (self, msg.pointer_id)
-                    pool = self.window.pointer_id_manager
-                    pointer = (
-                        pool.allocate(owner) if msg.action == 0 else pool.get_allocated_id(owner)
-                    )
-                    if pointer is None:
-                        continue
-                    owners.add(owner)
-                    msg = replace(msg, pointer_id=pointer)
-                    if msg.action in (1, 3):
-                        pool.release(owner)
-                        owners.discard(owner)
-                # Balance held buttons and multitouch contacts on cancellation,
-                # disconnect or a recording that ended mid-gesture.
-                if isinstance(msg, (InjectKeycodeMsg, InjectTouchEventMsg)):
-                    touch = isinstance(msg, InjectTouchEventMsg)
-                    key = ("touch", msg.pointer_id) if touch else ("key", msg.keycode)
-                    if msg.action == 0:
-                        held[key] = (
-                            replace(msg, action=1, pressure=0, buttons=0)
-                            if touch
-                            else replace(msg, action=1)
+            iteration = 0
+            while infinite or iteration < safe_repeats:
+                if iteration > 0 and safe_interval > 0:
+                    await asyncio.sleep(safe_interval)
+                if not self.window.server.connected_event.is_set():
+                    break
+                async for msg in self._playback_messages(events, speed=safe_speed):
+                    # Recorded IDs belong to the source workspace. Reserve fresh
+                    # IDs so replay can overlap a live stick or a two-finger zoom.
+                    if (
+                        isinstance(msg, InjectTouchEventMsg)
+                        and msg.pointer_id != PointerId.MOUSE
+                        and msg.action in (0, 1, 2, 3)
+                    ):
+                        owner = (self, msg.pointer_id)
+                        pool = self.window.pointer_id_manager
+                        pointer = (
+                            pool.allocate(owner)
+                            if msg.action == 0
+                            else pool.get_allocated_id(owner)
                         )
-                    elif touch and msg.action == 2 and key in held:
-                        held[key] = replace(msg, action=1, pressure=0, buttons=0)
-                    elif msg.action in (1, 3):
-                        held.pop(key, None)
-                self._send(msg)
+                        if pointer is None:
+                            continue
+                        owners.add(owner)
+                        msg = replace(msg, pointer_id=pointer)
+                        if msg.action in (1, 3):
+                            pool.release(owner)
+                            owners.discard(owner)
+                    # Balance held buttons and multitouch contacts on cancellation,
+                    # disconnect or a recording that ended mid-gesture.
+                    if isinstance(msg, (InjectKeycodeMsg, InjectTouchEventMsg)):
+                        touch = isinstance(msg, InjectTouchEventMsg)
+                        key = ("touch", msg.pointer_id) if touch else ("key", msg.keycode)
+                        if msg.action == 0:
+                            held[key] = (
+                                replace(msg, action=1, pressure=0, buttons=0)
+                                if touch
+                                else replace(msg, action=1)
+                            )
+                        elif touch and msg.action == 2 and key in held:
+                            held[key] = replace(msg, action=1, pressure=0, buttons=0)
+                        elif msg.action in (1, 3):
+                            held.pop(key, None)
+                    self._send(msg)
+                iteration += 1
         finally:
             for release in reversed(held.values()):
                 self._send(release)
             for owner in owners:
                 self.window.pointer_id_manager.release(owner)
             self.player = None
+            self._notify_state()
 
-    async def _playback_messages(self, events):
+    async def _playback_messages(self, events, *, speed: float = 1.0):
         # Older recording files stored the cursor and relative scale together.
         # Expand that format at playback so it uses the current window bounds
         # and the same stock touch messages as a live gesture.
         contacts = None
         started = time.monotonic()
         for timestamp, msg in events:
-            await asyncio.sleep(max(0, started + timestamp - time.monotonic()))
+            target_t = timestamp / speed
+            await asyncio.sleep(max(0, started + target_t - time.monotonic()))
             if not self.window.server.connected_event.is_set():
                 break
             if isinstance(msg, RecordedPinch):

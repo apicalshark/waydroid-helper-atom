@@ -19,18 +19,32 @@ class MacroEntry:
 
     id: str
     name: str
-    commands: tuple[str, ...]
+    commands: tuple[str, ...] = ()
     repeat_count: int = 1
     speed: float = 1.0
+    infinite_loop: bool = False
+    interval_ms: int = 0
+    recording: dict[str, Any] | None = None
+
+    @property
+    def step_count(self) -> int:
+        if isinstance(self.recording, dict) and isinstance(self.recording.get("events"), list):
+            return len(self.recording["events"])
+        return len(self.commands)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "id": self.id,
             "name": self.name,
             "commands": list(self.commands),
             "repeat_count": max(1, int(self.repeat_count)),
             "speed": max(0.25, min(4.0, float(self.speed))),
+            "infinite_loop": bool(self.infinite_loop),
+            "interval_ms": max(0, int(self.interval_ms)),
         }
+        if isinstance(self.recording, dict):
+            payload["recording"] = self.recording
+        return payload
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> MacroEntry:
@@ -42,7 +56,26 @@ class MacroEntry:
         commands = tuple(str(c) for c in raw_cmds if isinstance(c, str) and c.strip())
         repeat_count = max(1, int(raw.get("repeat_count", 1)))
         speed = max(0.25, min(4.0, float(raw.get("speed", 1.0))))
-        return cls(id=mid, name=name, commands=commands, repeat_count=repeat_count, speed=speed)
+        infinite_loop = bool(raw.get("infinite_loop", False))
+        interval_ms = max(0, int(raw.get("interval_ms", 0)))
+        raw_rec = raw.get("recording")
+        recording = (
+            raw_rec
+            if isinstance(raw_rec, dict)
+            and raw_rec.get("version") == 1
+            and isinstance(raw_rec.get("events"), list)
+            else None
+        )
+        return cls(
+            id=mid,
+            name=name,
+            commands=commands,
+            repeat_count=repeat_count,
+            speed=speed,
+            infinite_loop=infinite_loop,
+            interval_ms=interval_ms,
+            recording=recording,
+        )
 
 
 class MacroStore:

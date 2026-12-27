@@ -112,6 +112,26 @@ class EmulatorToolbar:
         self.more.set_primary(True)
         self.header.pack_end(self.more)
 
+        self.eco_button = Gtk.ToggleButton(
+            icon_name="power-profile-power-saver-symbolic",
+            tooltip_text=_("Eco Mode — Throttle CPU & Mute Audio"),
+            focus_on_click=False,
+        )
+        self.eco_button.connect(
+            "toggled", lambda btn: asyncio.create_task(window.set_eco_mode(btn.get_active()))
+        )
+        self.header.pack_end(self.eco_button)
+
+        self.record_pill = Gtk.Button(
+            label=_("Stop Recording"),
+            visible=False,
+            focus_on_click=False,
+        )
+        self.record_pill.add_css_class("destructive-action")
+        self.record_pill.add_css_class("pill")
+        self.record_pill.connect("clicked", lambda *_: window.stop_active_capture())
+        self.header.pack_end(self.record_pill)
+
         # Grouped Android navigation buttons (Back, Home, Multi-Window / Recents)
         self.nav_box = Gtk.Box(spacing=0, valign=Gtk.Align.CENTER)
         self.nav_box.add_css_class("linked")
@@ -301,12 +321,13 @@ class EmulatorToolbar:
             tools.screenshot,
             "F9",
         )
-        add_item(
+        self._record_row = add_item(
             self.file_menu_btn,
             "record",
             "camera-video-symbolic",
-            _("Start / Stop Screen Recording"),
+            _("Start Screen Recording"),
             tools.toggle_record,
+            "Shift+F9",
         )
         add_sep(self.file_menu_btn)
         add_item(
@@ -357,17 +378,31 @@ class EmulatorToolbar:
         add_sep(self.edit_menu_btn)
         add_item(
             self.edit_menu_btn,
+            "macro-library",
+            "view-list-symbolic",
+            _("Macro Library…"),
+            window.open_macro_library,
+        )
+        self._capture_input_row = add_item(
+            self.edit_menu_btn,
             "capture-input",
             "media-record-symbolic",
-            _("Start / Stop Macro Recording"),
+            _("Start Macro Recording"),
             window.recorder.toggle,
         )
-        add_item(
+        self._play_input_row = add_item(
             self.edit_menu_btn,
             "play-input",
             "media-playback-start-symbolic",
-            _("Play / Stop Macro"),
+            _("Play Macro"),
             lambda: window.run_device_action(window.recorder.play),
+        )
+        add_item(
+            self.edit_menu_btn,
+            "save-macro-library",
+            "bookmark-new-symbolic",
+            _("Save Recording to Library…"),
+            window.save_recording_to_library,
         )
         add_item(
             self.edit_menu_btn,
@@ -473,8 +508,8 @@ class EmulatorToolbar:
             self.tools_menu_btn,
             "diagnostics",
             "utilities-terminal-symbolic",
-            _("Device Diagnostics"),
-            lambda: window.run_device_action(tools.diagnostics),
+            _("Diagnostics…"),
+            window.open_diagnostics,
         )
         add_sep(self.tools_menu_btn)
         for name, icon, title, key in (
@@ -573,8 +608,24 @@ class EmulatorToolbar:
                 if window.ime_setup.enabled
                 else _("Set Up Desktop Input Method…")
             )
+            self._capture_input_row.caption.set_label(
+                _("Stop Macro Recording")
+                if window.recorder.is_recording
+                else _("Start Macro Recording")
+            )
+            self._play_input_row.caption.set_label(
+                _("Stop Macro Playback") if window.recorder.is_playing else _("Play Macro")
+            )
+
+        def update_file_labels(_popover) -> None:
+            self._record_row.caption.set_label(
+                _("Stop Screen Recording")
+                if window.tools.is_recording
+                else _("Start Screen Recording")
+            )
 
         self.edit_menu_btn.get_popover().connect("show", update_ime_label)
+        self.file_menu_btn.get_popover().connect("show", update_file_labels)
         popover = self.more.get_popover()
         self.menu_event = None
         click = Gtk.GestureClick()

@@ -86,6 +86,14 @@ class InstanceConfig:
     dpi: int = 240
     images_path: str | None = None
     created_at: float = field(default_factory=time.time)
+    cpu_cores: int | None = None
+    ram_limit_mb: int | None = None
+    fps_limit: int | None = None
+    device_profile: str = "Waydroid"
+    custom_brand: str = ""
+    custom_model: str = ""
+    clipboard_sync: bool = True
+    capture_dir: str = ""
 
     @property
     def uses_shared_pool(self) -> bool:
@@ -124,6 +132,11 @@ class InstanceConfig:
 
     @classmethod
     def from_dict(cls, data: dict) -> "InstanceConfig":
+        def _opt_int(val: object) -> int | None:
+            if val is None or val == "":
+                return None
+            return int(str(val))
+
         return cls(
             id=str(data["id"]),
             name=str(data.get("name") or data["id"]),
@@ -133,6 +146,14 @@ class InstanceConfig:
             dpi=int(data.get("dpi", 240)),
             images_path=data.get("images_path") or None,
             created_at=float(data.get("created_at", time.time())),
+            cpu_cores=_opt_int(data.get("cpu_cores")),
+            ram_limit_mb=_opt_int(data.get("ram_limit_mb")),
+            fps_limit=_opt_int(data.get("fps_limit")),
+            device_profile=str(data.get("device_profile") or "Waydroid"),
+            custom_brand=str(data.get("custom_brand") or ""),
+            custom_model=str(data.get("custom_model") or ""),
+            clipboard_sync=bool(data.get("clipboard_sync", True)),
+            capture_dir=str(data.get("capture_dir") or ""),
         )
 
 
@@ -411,6 +432,14 @@ class InstanceStore:
         height: int | None = None,
         dpi: int | None = None,
         images_path: object = ...,
+        cpu_cores: object = ...,
+        ram_limit_mb: object = ...,
+        fps_limit: object = ...,
+        device_profile: str | None = None,
+        custom_brand: str | None = None,
+        custom_model: str | None = None,
+        clipboard_sync: bool | None = None,
+        capture_dir: str | None = None,
     ) -> InstanceConfig:
         with self._rlock, file_lock(self._lock_path):
             cfg = self._instances.get(instance_id)
@@ -431,6 +460,22 @@ class InstanceStore:
                     if images_path and str(images_path).strip()
                     else None
                 )
+            if cpu_cores is not ...:
+                cfg.cpu_cores = int(str(cpu_cores)) if cpu_cores is not None else None
+            if ram_limit_mb is not ...:
+                cfg.ram_limit_mb = int(str(ram_limit_mb)) if ram_limit_mb is not None else None
+            if fps_limit is not ...:
+                cfg.fps_limit = int(str(fps_limit)) if fps_limit is not None else None
+            if device_profile is not None:
+                cfg.device_profile = str(device_profile)
+            if custom_brand is not None:
+                cfg.custom_brand = str(custom_brand)
+            if custom_model is not None:
+                cfg.custom_model = str(custom_model)
+            if clipboard_sync is not None:
+                cfg.clipboard_sync = bool(clipboard_sync)
+            if capture_dir is not None:
+                cfg.capture_dir = str(capture_dir)
             self._write_instance_waydroid_cfg(cfg)
             self._save_unlocked()
             return cfg

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 from collections.abc import Callable
 from gettext import gettext as _
@@ -10,7 +9,6 @@ from pathlib import Path
 
 from gi.repository import Gtk
 
-from waydroid_aio.core.log import logger
 from waydroid_aio.core.sync_bus import (
     SyncBus,
     SyncEvent,
@@ -143,13 +141,7 @@ class SyncBridge:
         sync_event = self._serialize_control_msg(event.data)
         if sync_event is None:
             return
-        asyncio.create_task(self._broadcast_safe(sync_event))
-
-    async def _broadcast_safe(self, sync_event: SyncEvent) -> None:
-        try:
-            await self.bus.broadcast(sync_event)
-        except Exception as exc:
-            logger.debug("SyncBridge broadcast failed: %s", exc)
+        self.bus.enqueue(sync_event)
 
     def _serialize_control_msg(self, msg) -> SyncEvent | None:
         if isinstance(msg, InjectTouchEventMsg):

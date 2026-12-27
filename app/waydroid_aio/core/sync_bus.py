@@ -245,6 +245,8 @@ class SyncBus:
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._rx_task: asyncio.Task[None] | None = None
+        self._tx_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=_MAX_CLIENT_QUEUE)
+        self._tx_task: asyncio.Task[None] | None = None
         self._pending_tasks: set[asyncio.Task[None]] = set()
         self._closing: bool = False
 
@@ -291,6 +293,7 @@ class SyncBus:
         self._closing = False
         await self._connect_or_elect()
         self._rx_task = asyncio.create_task(self._read_loop())
+        self._tx_task = asyncio.create_task(self._tx_loop())
 
     async def _connect_or_elect(self) -> None:
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
@@ -322,6 +325,18 @@ class SyncBus:
 
     async def stop(self) -> None:
         self._closing = True
+        if self._tx_task is not None:
+            try:
+                self._tx_queue.put_nowait(None)
+            except asyncio.QueueFull:
+                self._tx_task.cancel()
+            await asyncio.gather(self._tx_task, return_exceptions=True)
+            self._tx_task = None
+        while not self._tx_queue.empty():
+            try:
+                self._tx_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
         if self._rx_task is not None:
             self._rx_task.cancel()
             await asyncio.gather(self._rx_task, return_exceptions=True)
@@ -346,10 +361,7 @@ class SyncBus:
             self._peers = []
             self._emit_peers()
 
-    async def broadcast(self, event: SyncEvent) -> None:
-        """Broadcast a `SyncEvent` to configured targets (or all peers if targets is empty)."""
-        if self._writer is None:
-            raise RuntimeError("SyncBus is not started")
+    def _encode_event(self, event: SyncEvent) -> bytes:
         packet = {
             "type": "event",
             "source": self.instance_id,
@@ -358,8 +370,48 @@ class SyncBus:
             "kind": event.kind,
             "payload": event.payload,
         }
-        self._writer.write((json.dumps(packet) + "\n").encode("utf-8"))
-        await self._writer.drain()
+        return (json.dumps(packet) + "\n").encode("utf-8")
+
+    def enqueue(self, event: SyncEvent) -> bool:
+        """Synchronously enqueue a `SyncEvent` onto the bounded 256-item outbound queue (drop-oldest)."""
+        if self._closing or self._writer is None:
+            return False
+        raw = self._encode_event(event)
+        if self._tx_queue.full():
+            try:
+                self._tx_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            self._tx_queue.put_nowait(raw)
+            return True
+        except asyncio.QueueFull:
+            return False
+
+    async def _tx_loop(self) -> None:
+        while not self._closing:
+            try:
+                raw = await self._tx_queue.get()
+            except asyncio.CancelledError:
+                return
+            if raw is None:
+                return
+            writer = self._writer
+            if writer is None:
+                continue
+            try:
+                writer.write(raw)
+                await writer.drain()
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug("SyncBus writer failed: %s", exc)
+
+    async def broadcast(self, event: SyncEvent) -> None:
+        """Broadcast a `SyncEvent` to configured targets (or all peers if targets is empty)."""
+        if self._writer is None:
+            raise RuntimeError("SyncBus is not started")
+        self.enqueue(event)
 
     async def _read_loop(self) -> None:
         while not self._closing:

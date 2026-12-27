@@ -139,10 +139,11 @@ async def apply_android_mode(serial: str, mode: DisplayMode):
 class DisplaySettingsPage(Adw.Bin):
     """Native Libadwaita display settings page for the embedded emulator."""
 
-    def __init__(self, preferences, restart):
+    def __init__(self, preferences, restart, *, on_mode_saved=None):
         super().__init__()
         self.preferences = preferences
         self.restart = restart
+        self._on_mode_saved = on_mode_saved
         self.saved_mode = startup_display_mode(preferences)
         self._updating = False
         self._save_failed = False
@@ -255,6 +256,8 @@ class DisplaySettingsPage(Adw.Bin):
         self._save_failed = not saved
         if saved:
             self.saved_mode = mode
+            if callable(self._on_mode_saved):
+                self._on_mode_saved(mode)
         else:
             logger.warning(
                 "Could not save startup resolution %s at %s",

@@ -55,7 +55,9 @@ class MacroLibraryDialog(Adw.Dialog):
         if not macros:
             empty = Adw.ActionRow(
                 title=_("No saved macros yet"),
-                subtitle=_("Use Tools → Record Macro in the Emulator Window to record one."),
+                subtitle=_(
+                    "Use Tools → Record Input in the Emulator Window, then Save Recording to Library."
+                ),
             )
             empty.set_sensitive(False)
             self._group.add(empty)
@@ -63,10 +65,15 @@ class MacroLibraryDialog(Adw.Dialog):
             return
 
         for macro in macros:
+            loop_label = _("∞ loop") if macro.infinite_loop else f"{macro.repeat_count}x"
+            interval_part = f" · {macro.interval_ms}ms" if macro.interval_ms > 0 else ""
             row = Adw.ActionRow(
                 title=GLib.markup_escape_text(macro.name),
-                subtitle=_("{n} steps · {r}x · {s:.1f}x speed").format(
-                    n=len(macro.commands), r=macro.repeat_count, s=macro.speed
+                subtitle=_("{n} events · {loop} · {s:.1f}x speed{interval}").format(
+                    n=macro.step_count,
+                    loop=loop_label,
+                    s=macro.speed,
+                    interval=interval_part,
                 ),
             )
             if self._on_play is not None:
@@ -117,4 +124,4 @@ class MacroLibraryDialog(Adw.Dialog):
                 )
 
         dlg.connect("response", on_resp)
-        dlg.present(self._parent)
+        dlg.present(self)
