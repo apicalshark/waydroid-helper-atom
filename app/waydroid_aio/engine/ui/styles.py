@@ -29,7 +29,7 @@ class StyleManager:
 
     def setup_styles(self):
         self.provider = Gtk.CssProvider.new()
-        self.provider.load_from_data(CSS_TRANSPARENT.encode())
+        self.provider.load_from_string(CSS_TRANSPARENT)
 
         if self.display:
             Gtk.StyleContext.add_provider_for_display(
@@ -41,7 +41,7 @@ class StyleManager:
     def add_custom_style(self, css_content: str):
         if self.provider:
             current_css = CSS_TRANSPARENT + "\n" + css_content
-            self.provider.load_from_data(current_css.encode())
+            self.provider.load_from_string(current_css)
 
     def cleanup(self) -> None:
         if self.provider is not None and self.display is not None:

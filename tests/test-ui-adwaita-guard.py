@@ -51,6 +51,14 @@ FORBIDDEN_TOKENS = (
     "com.jaoushingan.WaydroidHelper",
 )
 
+FORBIDDEN_DEPRECATED_APIS = (
+    "Gtk.Spinner",
+    "load_from_data",
+    "get_style_context",
+    "lookup_color",
+    "Adw.PreferencesWindow",
+)
+
 EXPECTED_EXPORTS = (
     "InstanceManagerWindow",
     "InstanceRow",
@@ -253,3 +261,22 @@ def test_emulator_ui_pure_adwaita_and_compiles():
             found_window = True
             break
     assert found_window, "Class EmulatorWindow not found in emulator_window.py"
+
+
+def test_all_ui_modules_recursive_pure_adwaita_and_no_deprecated_apis():
+    """Recursively verify every Python file under ui/ has zero forbidden tokens or deprecated APIs."""
+    ui_files = sorted(UI_DIR.rglob("*.py"))
+    assert ui_files, f"No Python files found under {UI_DIR}"
+    for path in ui_files:
+        py_compile.compile(str(path), doraise=True)
+        text = path.read_text(encoding="utf-8")
+        for token in FORBIDDEN_TOKENS:
+            assert token not in text, f"Forbidden token {token!r} found in {path}"
+        for api in FORBIDDEN_DEPRECATED_APIS:
+            assert api not in text, f"Deprecated GTK4/Adw API {api!r} found in {path}"
+
+    engine_dir = PKG_DIR / "engine"
+    for path in sorted(engine_dir.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        for api in FORBIDDEN_DEPRECATED_APIS:
+            assert api not in text, f"Deprecated GTK4/Adw API {api!r} found in {path}"

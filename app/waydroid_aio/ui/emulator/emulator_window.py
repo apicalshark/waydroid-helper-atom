@@ -515,8 +515,9 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         observer = None
         gps_task: asyncio.Task[None] | None = None
         try:
-            self.boot_state.transition(BootPhase.WAITING_ANDROID)
+            self.boot_state.transition(BootPhase.STARTING_BRIDGE)
             status = await self.session.status()
+            self.boot_state.transition(BootPhase.WAITING_ANDROID)
             if (
                 status.state == SessionState.RUNNING
                 and status.wayland_display != self.session.socket
@@ -801,6 +802,9 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             self.toggle_mini()
             return True
         if keyval == Gdk.KEY_F11:
+            self.toggle_fullscreen()
+            return True
+        if keyval == Gdk.KEY_Escape and self.is_fullscreen():
             self.toggle_fullscreen()
             return True
         return False
@@ -1324,8 +1328,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 self.start_android()
         except Exception as error:
             logger.exception("Could not restart embedded Waydroid")
-            self.status.set_label(str(error))
-            self.status_box.set_visible(True)
+            self.boot_state.fail(str(error) or _("Could not restart Android Instance."))
         finally:
             self.restarting = False
 

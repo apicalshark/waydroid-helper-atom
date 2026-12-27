@@ -142,8 +142,8 @@ class MappingProfilesDialog(EmulatorPreferences):
         if self.device_settings is None:
             pad = self.parent_window.gamepad.devices[device]
             self.device_settings = GamepadSettingsWindow(self.get_root(), pad)
-            self.device_settings.connect("unmap", self._settings_closed)
-        self.device_settings.present()
+            self.device_settings.connect("closed", self._settings_closed)
+        self.device_settings.present(self.get_root())
 
     def _settings_closed(self, window):
         if self.device_settings is window:

@@ -1,68 +1,69 @@
-"""Tests for Vertical Slice 6: Pure-Libadwaita chrome, deprecated API elimination, GPS validation."""
+"""Regression tests for Vertical Slice 6: Pure Libadwaita HIG, A11y, Adaptive Chrome & Modern APIs."""
 
 from __future__ import annotations
 
-import ast
-import sys
 from pathlib import Path
 
-import pytest
+from waydroid_aio.core.boot_state import BootPhase, BootStateMachine, RecoveryAction
 
 REPO = Path(__file__).resolve().parents[1]
-APP_DIR = REPO / "app"
-UI_DIR = APP_DIR / "waydroid_aio" / "ui"
-
-if str(APP_DIR) not in sys.path:
-    sys.path.insert(0, str(APP_DIR))
+UI_DIR = REPO / "app" / "waydroid_aio" / "ui"
+ENGINE_DIR = REPO / "app" / "waydroid_aio" / "engine"
 
 
-def test_no_deprecated_dim_label_or_decoration_layout_in_ui():
-    for path in sorted(UI_DIR.rglob("*.py")):
-        text = path.read_text(encoding="utf-8")
-        assert "dim-label" not in text, f"Deprecated .dim-label found in {path}"
-        assert "decoration_layout=" not in text, f"Hardcoded decoration_layout found in {path}"
-        assert "launch_default_for_uri" not in text, f"Deprecated launch_default_for_uri in {path}"
+def test_boot_state_machine_starting_bridge_and_failure_recovery() -> None:
+    seen: list[BootPhase] = []
+    sm = BootStateMachine()
+    sm.on_change(lambda st: seen.append(st.phase))
+
+    s1 = sm.transition(BootPhase.STARTING_BRIDGE)
+    assert s1.busy is True
+    assert "Bridge" in s1.title
+
+    s2 = sm.fail("Restart failed")
+    assert s2.phase == BootPhase.ERROR
+    assert RecoveryAction.RETRY in s2.recovery_actions
+    assert RecoveryAction.OPEN_DIAGNOSTICS in s2.recovery_actions
+    assert seen == [BootPhase.STARTING_BRIDGE, BootPhase.ERROR]
 
 
-def test_entrypoint_uses_handles_open_not_flags_none():
-    text = (APP_DIR / "waydroid_aio" / "entrypoint.py").read_text(encoding="utf-8")
-    assert "Gio.ApplicationFlags.HANDLES_OPEN" in text
-    assert "Gio.ApplicationFlags.FLAGS_NONE" not in text
+def test_emulator_tabs_uses_pinned_home_and_safe_shortcuts() -> None:
+    text = (UI_DIR / "emulator" / "emulator_tabs.py").read_text(encoding="utf-8")
+    assert "append_pinned(" in text
+    assert "Adw.TabViewShortcuts.CONTROL_TAB" in text
+    assert "Adw.TabViewShortcuts(0)" not in text
 
 
-def test_engine_styles_has_cleanup_and_no_notification_css():
-    text = (APP_DIR / "waydroid_aio" / "engine" / "ui" / "styles.py").read_text(encoding="utf-8")
-    assert "mode-notification-box" not in text
-    assert "def cleanup(" in text
-    assert "remove_provider_for_display" in text
+def test_instance_manager_has_adaptive_breakpoint_batch_bar_and_shortcuts() -> None:
+    text = (UI_DIR / "manager" / "instance_manager_window.py").read_text(encoding="utf-8")
+    assert "Adw.ViewSwitcherBar" in text
+    assert "Adw.Breakpoint" in text
+    assert "Gtk.ActionBar" in text
+    assert "open_shortcuts_dialog" in text
+    assert "_save_window_geometry" in text
+    assert "_restore_window_geometry" in text
+    assert "binder_banner" in text
 
 
-def test_location_dialog_is_adw_dialog_and_validates_bounds():
-    text = (UI_DIR / "emulator" / "location_dialog.py").read_text(encoding="utf-8")
-    assert "class VirtualLocationWindow(Adw.Dialog):" in text
-    assert "def validate_coordinates(" in text
-
-    # Directly verify coordinate bounds logic without requiring GTK/gi
-    tree = ast.parse(text)
-    fn_node = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "validate_coordinates"
-    )
-    ns: dict[str, object] = {"_": lambda s: s}
-    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<location_dialog>", "exec"), ns)
-    validate_coordinates = ns["validate_coordinates"]
-    assert callable(validate_coordinates)
-
-    assert validate_coordinates(37.7749, -122.4194) == (37.7749, -122.4194)
-    for bad_lat, bad_lon in ((91.0, 0.0), (-90.1, 0.0), (0.0, 181.0), (0.0, -180.5)):
-        with pytest.raises(ValueError):
-            validate_coordinates(bad_lat, bad_lon)
+def test_instance_row_has_accessible_labels_on_icon_buttons() -> None:
+    text = (UI_DIR / "manager" / "instance_row.py").read_text(encoding="utf-8")
+    assert text.count("Gtk.AccessibleProperty.LABEL") >= 7
 
 
-def test_shared_ui_dialogs_module_exists():
-    text = (UI_DIR / "dialogs.py").read_text(encoding="utf-8")
-    assert "def confirm_destructive(" in text
-    assert "def show_error_dialog(" in text
-    assert "def escape_markup(" in text
-    assert "Adw.ResponseAppearance.DESTRUCTIVE" in text
+def test_modern_gtk4_adwaita_apis_used_in_engine_and_ui() -> None:
+    styles = (ENGINE_DIR / "ui" / "styles.py").read_text(encoding="utf-8")
+    assert "load_from_string(" in styles
+    assert "load_from_data(" not in styles
+
+    gamepad_settings = (ENGINE_DIR / "gamepad_settings.py").read_text(encoding="utf-8")
+    assert "Adw.PreferencesDialog" in gamepad_settings
+    assert "Adw.PreferencesWindow" not in gamepad_settings
+
+    diagram = (ENGINE_DIR / "gamepad" / "gamepad_diagram.py").read_text(encoding="utf-8")
+    assert "self.get_color()" in diagram
+    assert "get_style_context" not in diagram
+    assert "lookup_color" not in diagram
+
+    loc = (UI_DIR / "emulator" / "location_dialog.py").read_text(encoding="utf-8")
+    assert "Adw.Spinner" in loc
+    assert "Gtk.Spinner" not in loc

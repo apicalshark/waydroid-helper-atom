@@ -121,7 +121,7 @@ class VirtualLocationWindow(Adw.Dialog):
         header.pack_end(history_button)
         self.history_popover.connect("show", self._show_history)
 
-        self.loading = Gtk.Spinner(visible=False)
+        self.loading = Adw.Spinner(visible=False)
         if Shumate is not None:
             view.set_content(self._build_map_widget())
         else:
@@ -293,7 +293,6 @@ class VirtualLocationWindow(Adw.Dialog):
         if Shumate is None:
             return
         loading = map_widget.get_state() == Shumate.State.LOADING
-        self.loading.set_spinning(loading)
         self.loading.set_visible(loading)
 
     def _map_loaded(self, layer, errors) -> None:
