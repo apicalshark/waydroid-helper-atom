@@ -1508,17 +1508,26 @@ try:
             if not isinstance(archive, str) or not archive.strip():
                 raise ValueError(f"Step {idx} (extract_overlay): 'archive' must be a non-empty string")
             archive_path = Path(archive)
+            if archive_path.is_symlink():
+                raise ValueError(f"Step {idx} (extract_overlay): archive must not be a symlink")
             if archive_path.is_file():
                 with tarfile.open(archive_path, "r:*") as tf:
                     members = tf.getmembers()
                     symlink_paths = set()
                     member_paths = []
                     for member in members:
+                        if member.isdev() or member.isfifo():
+                            raise ValueError(f"step {idx} (extract_overlay): special file rejected: {member.name!r}")
                         if member.name in (".", "./"):
                             continue
                         norm_member = validate_jailed(overlay_dir, member.name, f"step {idx} (extract_overlay)")
                         member_paths.append(norm_member)
                         if member.issym():
+                            if not member.linkname or "\x00" in member.linkname or member.linkname.startswith("/") or PurePosixPath(member.linkname).is_absolute():
+                                raise ValueError(f"step {idx} (extract_overlay): unsafe symlink target {member.linkname!r}")
+                            sym_target = Path(os.path.normpath(norm_member.parent / member.linkname))
+                            if sym_target != overlay_dir and not sym_target.is_relative_to(overlay_dir):
+                                raise ValueError(f"step {idx} (extract_overlay): symlink target escapes {overlay_dir}: {member.linkname!r}")
                             symlink_paths.add(norm_member)
                         if member.islnk() and member.linkname:
                             validate_jailed(overlay_dir, member.linkname, f"step {idx} (extract_overlay hardlink)")
@@ -1546,6 +1555,12 @@ try:
             dest = step.get("dest")
             if not isinstance(src, str) or not src.strip():
                 raise ValueError(f"Step {idx} (cp_to_data): 'src' must be a non-empty string")
+            src_path = Path(src)
+            if src_path.is_symlink():
+                raise ValueError(f"Step {idx} (cp_to_data): source must not be a symlink: {src!r}")
+            cache_root = (aio_home / "cache").resolve()
+            if not src_path.resolve().is_relative_to(cache_root):
+                raise ValueError(f"Step {idx} (cp_to_data): source escapes staging cache {cache_root}: {src!r}")
             dest_path = validate_jailed(data_dir, dest, f"step {idx} (cp_to_data)")
             if dest_path.is_symlink():
                 raise ValueError(f"Step {idx} (cp_to_data): destination is a symlink: {dest!r}")
@@ -1803,32 +1818,54 @@ def apply_step(step: dict, journal: Journal) -> None:
                 parent = parent.parent
     elif op == "extract_overlay":
         archive = step["archive"]
-        paths = {overlay}
-        with tarfile.open(archive, "r:*") as tf:
-            members = tf.getmembers()
-            symlink_paths = set()
-            member_paths = []
-            for member in members:
-                if member.name not in (".", "./"):
-                    norm_member = jailed(overlay, member.name)
-                    paths.add(norm_member)
-                    member_paths.append(norm_member)
-                    if member.issym():
-                        symlink_paths.add(norm_member)
-                if member.islnk() and member.linkname:
-                    jailed(overlay, member.linkname)
-            if symlink_paths:
-                for norm_member in member_paths:
-                    for parent in norm_member.parents:
-                        if parent == overlay:
-                            break
-                        if parent in symlink_paths:
-                            raise ValueError(
-                                f"extract_overlay: member traverses archive symlink {parent}"
-                            )
-        journal.save(inst_dir, paths)
-        overlay.mkdir(parents=True, exist_ok=True)
-        run("tar", "-xpf", archive, "-C", str(overlay))
+        archive_path = Path(archive)
+        if archive_path.is_symlink():
+            raise ValueError(f"extract_overlay: archive must not be a symlink: {archive}")
+        cache_root = (aio_home / "cache").resolve()
+        if not archive_path.resolve().is_relative_to(cache_root):
+            raise ValueError(f"extract_overlay: archive escapes staging cache {cache_root}: {archive}")
+        # Open pinned FD once (O_NOFOLLOW) so validation, journaling, and extraction are single-pass and TOCTOU-free.
+        open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(archive_path), open_flags)
+        try:
+            with os.fdopen(fd, "rb") as raw_fh:
+                fd = -1
+                with tarfile.open(fileobj=raw_fh, mode="r:*") as tf:
+                    members = tf.getmembers()
+                    paths = {overlay}
+                    symlink_paths = set()
+                    member_paths = []
+                    for member in members:
+                        if member.isdev() or member.isfifo():
+                            raise ValueError(f"extract_overlay: special file rejected: {member.name!r}")
+                        if member.name not in (".", "./"):
+                            norm_member = jailed(overlay, member.name)
+                            paths.add(norm_member)
+                            member_paths.append(norm_member)
+                            if member.issym():
+                                if not member.linkname or "\x00" in member.linkname or member.linkname.startswith("/") or PurePosixPath(member.linkname).is_absolute():
+                                    raise ValueError(f"extract_overlay: unsafe symlink target {member.linkname!r}")
+                                sym_target = Path(os.path.normpath(norm_member.parent / member.linkname))
+                                if sym_target != overlay and not sym_target.is_relative_to(overlay):
+                                    raise ValueError(f"extract_overlay: symlink target escapes {overlay}: {member.linkname!r}")
+                                symlink_paths.add(norm_member)
+                        if member.islnk() and member.linkname:
+                            jailed(overlay, member.linkname)
+                    if symlink_paths:
+                        for norm_member in member_paths:
+                            for parent in norm_member.parents:
+                                if parent == overlay:
+                                    break
+                                if parent in symlink_paths:
+                                    raise ValueError(
+                                        f"extract_overlay: member traverses archive symlink {parent}"
+                                    )
+                    journal.save(inst_dir, paths)
+                    overlay.mkdir(parents=True, exist_ok=True)
+                    tf.extractall(path=overlay, members=members, filter="tar")
+        finally:
+            if fd >= 0:
+                os.close(fd)
     elif op in ("rm_overlay_rw", "rm_data"):
         base = overlay_rw if op == "rm_overlay_rw" else data_dir
         matches = set()
@@ -1842,6 +1879,11 @@ def apply_step(step: dict, journal: Journal) -> None:
             remove(p)
     elif op == "cp_to_data":
         src = Path(step["src"])
+        if src.is_symlink():
+            raise ValueError(f"Copy source must not be a symbolic link: {src}")
+        cache_root = (aio_home / "cache").resolve()
+        if not src.resolve().is_relative_to(cache_root):
+            raise ValueError(f"Copy source escapes staging cache {cache_root}: {src}")
         dest = jailed(data_dir, step["dest"])
         if dest.is_symlink():
             raise ValueError(f"Copy destination is a symbolic link: {dest}")

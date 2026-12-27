@@ -43,6 +43,78 @@ class _AbxReader:
         self._filename = Path(filename)
         self._interned: list[str] = []
 
+    def find_package_code_paths(self, target_names: set[str]) -> dict[str, str]:
+        """Stream-scan ABX tokens for `<package name=... codePath=...>` without building a DOM."""
+        if not target_names:
+            return {}
+        remaining = set(target_names)
+        found: dict[str, str] = {}
+        self._interned.clear()
+        with self._filename.open("rb") as stream:
+            if stream.read(4) != self.MAGIC:
+                raise _AbxDecodeError("Invalid ABX magic")
+            self._skip_header_extension(stream)
+            in_package = False
+            depth = 0
+            cur_name: str | None = None
+            cur_code_path: str | None = None
+
+            def _flush_package() -> None:
+                nonlocal cur_name, cur_code_path
+                if cur_name and cur_name in remaining:
+                    if cur_code_path:
+                        found[cur_name] = cur_code_path
+                    remaining.discard(cur_name)
+                cur_name = None
+                cur_code_path = None
+
+            while True:
+                raw = stream.read(1)
+                if not raw:
+                    break
+                token = raw[0]
+                xml_type = token & 0x0F
+                data_type = token & 0xF0
+                if xml_type == 0:  # START_DOCUMENT
+                    continue
+                if xml_type == 1:  # END_DOCUMENT
+                    break
+                if xml_type == 2:  # START_TAG
+                    if in_package:
+                        _flush_package()
+                        if not remaining:
+                            break
+                        in_package = False
+                    tag = self._read_interned(stream)
+                    depth += 1
+                    if tag == "package":
+                        in_package = True
+                        cur_name = None
+                        cur_code_path = None
+                elif xml_type == 3:  # END_TAG
+                    if in_package:
+                        _flush_package()
+                        if not remaining:
+                            break
+                        in_package = False
+                    self._read_interned(stream)
+                    depth = max(0, depth - 1)
+                elif xml_type == 4:  # TEXT
+                    self._read_string_raw(stream)
+                elif xml_type == 15:  # ATTRIBUTE
+                    name = self._read_interned(stream)
+                    val = self._read_value(stream, data_type)
+                    if in_package:
+                        if name == "name":
+                            cur_name = val
+                        elif name == "codePath":
+                            cur_code_path = val
+                else:
+                    self._read_value(stream, data_type)
+            if in_package:
+                _flush_package()
+        return found
+
     def to_xml_string(self) -> str:
         with self._filename.open("rb") as stream:
             if stream.read(4) != self.MAGIC:
@@ -235,31 +307,33 @@ def resolve_installed_apk_data_paths(
         return []
 
     try:
+        remaining = set(apks)
+        code_paths: dict[str, str] = {}
         with packages_xml.open("rb") as fh:
             header = fh.read(4)
-            if header == b"ABX\0":
-                content = _AbxReader(packages_xml).to_xml_string()
-            else:
-                fh.seek(0)
-                content = fh.read().decode("utf-8", errors="replace")
+        if header == b"ABX\0":
+            code_paths = _AbxReader(packages_xml).find_package_code_paths(remaining)
+        else:
+            content = packages_xml.read_text(encoding="utf-8", errors="replace")
+            tree = ET.fromstring(content)
+            for package in tree.findall("package"):
+                name = package.get("name")
+                if name in remaining:
+                    cp = package.get("codePath", "")
+                    if cp:
+                        code_paths[name] = cp
+                    remaining.discard(name)
+                    if not remaining:
+                        break
 
-        remaining = set(apks)
         paths: list[str] = []
-        tree = ET.fromstring(content)
-        for package in tree.findall("package"):
-            name = package.get("name")
-            code_path = package.get("codePath", "")
-            if name not in remaining:
-                continue
+        app_root = PurePosixPath("/data/app")
+        for code_path in code_paths.values():
             path = PurePosixPath(code_path)
-            app_root = PurePosixPath("/data/app")
             if path.is_relative_to(app_root) and path != app_root and ".." not in path.parts:
                 if path.suffix == ".apk" and path.parent != app_root:
                     path = path.parent
                 paths.append(str(path.relative_to("/data")))
-            remaining.discard(name)
-            if not remaining:
-                break
         return paths
     except Exception as exc:
         logger.warning("Could not inspect %s for APK paths: %s", packages_xml, exc)

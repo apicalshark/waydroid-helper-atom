@@ -11,7 +11,7 @@ import shutil
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 try:
     import httpx
@@ -161,7 +161,7 @@ class ExtensionDownloader:
         parsed = urlparse(url)
 
         if parsed.scheme == "file":
-            src_file = Path(unquote(parsed.path))
+            src_file = self.repository.resolve_local_catalog_file(url)
             if not src_file.is_file():
                 raise FileNotFoundError(f"Local source not found: {src_file}")
             await asyncio.to_thread(shutil.copy2, src_file, dest_path)
@@ -172,6 +172,13 @@ class ExtensionDownloader:
             if on_progress:
                 on_progress(label, size, size)
             return dest_path
+
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ValueError(f"Refusing non-HTTPS extension download URL: {url!r}")
+        if not sha256 or not _HEX_RE.fullmatch(sha256.strip().lower()) or len(sha256.strip()) != 64:
+            raise ValueError(
+                f"Remote extension download for {label!r} requires a valid SHA-256 checksum"
+            )
 
         last_err: Exception | None = None
         for attempt in range(1, retries + 1):
@@ -265,6 +272,7 @@ class ExtensionDownloader:
                     client,
                     url,
                     _safe_join(startdir, fname),
+                    sha256=release.file_hashes.get(fname),
                     display_name=fname,
                 )
 

@@ -88,6 +88,41 @@ class ExtensionView(Adw.PreferencesPage):
         selector_group.add(self.catalog_row)
         self.add(selector_group)
 
+        # Inline operation progress and expandable log group
+        self.progress_group = Adw.PreferencesGroup(title=_("Operation Progress"), visible=False)
+        progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+
+        self.op_status_label = Gtk.Label(label="", wrap=True, xalign=0)
+        self.op_status_label.add_css_class("dimmed")
+        progress_box.append(self.op_status_label)
+
+        self.op_progress = Gtk.ProgressBar(show_text=True, text="")
+        progress_box.append(self.op_progress)
+
+        self.op_log_expander = Gtk.Expander(label=_("Operation Log"), expanded=False)
+        log_frame = Gtk.Frame()
+        log_scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        log_scroll.set_min_content_height(130)
+        self.op_log_buffer = Gtk.TextBuffer()
+        self.op_log_view = Gtk.TextView(
+            buffer=self.op_log_buffer,
+            editable=False,
+            cursor_visible=False,
+            monospace=True,
+            wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            margin_top=6,
+            margin_bottom=6,
+            margin_start=8,
+            margin_end=8,
+        )
+        log_scroll.set_child(self.op_log_view)
+        log_frame.set_child(log_scroll)
+        self.op_log_expander.set_child(log_frame)
+        progress_box.append(self.op_log_expander)
+
+        self.progress_group.add(progress_box)
+        self.add(self.progress_group)
+
         # Extensions list group
         self.ext_group = Adw.PreferencesGroup(
             title=_("Extensions"),
@@ -100,6 +135,10 @@ class ExtensionView(Adw.PreferencesPage):
     def _emit_toast(self, message: str) -> None:
         if self._on_toast:
             self._on_toast(message)
+
+    def _present_parent(self) -> Gtk.Widget:
+        root = self.get_root()
+        return root if isinstance(root, Gtk.Widget) else self
 
     @property
     def selected_instance(self) -> InstanceConfig | None:
@@ -149,17 +188,23 @@ class ExtensionView(Adw.PreferencesPage):
             mgr.on("installed-changed", lambda m=mgr: self._on_manager_updated(m))
             mgr.on(
                 "operation-started",
-                lambda _ext_id, _rel, _kind, m=mgr: self._on_manager_updated(m),
+                lambda ext_id, _rel, kind, m=mgr: self._on_op_started(m, ext_id, kind),
             )
             mgr.on(
                 "operation-progress",
-                lambda ext_id, _rel, _stage, msg, _frac, m=mgr: self._on_op_progress(
-                    m, ext_id, msg
+                lambda ext_id, _rel, _stage, msg, frac, m=mgr: self._on_op_progress(
+                    m, ext_id, msg, frac
                 ),
             )
             mgr.on(
+                "operation-log",
+                lambda _ext_id, line, m=mgr: self._on_op_log(m, line),
+            )
+            mgr.on(
                 "operation-completed",
-                lambda ext_id, _rel, kind, _notices, m=mgr: self._on_op_completed(m, ext_id, kind),
+                lambda ext_id, _rel, kind, notices, m=mgr: self._on_op_completed(
+                    m, ext_id, kind, notices
+                ),
             )
             mgr.on(
                 "operation-failed",
@@ -222,17 +267,70 @@ class ExtensionView(Adw.PreferencesPage):
         if mgr is self._active_manager:
             self._rebuild_extension_rows()
 
-    def _on_op_progress(self, mgr: ExtensionManager, ext_id: str, message: str) -> None:
+    def _on_op_started(self, mgr: ExtensionManager, ext_id: str, kind: str) -> None:
         if mgr is self._active_manager:
-            self.catalog_row.set_subtitle(f"{ext_id}: {message}")
+            self.progress_group.set_visible(True)
+            self.op_log_buffer.set_text("")
+            self.op_progress.set_fraction(0.0)
+            self.op_progress.set_text(f"{kind} {ext_id}…")
+            self.op_status_label.set_label(
+                _("Running {kind} for '{ext}'…").format(kind=kind, ext=ext_id)
+            )
+            self._rebuild_extension_rows()
 
-    def _on_op_completed(self, mgr: ExtensionManager, ext_id: str, kind: str) -> None:
+    def _on_op_progress(
+        self, mgr: ExtensionManager, ext_id: str, message: str, fraction: float
+    ) -> None:
         if mgr is self._active_manager:
+            self.progress_group.set_visible(True)
+            self.catalog_row.set_subtitle(f"{ext_id}: {message}")
+            self.op_status_label.set_label(f"{ext_id}: {message}")
+            clamped = max(0.0, min(1.0, float(fraction)))
+            self.op_progress.set_fraction(clamped)
+            self.op_progress.set_text(f"{clamped * 100:.0f}%")
+
+    def _on_op_log(self, mgr: ExtensionManager, line: str) -> None:
+        if mgr is self._active_manager:
+            end_iter = self.op_log_buffer.get_end_iter()
+            self.op_log_buffer.insert(end_iter, line + "\n")
+            mark = self.op_log_buffer.create_mark(None, self.op_log_buffer.get_end_iter(), False)
+            self.op_log_view.scroll_to_mark(mark, 0.0, False, 0.0, 0.0)
+
+    def _on_op_completed(
+        self, mgr: ExtensionManager, ext_id: str, kind: str, notices: object = None
+    ) -> None:
+        if mgr is self._active_manager:
+            self.op_progress.set_fraction(1.0)
+            self.op_progress.set_text(_("Completed"))
+            self.op_status_label.set_label(
+                _("Extension '{ext}' {kind} completed.").format(ext=ext_id, kind=kind)
+            )
             self._rebuild_extension_rows()
         self._emit_toast(_("Extension '{ext}' {kind} completed").format(ext=ext_id, kind=kind))
+        if notices:
+            notice_list = (
+                [str(n).strip() for n in notices if str(n).strip()]
+                if isinstance(notices, (list, tuple))
+                else [str(notices).strip()]
+            )
+            if notice_list:
+                dialog = Adw.AlertDialog.new(
+                    _("Extension Notice — {ext}").format(ext=ext_id),
+                    "\n\n".join(notice_list),
+                )
+                dialog.add_response("ok", _("OK"))
+                dialog.set_default_response("ok")
+                dialog.set_close_response("ok")
+                dialog.present(self._present_parent())
 
     def _on_op_failed(self, mgr: ExtensionManager, ext_id: str, error: str) -> None:
         if mgr is self._active_manager:
+            self.progress_group.set_visible(True)
+            self.op_progress.set_text(_("Failed"))
+            self.op_status_label.set_label(
+                _("Extension '{ext}' failed: {error}").format(ext=ext_id, error=error)
+            )
+            self.op_log_expander.set_expanded(True)
             self._rebuild_extension_rows()
         self._emit_toast(_("Extension '{ext}' failed: {error}").format(ext=ext_id, error=error))
 
@@ -275,28 +373,44 @@ class ExtensionView(Adw.PreferencesPage):
         else:
             self.catalog_row.set_subtitle(_("Catalog not loaded yet"))
 
-        # Show featured extensions as placeholders until catalog loads
-        for ext_id, title, subtitle in FEATURED_FALLBACK:
-            installed = mgr.get_installed(ext_id)
+        # Keep ALL installed extensions visible and uninstallable even offline,
+        # alongside featured placeholders.
+        shown_ids: set[str] = set()
+        for inst_pkg in mgr.list_installed():
+            shown_ids.add(inst_pkg.extension_id)
             row = Adw.ActionRow(
-                title=title,
-                subtitle=(
-                    _("{desc} · Installed ({ver})").format(desc=subtitle, ver=installed.version)
-                    if installed
-                    else subtitle
-                ),
+                title=inst_pkg.package_name or inst_pkg.extension_id,
+                subtitle=_("Installed ({ver}) · Offline mode").format(ver=inst_pkg.version),
                 use_markup=False,
             )
-            btn = Gtk.Button(
-                label=_("Uninstall") if installed else _("Refresh to Install"),
+            rm_btn = Gtk.Button(
+                label=_("Uninstall"),
                 valign=Gtk.Align.CENTER,
                 sensitive=not mgr.is_busy(),
             )
-            if installed:
-                btn.add_css_class("destructive-action")
-                btn.connect("clicked", lambda _b, eid=ext_id: self._trigger_uninstall(eid))
-            else:
-                btn.connect("clicked", self._on_refresh_clicked)
+            rm_btn.add_css_class("destructive-action")
+            rm_btn.connect(
+                "clicked",
+                lambda _b, eid=inst_pkg.extension_id: self._confirm_uninstall(eid),
+            )
+            row.add_suffix(rm_btn)
+            self.ext_group.add(row)
+            self._ext_rows.append(row)
+
+        for ext_id, title, subtitle in FEATURED_FALLBACK:
+            if ext_id in shown_ids:
+                continue
+            row = Adw.ActionRow(
+                title=title,
+                subtitle=subtitle,
+                use_markup=False,
+            )
+            btn = Gtk.Button(
+                label=_("Refresh to Install"),
+                valign=Gtk.Align.CENTER,
+                sensitive=not mgr.is_busy(),
+            )
+            btn.connect("clicked", self._on_refresh_clicked)
             row.add_suffix(btn)
             self.ext_group.add(row)
             self._ext_rows.append(row)
@@ -347,7 +461,7 @@ class ExtensionView(Adw.PreferencesPage):
 
             rm_btn = Gtk.Button(label=_("Uninstall"), sensitive=not busy)
             rm_btn.add_css_class("destructive-action")
-            rm_btn.connect("clicked", lambda _b, eid=ext.id: self._trigger_uninstall(eid))
+            rm_btn.connect("clicked", lambda _b, eid=ext.id: self._confirm_uninstall(eid))
             btn_box.append(rm_btn)
         else:
             target_rel = recommended or (ext.releases[0] if ext.releases else None)
@@ -370,6 +484,32 @@ class ExtensionView(Adw.PreferencesPage):
         mgr = self._active_manager
         if mgr is None or mgr.is_busy():
             return
+        ext = mgr.get_extension(extension_id)
+        conflicts = mgr.detect_conflicts(ext) if ext is not None else []
+        if conflicts:
+            names = ", ".join(c.display_name for c in conflicts)
+            dialog = Adw.AlertDialog.new(
+                _("Replace Conflicting Extensions?"),
+                _(
+                    "Installing '{ext}' conflicts with currently installed extension(s): {names}. "
+                    "Continue and replace them?"
+                ).format(ext=ext.name if ext else extension_id, names=names),
+            )
+            dialog.add_response("cancel", _("Cancel"))
+            dialog.add_response("replace", _("Replace"))
+            dialog.set_response_appearance("replace", Adw.ResponseAppearance.DESTRUCTIVE)
+            dialog.set_default_response("cancel")
+            dialog.set_close_response("cancel")
+
+            def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+                if resp == "replace":
+                    self._emit_toast(_("Installing extension '{ext}'…").format(ext=extension_id))
+                    asyncio.create_task(self._run_install(mgr, extension_id, release_id))
+
+            dialog.connect("response", _on_resp)
+            dialog.present(self._present_parent())
+            return
+
         self._emit_toast(_("Installing extension '{ext}'…").format(ext=extension_id))
         asyncio.create_task(self._run_install(mgr, extension_id, release_id))
 
@@ -383,6 +523,30 @@ class ExtensionView(Adw.PreferencesPage):
                 self._emit_toast(
                     _("Extension '{ext}' failed: {error}").format(ext=extension_id, error=exc)
                 )
+
+    def _confirm_uninstall(self, extension_id: str) -> None:
+        mgr = self._active_manager
+        if mgr is None or mgr.is_busy():
+            return
+        dialog = Adw.AlertDialog.new(
+            _("Uninstall '{ext}'?").format(ext=extension_id),
+            _(
+                "This removes the extension's overlay files and properties from the selected "
+                "Android Instance."
+            ),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("uninstall", _("Uninstall"))
+        dialog.set_response_appearance("uninstall", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+            if resp == "uninstall":
+                self._trigger_uninstall(extension_id)
+
+        dialog.connect("response", _on_resp)
+        dialog.present(self._present_parent())
 
     def _trigger_uninstall(self, extension_id: str) -> None:
         mgr = self._active_manager

@@ -16,6 +16,7 @@ from gettext import gettext as _
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from ..atomic_fs import atomic_write_json
 from ..bridge_client import BridgeClient
 from ..host import bundled_environment, host_environment
 from ..instance_store import InstanceConfig
@@ -108,7 +109,13 @@ def detect_host_arch() -> str:
     return target
 
 
-def _validate_jailed_rel_path(base: Path, raw_path: str, context: str) -> Path:
+def _validate_jailed_rel_path(
+    base: Path,
+    raw_path: str,
+    context: str,
+    *,
+    checked_ancestors: set[Path] | None = None,
+) -> Path:
     """Reject empty, absolute, NUL-containing, `..`-traversing, or symlink-escaping paths."""
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise ValueError(f"{context}: path must be a non-empty string")
@@ -128,8 +135,11 @@ def _validate_jailed_rel_path(base: Path, raw_path: str, context: str) -> Path:
     if normalized == base_resolved or not normalized.is_relative_to(base_resolved):
         raise ValueError(f"{context}: path escapes {base_resolved}: {raw_path!r}")
 
-    # Check the deepest existing ancestor directory to block symlink escapes.
-    ancestor = normalized.parent
+    # Check the deepest existing ancestor directory to block symlink escapes (cached per parent).
+    parent = normalized.parent
+    if checked_ancestors is not None and parent in checked_ancestors:
+        return normalized
+    ancestor = parent
     while ancestor != base_resolved and not ancestor.exists() and not ancestor.is_symlink():
         if ancestor == ancestor.parent:
             break
@@ -138,10 +148,29 @@ def _validate_jailed_rel_path(base: Path, raw_path: str, context: str) -> Path:
         resolved_ancestor = ancestor.resolve()
         if not resolved_ancestor.is_relative_to(base_resolved):
             raise ValueError(f"{context}: symlink ancestor escapes {base_resolved}: {raw_path!r}")
+    if checked_ancestors is not None:
+        checked_ancestors.add(parent)
     return normalized
 
 
-def validate_tx_plan_paths(plan: dict[str, Any], instance_dir: Path) -> None:
+def _validate_tar_link_target(base: Path, member_path: Path, linkname: str, context: str) -> None:
+    """Ensure a tar symlink or hardlink target cannot escape `base`."""
+    if not linkname or "\x00" in linkname:
+        raise ValueError(f"{context}: invalid link target {linkname!r}")
+    if linkname.startswith("/") or PurePosixPath(linkname).is_absolute():
+        raise ValueError(f"{context}: absolute link target rejected: {linkname!r}")
+    target = Path(os.path.normpath(member_path.parent / linkname))
+    base_resolved = base.resolve()
+    if target != base_resolved and not target.is_relative_to(base_resolved):
+        raise ValueError(f"{context}: link target escapes {base_resolved}: {linkname!r}")
+
+
+def validate_tx_plan_paths(
+    plan: dict[str, Any],
+    instance_dir: Path,
+    *,
+    cache_dir: Path | None = None,
+) -> None:
     """Validate every filesystem path in an extension transaction plan before any write.
 
     Raises ValueError if any step uses an unsupported action, contains `..` traversal,
@@ -168,6 +197,11 @@ def validate_tx_plan_paths(plan: dict[str, Any], instance_dir: Path) -> None:
         if jail_path.is_symlink() or jail_path.resolve() != jail_path:
             raise ValueError(f"Jail root {jail_name!r} must not be a symlink: {jail_path}")
 
+    cache_resolved = cache_dir.expanduser().resolve() if cache_dir is not None else None
+    checked_overlay: set[Path] = set()
+    checked_overlay_rw: set[Path] = set()
+    checked_data: set[Path] = set()
+
     for idx, step in enumerate(steps):
         if not isinstance(step, dict):
             raise ValueError(f"Step {idx} must be a JSON object")
@@ -180,7 +214,9 @@ def validate_tx_plan_paths(plan: dict[str, Any], instance_dir: Path) -> None:
             if not isinstance(files, list):
                 raise ValueError(f"Step {idx} ({action}): 'files' must be a list")
             for rel in files:
-                _validate_jailed_rel_path(overlay_dir, rel, f"step {idx} ({action})")
+                _validate_jailed_rel_path(
+                    overlay_dir, rel, f"step {idx} ({action})", checked_ancestors=checked_overlay
+                )
 
         elif action == "extract_overlay":
             archive = step.get("archive")
@@ -189,26 +225,42 @@ def validate_tx_plan_paths(plan: dict[str, Any], instance_dir: Path) -> None:
                     f"Step {idx} (extract_overlay): 'archive' must be a non-empty string"
                 )
             archive_path = Path(archive)
+            if archive_path.is_symlink():
+                raise ValueError(f"Step {idx} (extract_overlay): archive must not be a symlink")
             if archive_path.is_file():
                 with tarfile.open(archive_path, "r:*") as tf:
                     members = tf.getmembers()
                     symlink_paths: set[Path] = set()
                     member_paths: list[Path] = []
                     for member in members:
+                        if member.isdev() or member.isfifo():
+                            raise ValueError(
+                                f"step {idx} (extract_overlay): special file rejected: {member.name!r}"
+                            )
                         name = member.name
                         if name in (".", "./"):
                             continue
                         norm_member = _validate_jailed_rel_path(
-                            overlay_dir, name, f"step {idx} (extract_overlay member)"
+                            overlay_dir,
+                            name,
+                            f"step {idx} (extract_overlay member)",
+                            checked_ancestors=checked_overlay,
                         )
                         member_paths.append(norm_member)
                         if member.issym():
+                            _validate_tar_link_target(
+                                overlay_dir,
+                                norm_member,
+                                member.linkname,
+                                f"step {idx} (extract_overlay symlink)",
+                            )
                             symlink_paths.add(norm_member)
                         if member.islnk() and member.linkname:
                             _validate_jailed_rel_path(
                                 overlay_dir,
                                 member.linkname,
                                 f"step {idx} (extract_overlay hardlink)",
+                                checked_ancestors=checked_overlay,
                             )
                     if symlink_paths:
                         for norm_member in member_paths:
@@ -225,14 +277,21 @@ def validate_tx_plan_paths(plan: dict[str, Any], instance_dir: Path) -> None:
             if not isinstance(paths, list):
                 raise ValueError(f"Step {idx} (rm_overlay_rw): 'paths' must be a list")
             for rel in paths:
-                _validate_jailed_rel_path(overlay_rw_dir, rel, f"step {idx} (rm_overlay_rw)")
+                _validate_jailed_rel_path(
+                    overlay_rw_dir,
+                    rel,
+                    f"step {idx} (rm_overlay_rw)",
+                    checked_ancestors=checked_overlay_rw,
+                )
 
         elif action == "rm_data":
             paths = step.get("paths")
             if not isinstance(paths, list):
                 raise ValueError(f"Step {idx} (rm_data): 'paths' must be a list")
             for rel in paths:
-                _validate_jailed_rel_path(data_dir, rel, f"step {idx} (rm_data)")
+                _validate_jailed_rel_path(
+                    data_dir, rel, f"step {idx} (rm_data)", checked_ancestors=checked_data
+                )
 
         elif action == "cp_to_data":
             src = step.get("src")
@@ -241,7 +300,24 @@ def validate_tx_plan_paths(plan: dict[str, Any], instance_dir: Path) -> None:
                 raise ValueError(f"Step {idx} (cp_to_data): 'src' must be a non-empty string")
             if not isinstance(dest, str) or not dest.strip():
                 raise ValueError(f"Step {idx} (cp_to_data): 'dest' must be a non-empty string")
-            dest_path = _validate_jailed_rel_path(data_dir, dest, f"step {idx} (cp_to_data)")
+            src_path = Path(src)
+            if src_path.is_symlink():
+                raise ValueError(f"Step {idx} (cp_to_data): source must not be a symlink: {src!r}")
+            if cache_resolved is not None:
+                src_resolved = src_path.resolve()
+                if not src_resolved.is_relative_to(cache_resolved):
+                    raise ValueError(
+                        f"Step {idx} (cp_to_data): source {src!r} escapes staging cache {cache_resolved}"
+                    )
+                if src_resolved.exists():
+                    st = src_resolved.lstat()
+                    if st.st_uid != os.getuid():
+                        raise ValueError(
+                            f"Step {idx} (cp_to_data): source {src!r} is not owned by current user"
+                        )
+            dest_path = _validate_jailed_rel_path(
+                data_dir, dest, f"step {idx} (cp_to_data)", checked_ancestors=checked_data
+            )
             if dest_path.is_symlink():
                 raise ValueError(f"Step {idx} (cp_to_data): destination is a symlink: {dest!r}")
 
@@ -637,6 +713,8 @@ class ExtensionManager:
             'tar -czpf "$archive" -C "$pkgdir" .\n'
         )
 
+        sandbox_home = startdir / ".sandbox-home"
+        sandbox_home.mkdir(parents=True, exist_ok=True)
         env = bundled_environment(
             {
                 "CARCH": self.arch,
@@ -645,6 +723,7 @@ class ExtensionManager:
                 "srcdir": str(srcdir),
                 "pkgdir": str(pkgdir),
                 "archive": archive_name,
+                "HOME": str(sandbox_home),
             }
         )
 
@@ -656,10 +735,39 @@ class ExtensionManager:
             if shutil.which("fakeroot-sysv", path=env.get("PATH", "")):
                 fakeroot_candidates.append("fakeroot-sysv")
 
+        bwrap_bin = shutil.which("bwrap")
+
+        def _wrap_bwrap(cmd: list[str]) -> list[str]:
+            if not bwrap_bin:
+                return cmd
+            bwrap_cmd = [
+                bwrap_bin,
+                "--unshare-net",
+                "--die-with-parent",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+            ]
+            for ro_dir in ("/usr", "/bin", "/lib", "/lib64", "/etc"):
+                if Path(ro_dir).exists():
+                    bwrap_cmd.extend(["--ro-bind", ro_dir, ro_dir])
+            if self.bridge.appdir.is_dir():
+                bwrap_cmd.extend(["--ro-bind", str(self.bridge.appdir), str(self.bridge.appdir)])
+            bwrap_cmd.extend(["--bind", str(startdir), str(startdir)])
+            bwrap_cmd.extend(["--chdir", str(startdir), "--", *cmd])
+            return bwrap_cmd
+
         last_rc = 1
         for fakeroot_bin in fakeroot_candidates:
-            argv = [fakeroot_bin, "bash", "-c", build_script]
-            self._emit_log(extension_id, f"$ {fakeroot_bin} bash -c <EXTENSION build>")
+            inner_argv = [fakeroot_bin, "bash", "-c", build_script]
+            argv = _wrap_bwrap(inner_argv)
+            self._emit_log(
+                extension_id,
+                f"$ {'bwrap ' if bwrap_bin else ''}{fakeroot_bin} bash -c <EXTENSION build>",
+            )
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
@@ -688,18 +796,19 @@ class ExtensionManager:
             raise FileNotFoundError(f"Built package archive missing: {archive_path}")
 
         def _write_manifest() -> list[str]:
+            # Derive manifest directly from staged pkgdir without re-decompressing the tarball.
             files: list[str] = []
-            with tarfile.open(archive_path, "r:gz") as tf:
-                for member in tf.getmembers():
-                    name = member.name.removeprefix("./")
-                    if not name or member.isdir():
-                        continue
-                    files.append(name)
+            for root_dir, _dirnames, filenames in os.walk(pkgdir, followlinks=False):
+                root_path = Path(root_dir)
+                for fname in filenames:
+                    rel = (root_path / fname).relative_to(pkgdir).as_posix()
+                    files.append(rel)
+                for dname in _dirnames:
+                    candidate = root_path / dname
+                    if candidate.is_symlink():
+                        files.append(candidate.relative_to(pkgdir).as_posix())
             files.sort()
-            manifest_path.write_text(
-                json.dumps({"files": files}, indent=2),
-                encoding="utf-8",
-            )
+            atomic_write_json(manifest_path, {"files": files})
             return files
 
         installed_files = await asyncio.to_thread(_write_manifest)
@@ -724,13 +833,20 @@ class ExtensionManager:
         ):
             for step in batch:
                 if step["action"] == "rm_apk":
-                    paths = resolve_installed_apk_data_paths(step["apks"], data_dir)
+                    paths = await asyncio.to_thread(
+                        resolve_installed_apk_data_paths, step["apks"], data_dir
+                    )
                     if paths:
                         steps.append({"action": "rm_data", "paths": paths})
                 steps.append(step)
 
         plan_payload: dict[str, Any] = {"steps": steps}
-        validate_tx_plan_paths(plan_payload, self.instance_dir)
+        await asyncio.to_thread(
+            validate_tx_plan_paths,
+            plan_payload,
+            self.instance_dir,
+            cache_dir=self.cache_dir,
+        )
 
         with self.repository.installed_transaction(new, removed) as commit_records:
             if steps:
