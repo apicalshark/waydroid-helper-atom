@@ -1,4 +1,4 @@
 # Pinned Python lint and typecheck dependencies for CI & local verification.
 # Keep ruff aligned with .pre-commit-config.yaml.
 ruff==0.17.8
-mypy==2.4.1
+mypy==2.5.0
