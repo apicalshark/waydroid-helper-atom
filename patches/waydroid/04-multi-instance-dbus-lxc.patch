@@ -2,13 +2,11 @@ diff --git a/tools/actions/container_manager.py b/tools/actions/container_manage
 index 6e088bb..c276e10 100644
 --- a/tools/actions/container_manager.py
 +++ b/tools/actions/container_manager.py
-@@ -45,8 +45,28 @@ class DbusContainerManager(dbus.service.Object):
-         self.args = args
+@@ -22,9 +22,31 @@ class DbusContainerManager(dbus.service.Object):
+         self.looper = looper
          dbus.service.Object.__init__(self, bus, object_path)
  
--    @dbus.service.method("id.waydro.ContainerManager", in_signature='a{ss}', out_signature='')
--    def Start(self, session):
-+    def _authorize_sender(self, sender):
++    def _authorize_sender(self, sender, conn=None):
 +        owner_raw = os.environ.get("WAYDROID_AIO_OWNER_UID", "").strip()
 +        if not owner_raw:
 +            return
@@ -21,17 +19,62 @@ index 6e088bb..c276e10 100644
 +                "id.waydro.ContainerManager.AccessDenied",
 +                "Missing D-Bus sender identity",
 +            )
-+        caller_uid = int(dbus.SystemBus().get_unix_user(sender))
++        bus = conn if conn is not None else dbus.SystemBus()
++        caller_uid = int(bus.get_unix_user(sender))
 +        if caller_uid not in (0, owner_uid):
 +            raise dbus.exceptions.DBusException(
 +                "id.waydro.ContainerManager.AccessDenied",
 +                f"UID {caller_uid} is not authorized for this Android Instance",
 +            )
 +
-+    @dbus.service.method("id.waydro.ContainerManager", in_signature='a{ss}', out_signature='', sender_keyword="sender")
-+    def Start(self, session, sender=None):
-+        self._authorize_sender(sender)
-@@ -119,7 +138,7 @@ def start(args):
+     @helpers.logging.log_exceptions
+     @dbus.service.method("id.waydro.ContainerManager", in_signature='a{ss}', out_signature='', sender_keyword="sender", connection_keyword="conn")
+     def Start(self, session, sender, conn):
++        self._authorize_sender(sender, conn)
+         dbus_info = dbus.Interface(conn.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus/Bus", False), "org.freedesktop.DBus")
+         uid = dbus_info.GetConnectionUnixUser(sender)
+         if str(uid) not in ["0", session["user_id"]]:
+@@ -35,27 +57,31 @@ class DbusContainerManager(dbus.service.Object):
+         do_start(self.args, session)
+ 
+     @helpers.logging.log_exceptions
+-    @dbus.service.method("id.waydro.ContainerManager", in_signature='b', out_signature='')
+-    def Stop(self, quit_session):
++    @dbus.service.method("id.waydro.ContainerManager", in_signature='b', out_signature='', sender_keyword="sender", connection_keyword="conn")
++    def Stop(self, quit_session, sender=None, conn=None):
++        self._authorize_sender(sender, conn)
+         stop(self.args, quit_session)
+ 
+     @helpers.logging.log_exceptions
+-    @dbus.service.method("id.waydro.ContainerManager", in_signature='', out_signature='')
+-    def Freeze(self):
++    @dbus.service.method("id.waydro.ContainerManager", in_signature='', out_signature='', sender_keyword="sender", connection_keyword="conn")
++    def Freeze(self, sender=None, conn=None):
++        self._authorize_sender(sender, conn)
+         if not actions.initializer.is_initialized(self.args):
+             raise RuntimeError("Waydroid is not initialized")
+         freeze(self.args)
+ 
+     @helpers.logging.log_exceptions
+-    @dbus.service.method("id.waydro.ContainerManager", in_signature='', out_signature='')
+-    def Unfreeze(self):
++    @dbus.service.method("id.waydro.ContainerManager", in_signature='', out_signature='', sender_keyword="sender", connection_keyword="conn")
++    def Unfreeze(self, sender=None, conn=None):
++        self._authorize_sender(sender, conn)
+         if not actions.initializer.is_initialized(self.args):
+             raise RuntimeError("Waydroid is not initialized")
+         unfreeze(self.args)
+ 
+     @helpers.logging.log_exceptions
+-    @dbus.service.method("id.waydro.ContainerManager", in_signature='', out_signature='a{ss}')
+-    def GetSession(self):
++    @dbus.service.method("id.waydro.ContainerManager", in_signature='', out_signature='a{ss}', sender_keyword="sender", connection_keyword="conn")
++    def GetSession(self, sender=None, conn=None):
++        self._authorize_sender(sender, conn)
+         if not actions.initializer.is_initialized(self.args):
+             raise RuntimeError("Waydroid is not initialized")
+         try:
+@@ -119,7 +145,7 @@ def start(args):
      _container_manager = DbusContainerManager(mainloop, dbus.SystemBus(), '/ContainerManager', args)
  
      try:
@@ -40,7 +83,7 @@ index 6e088bb..c276e10 100644
      except dbus.exceptions.NameExistsException:
          logging.error("Container service is already running")
          return
-@@ -204,7 +223,7 @@ def do_start(args, session):
+@@ -204,7 +230,7 @@ def do_start(args, session):
      # Create session-specific LXC config file
      helpers.lxc.generate_session_lxc_config(args, session)
      # Backwards compatibility
