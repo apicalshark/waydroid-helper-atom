@@ -1041,7 +1041,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 ram_mb=(
                     self.instance_config.ram_limit_mb if self.instance_config is not None else None
                 ),
-                eco_mode=self._eco_mode,
+                eco=self._eco_mode,
             )
         except Exception as exc:
             logger.debug("Bridge apply_limits for Eco Mode failed: %s", exc)
@@ -1121,7 +1121,9 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         dialog = MediaManagerDialog(
             self,
             serial=serial,
-            instance_name=self.instance_cfg.name,
+            instance_name=(
+                self.instance_config.name if self.instance_config is not None else self.instance_id
+            ),
             notify=self.show_notification,
             coordinator=self.transfer_coordinator,
         )

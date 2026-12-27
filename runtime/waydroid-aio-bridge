@@ -203,6 +203,30 @@ _is_verified_mountpoint() {
     awk -v target="$canonical" '$5 == target { found = 1; exit } END { exit(found ? 0 : 1) }' /proc/self/mountinfo 2>/dev/null
 }
 
+# Resolve an intra-pool generation symlink (e.g. <pool>/system.img -> current/system.img -> <pool>/.gen-*/system.img).
+# Prints the canonical target regular file path and returns 0 only if the target exists, is a regular
+# file (not a symlink), lives strictly inside "<pool>/.gen-*/*", and is owned by caller_uid or root.
+_resolve_pool_gen_file() {
+    local pool_dir="$1"
+    local link_path="$2"
+    local caller_uid="${3:-}"
+    local img_real
+    img_real="$(realpath -e -- "$link_path" 2>/dev/null || true)"
+    [[ -n "$img_real" ]] || return 1
+    [[ -f "$img_real" && ! -L "$img_real" ]] || return 1
+    if [[ "$img_real" != "${pool_dir}/.gen-"*/* ]]; then
+        return 1
+    fi
+    if [[ -n "$caller_uid" ]]; then
+        local file_uid
+        file_uid="$(stat -c '%u' -- "$img_real" 2>/dev/null || printf '')"
+        if [[ "$file_uid" != "$caller_uid" && "$file_uid" != "0" ]]; then
+            return 1
+        fi
+    fi
+    printf '%s\n' "$img_real"
+}
+
 # Validate an images directory path: symlink-free ancestors, and either jailed inside
 # $aio_home or an existing directory owned by the calling UID.
 validate_images_path() {
@@ -217,9 +241,15 @@ validate_images_path() {
     local resolved
     resolved="$(realpath -m -- "$raw_path")"
     [[ -n "$resolved" && "$resolved" != "/" ]] || die "Invalid images path: $raw_path"
-    if [[ -L "$resolved/system.img" || -L "$resolved/vendor.img" ]]; then
-        die "Refusing symlinked image file in $resolved"
-    fi
+    local img_name img_path
+    for img_name in system.img vendor.img; do
+        img_path="$resolved/$img_name"
+        if [[ -L "$img_path" ]]; then
+            if ! _resolve_pool_gen_file "$resolved" "$img_path" "$caller_uid" >/dev/null; then
+                die "Refusing symlinked image file in $resolved: $img_name"
+            fi
+        fi
+    done
     if [[ -n "$aio_home" ]]; then
         local canonical_home
         canonical_home="$(realpath -m -- "$aio_home")"
@@ -1555,11 +1585,16 @@ cmd_init_images() {
     local rc=0
     "$appdir/bin/python3" -u "$appdir/bin/waydroid" init -s "$system_type" -f || rc=$?
 
-    # Restore user ownership strictly on target_images and verified non-symlink image files.
+    # Restore user ownership strictly on target_images and verified regular or intra-pool .gen-* image files.
     chown -h "$uid:$gid" "$target_images" 2>/dev/null || true
-    local img_file
+    local img_file img_target
     for img_file in system.img vendor.img image-meta.json; do
-        if [[ -f "$target_images/$img_file" && ! -L "$target_images/$img_file" ]]; then
+        if [[ -L "$target_images/$img_file" ]]; then
+            img_target="$(_resolve_pool_gen_file "$target_images" "$target_images/$img_file" "$uid" || true)"
+            if [[ -n "$img_target" ]]; then
+                chown -h "$uid:$gid" "$img_target" 2>/dev/null || true
+            fi
+        elif [[ -f "$target_images/$img_file" ]]; then
             chown -h "$uid:$gid" "$target_images/$img_file" 2>/dev/null || true
         fi
     done
@@ -2702,4 +2737,6 @@ main() {
     esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi

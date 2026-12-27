@@ -377,3 +377,125 @@ def test_bridge_client_apply_limits_and_uid_propagation(tmp_path: Path) -> None:
     argv_stop_all = client.build_argv("stop-all")
     assert "--uid" in argv_stop_all
     assert "--gid" in argv_stop_all
+
+
+def test_bridge_client_apply_limits_accepts_none_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = BridgeClient(appdir=Path("/opt/app"), aio_home=tmp_path / "aio")
+    argv = client.build_argv("apply-limits", slot=1, cpu_cores=None, ram_mb=None, eco=True)
+    assert argv[2] == "apply-limits"
+    assert argv[argv.index("--slot") + 1] == "1"
+    assert argv[argv.index("--cpu-cores") + 1] == "0"
+    assert argv[argv.index("--ram-mb") + 1] == "0"
+    assert argv[argv.index("--eco") + 1] == "1"
+
+    captured: list[list[str]] = []
+
+    async def _fake_run(cmd: list[str]) -> str:
+        captured.append(cmd)
+        return ""
+
+    monkeypatch.setattr(client, "_run", _fake_run)
+    asyncio.run(client.apply_limits(1, cpu_cores=None, ram_mb=None, eco=True))
+    assert len(captured) == 1
+    assert captured[0] == argv
+
+
+def test_validate_images_path_accepts_base_image_generation_symlinks_and_rejects_escapes(
+    tmp_path: Path,
+) -> None:
+    import os
+    import subprocess
+
+    from waydroid_aio.core.base_image_service import _commit_generation
+
+    bridge = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+    aio_home = tmp_path / "aio"
+    pool_dir = aio_home / "images"
+    pool_dir.mkdir(parents=True)
+
+    staged_sys = tmp_path / "staged-system.img"
+    staged_vnd = tmp_path / "staged-vendor.img"
+    staged_sys.write_bytes(b"SYSIMG")
+    staged_vnd.write_bytes(b"VNDIMG")
+
+    gen_dir = _commit_generation(pool_dir, staged_sys, staged_vnd, {"system_type": "VANILLA"})
+    uid = str(os.getuid())
+
+    def _run_validate(path: Path, caller_uid: str = uid) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1"; validate_images_path "$2" "$3" "$4"',
+                "--",
+                str(bridge),
+                str(path),
+                str(aio_home),
+                caller_uid,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. Exact layout produced by BaseImageService._commit_generation() must pass
+    ok = _run_validate(pool_dir)
+    assert ok.returncode == 0, ok.stderr
+    assert ok.stdout.strip() == str(pool_dir.resolve())
+
+    # 2. _resolve_pool_gen_file resolves system.img, vendor.img, and image-meta.json into gen_dir
+    for name in ("system.img", "vendor.img", "image-meta.json"):
+        res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1"; _resolve_pool_gen_file "$2" "$3" "$4"',
+                "--",
+                str(bridge),
+                str(pool_dir.resolve()),
+                str(pool_dir / name),
+                uid,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.strip() == str((gen_dir / name).resolve())
+
+    # 3. Wrong caller UID must be rejected
+    wrong_uid = str(os.getuid() + 1)
+    bad_uid = _run_validate(pool_dir, caller_uid=wrong_uid)
+    assert bad_uid.returncode != 0
+
+    # 4. Symlink pointing outside .gen-* (to /tmp or /etc/passwd) must be rejected
+    outside = tmp_path / "outside.img"
+    outside.write_bytes(b"EVIL")
+    (pool_dir / "system.img").unlink()
+    (pool_dir / "system.img").symlink_to(outside)
+    bad_outside = _run_validate(pool_dir)
+    assert bad_outside.returncode != 0
+
+    (pool_dir / "system.img").unlink()
+    (pool_dir / "system.img").symlink_to(Path("/etc/passwd"))
+    bad_passwd = _run_validate(pool_dir)
+    assert bad_passwd.returncode != 0
+
+    # 5. Symlink pointing to a non-regular file (directory) inside .gen-* must be rejected
+    subdir = gen_dir / "not-a-file"
+    subdir.mkdir()
+    (pool_dir / "system.img").unlink()
+    (pool_dir / "system.img").symlink_to(subdir)
+    bad_dir = _run_validate(pool_dir)
+    assert bad_dir.returncode != 0
+
+
+def test_emulator_window_no_instance_cfg_or_eco_mode_typos() -> None:
+    emu = (REPO_ROOT / "app" / "waydroid_aio" / "ui" / "emulator" / "emulator_window.py").read_text(
+        encoding="utf-8"
+    )
+    assert "self.instance_cfg" not in emu
+    assert "eco_mode=" not in emu
+    assert "eco=self._eco_mode" in emu

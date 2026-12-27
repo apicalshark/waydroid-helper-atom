@@ -203,9 +203,9 @@ class BridgeClient:
                     "--slot",
                     str(kwargs["slot"]),
                     "--cpu-cores",
-                    str(int(kwargs.get("cpu_cores", 0))),
+                    str(int(kwargs.get("cpu_cores") or 0)),
                     "--ram-mb",
-                    str(int(kwargs.get("ram_mb", 0))),
+                    str(int(kwargs.get("ram_mb") or 0)),
                     "--eco",
                     "1" if kwargs.get("eco", False) else "0",
                 ]
@@ -529,16 +529,16 @@ class BridgeClient:
         self,
         slot: int,
         *,
-        cpu_cores: int = 0,
-        ram_mb: int = 0,
+        cpu_cores: int | None = 0,
+        ram_mb: int | None = 0,
         eco: bool = False,
     ) -> str:
         return await self._run(
             self.build_argv(
                 "apply-limits",
                 slot=slot,
-                cpu_cores=cpu_cores,
-                ram_mb=ram_mb,
+                cpu_cores=int(cpu_cores or 0),
+                ram_mb=int(ram_mb or 0),
                 eco=eco,
             )
         )
