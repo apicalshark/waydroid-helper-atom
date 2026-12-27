@@ -16,17 +16,17 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, Gtk
 
 from waydroid_aio.engine import widget_capabilities as capabilities
-from waydroid_aio.engine.mode_controller import ModeController
 from waydroid_aio.engine.core.event_bus import Event, EventType
 from waydroid_aio.engine.core.handler.event_handlers import InputEventType
+from waydroid_aio.engine.mode_controller import ModeController
 
 if TYPE_CHECKING:
-    from waydroid_aio.engine.input_event_factory import GtkInputEventFactory
-    from waydroid_aio.engine.workspace_manager import WorkspaceManager
     from waydroid_aio.engine.core.event_bus import EventBus
     from waydroid_aio.engine.core.handler.event_handlers import (
         InputEventHandlerChain,
     )
+    from waydroid_aio.engine.input_event_factory import GtkInputEventFactory
+    from waydroid_aio.engine.workspace_manager import WorkspaceManager
 
 
 @dataclass(frozen=True)
@@ -89,9 +89,7 @@ class WindowInputRouter:
         self._dependencies.host.add_controller(motion_controller)
 
         zoom_controller = Gtk.GestureZoom()
-        zoom_controller.connect(
-            "begin", partial(self.on_window_mouse_zoom, status="begin")
-        )
+        zoom_controller.connect("begin", partial(self.on_window_mouse_zoom, status="begin"))
         zoom_controller.connect(
             "scale-changed",
             partial(self.on_window_mouse_zoom, status="scale-changed"),
@@ -130,9 +128,7 @@ class WindowInputRouter:
 
         button = controller.get_current_button()
         if button == Gdk.BUTTON_SECONDARY:
-            widget_at_position = self._dependencies.workspace_manager.get_widget_at_position(
-                x, y
-            )
+            widget_at_position = self._dependencies.workspace_manager.get_widget_at_position(x, y)
             if not widget_at_position:
                 self._dependencies.show_widget_creation_menu(x, y)
                 return None
@@ -201,9 +197,7 @@ class WindowInputRouter:
     def on_global_key_press(self, controller, keyval, keycode, state):
         current_mode = self._dependencies.get_current_mode()
         if self._dependencies.mode_controller.is_mode_switch_key(keyval):
-            self._dependencies.switch_mode(
-                self._dependencies.mode_controller.toggle(current_mode)
-            )
+            self._dependencies.switch_mode(self._dependencies.mode_controller.toggle(current_mode))
             return True
 
         if self._is_mapping_transparency_toggle_key(keyval):

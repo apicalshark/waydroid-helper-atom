@@ -1,10 +1,21 @@
-from .input import (AInputEventType, AInputMotionRange, AInputSource,
-                    AInputSourceClass, AKeyboardType, AKeyEventAction,
-                    AKeyEventFlags, AKeyState, AMetaState,
-                    AMotionClassification, AMotionEventAction,
-                    AMotionEventAxis, AMotionEventButtons,
-                    AMotionEventEdgeTouchFlags, AMotionEventFlags,
-                    AMotionEventToolType)
+from .input import (
+    AInputEventType,
+    AInputMotionRange,
+    AInputSource,
+    AInputSourceClass,
+    AKeyboardType,
+    AKeyEventAction,
+    AKeyEventFlags,
+    AKeyState,
+    AMetaState,
+    AMotionClassification,
+    AMotionEventAction,
+    AMotionEventAxis,
+    AMotionEventButtons,
+    AMotionEventEdgeTouchFlags,
+    AMotionEventFlags,
+    AMotionEventToolType,
+)
 from .keycodes import AKeyCode
 
 __all__ = [

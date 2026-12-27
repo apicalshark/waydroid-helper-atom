@@ -276,5 +276,3 @@ def test_emulator_tools_forwards_instance_id_and_slot_to_virtual_location():
     assert {"instance_id", "slot"}.issubset(kw_names), (
         f"VirtualLocation call must forward instance_id and slot, got {kw_names}"
     )
-
-

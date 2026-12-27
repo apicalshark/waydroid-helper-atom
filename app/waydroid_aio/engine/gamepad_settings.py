@@ -11,7 +11,10 @@ from waydroid_aio.engine.gamepad_preview import GamepadPreview
 class GamepadSettingsWindow(Adw.PreferencesWindow):
     def __init__(self, parent, pad):
         super().__init__(
-            title=pad.name, transient_for=parent, modal=True, destroy_with_parent=True,
+            title=pad.name,
+            transient_for=parent,
+            modal=True,
+            destroy_with_parent=True,
             search_enabled=False,
         )
         self.pad = pad

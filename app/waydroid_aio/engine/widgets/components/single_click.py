@@ -4,13 +4,10 @@
 一个圆形的半透明灰色按钮，支持单击操作
 """
 
-import math
 from gettext import pgettext
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from cairo import Context, Surface
-    from gi.repository import Gtk
     from waydroid_aio.engine.widgets.base.base_widget import EditableRegion
 
 from waydroid_aio.engine.android.input import (
@@ -100,13 +97,6 @@ class SingleClick(BaseWidget):
         key_combination: KeyCombination | None = None,
         event: "InputEvent | None" = None,
     ):
-        if key_combination:
-            used_key = str(key_combination)
-        elif self.final_keys:
-            used_key = str(next(iter(self.final_keys)))
-        else:
-            used_key = "未知按键"
-
         # 分配 pointer_id
         pointer_id = self.pointer_id_manager.allocate(self)
         if pointer_id is None:
@@ -132,12 +122,6 @@ class SingleClick(BaseWidget):
         key_combination: KeyCombination | None = None,
         event: "InputEvent | None" = None,
     ):
-        if key_combination:
-            used_key = str(key_combination)
-        elif self.final_keys:
-            used_key = str(next(iter(self.final_keys)))
-        else:
-            used_key = "未知按键"
         x, y = self.center_x, self.center_y
         w, h = self.screen_geometry.get_host_resolution()
         device_resolution = self.screen_geometry.get_device_resolution_for_client(w, h)
@@ -165,9 +149,7 @@ class SingleClick(BaseWidget):
                 "name": "按键映射",
                 "bounds": (0, 0, self.width, self.height),
                 "get_keys": lambda: self.final_keys.copy(),
-                "set_keys": lambda keys: setattr(
-                    self, "final_keys", set(keys) if keys else set()
-                ),
+                "set_keys": lambda keys: setattr(self, "final_keys", set(keys) if keys else set()),
             }
         ]
 

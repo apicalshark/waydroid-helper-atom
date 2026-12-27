@@ -232,7 +232,9 @@ def test_emulator_ui_pure_adwaita_and_compiles():
                     )
 
     init_text = (EMULATOR_DIR / "__init__.py").read_text(encoding="utf-8")
-    assert "EmulatorWindow" in init_text, "EmulatorWindow must be exported by ui/emulator/__init__.py"
+    assert "EmulatorWindow" in init_text, (
+        "EmulatorWindow must be exported by ui/emulator/__init__.py"
+    )
 
     win_tree = ast.parse(
         (EMULATOR_DIR / "emulator_window.py").read_text(encoding="utf-8"),

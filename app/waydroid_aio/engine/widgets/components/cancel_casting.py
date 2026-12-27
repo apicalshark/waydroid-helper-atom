@@ -9,6 +9,7 @@ class CancelCasting(CastCancelButton):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         from waydroid_aio.engine.widgets.components.skill_casting import SkillCasting
+
         SkillCasting.cancel_button_widget["widget"] = self
         SkillCasting.cancel_button_config.value = True
 
@@ -39,14 +40,9 @@ class CancelCasting(CastCancelButton):
     def on_delete(self):
         """组件被删除时的清理"""
         super().on_delete()
-        
-        # 发送销毁通知
-        event_data = {
-            'widget_class': 'CancelCasting',
-            'widget_id': id(self)
-        }
-        
+
         from waydroid_aio.engine.widgets.components.skill_casting import SkillCasting
+
         SkillCasting.cancel_button_widget["widget"] = None
         SkillCasting.cancel_button_config.value = False
 
@@ -55,7 +51,13 @@ class GamepadCancelCasting(CastCancelButton):
     EMBEDDED_ONLY = True
 
     def on_key_triggered(self, key_combination=None, event=None):
-        if (not self.mapping_mode or not event or event.event_type != InputEventType.KEY_PRESS
-                or not event.right_stick or not key_combination or event.key not in key_combination):
+        if (
+            not self.mapping_mode
+            or not event
+            or event.event_type != InputEventType.KEY_PRESS
+            or not event.right_stick
+            or not key_combination
+            or event.key not in key_combination
+        ):
             return False
         return event.right_stick.cancel_at(self.center_x, self.center_y)

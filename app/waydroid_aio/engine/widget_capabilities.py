@@ -18,133 +18,108 @@ WidgetBounds = tuple[int, int, int, int]
 class SelectableWidget(Protocol):
     is_selected: bool
 
-    def set_selected(self, selected: bool) -> None:
-        ...
+    def set_selected(self, selected: bool) -> None: ...
 
 
 @runtime_checkable
 class MappingModeWidget(Protocol):
-    def set_mapping_mode(self, mapping_mode: bool) -> None:
-        ...
+    def set_mapping_mode(self, mapping_mode: bool) -> None: ...
 
 
 @runtime_checkable
 class OpacityWidget(Protocol):
-    def set_opacity(self, opacity: float) -> None:
-        ...
+    def set_opacity(self, opacity: float) -> None: ...
 
 
 @runtime_checkable
 class ContextMenuTarget(Protocol):
-    def on_widget_right_clicked(self, x: float, y: float) -> None:
-        ...
+    def on_widget_right_clicked(self, x: float, y: float) -> None: ...
 
 
 @runtime_checkable
 class ClickableWidget(Protocol):
-    def on_widget_clicked(self, x: float, y: float) -> None:
-        ...
+    def on_widget_clicked(self, x: float, y: float) -> None: ...
 
 
 @runtime_checkable
 class DoubleClickableWidget(Protocol):
-    def on_widget_double_clicked(self, x: float, y: float) -> None:
-        ...
+    def on_widget_double_clicked(self, x: float, y: float) -> None: ...
 
 
 @runtime_checkable
 class EditableInteractionWidget(Protocol):
-    def supports_editing_interaction(self) -> bool:
-        ...
+    def supports_editing_interaction(self) -> bool: ...
 
-    def should_keep_editing_on_click(self, x: float, y: float) -> bool:
-        ...
+    def should_keep_editing_on_click(self, x: float, y: float) -> bool: ...
 
 
 @runtime_checkable
 class ResizableWidget(Protocol):
-    def supports_resizing(self) -> bool:
-        ...
+    def supports_resizing(self) -> bool: ...
 
 
 @runtime_checkable
 class ResizeHitTestWidget(ResizableWidget, Protocol):
-    def check_resize_direction(self, x: float, y: float) -> ResizeDirection | None:
-        ...
+    def check_resize_direction(self, x: float, y: float) -> ResizeDirection | None: ...
 
 
 @runtime_checkable
 class ResizeSessionWidget(ResizableWidget, Protocol):
-    def start_resize(self, x: float, y: float, resize_direction: ResizeDirection) -> None:
-        ...
+    def start_resize(self, x: float, y: float, resize_direction: ResizeDirection) -> None: ...
 
-    def handle_resize_motion(self, global_x: float, global_y: float) -> None:
-        ...
+    def handle_resize_motion(self, global_x: float, global_y: float) -> None: ...
 
 
 @runtime_checkable
 class ResizeReleaseWidget(ResizableWidget, Protocol):
-    def on_resize_release(self) -> None:
-        ...
+    def on_resize_release(self) -> None: ...
 
 
 @runtime_checkable
 class SubHandleDragWidget(Protocol):
-    def hit_test_sub_handle(self, x: float, y: float) -> str | None:
-        ...
+    def hit_test_sub_handle(self, x: float, y: float) -> str | None: ...
 
-    def start_sub_handle_drag(self, handle_id: str, x: float, y: float) -> None:
-        ...
+    def start_sub_handle_drag(self, handle_id: str, x: float, y: float) -> None: ...
 
-    def handle_sub_handle_motion(self, local_x: float, local_y: float) -> None:
-        ...
+    def handle_sub_handle_motion(self, local_x: float, local_y: float) -> None: ...
 
-    def finish_sub_handle_drag(self) -> None:
-        ...
+    def finish_sub_handle_drag(self) -> None: ...
 
 
 @runtime_checkable
 class BoundedWidget(Protocol):
-    def get_widget_bounds(self) -> WidgetBounds:
-        ...
+    def get_widget_bounds(self) -> WidgetBounds: ...
 
 
 @runtime_checkable
 class DeletableWidget(Protocol):
-    def on_delete(self) -> None:
-        ...
+    def on_delete(self) -> None: ...
 
 
 @runtime_checkable
 class MultiKeyMappingWidget(Protocol):
-    def get_all_key_mappings(self) -> Mapping["KeyCombination", Any]:
-        ...
+    def get_all_key_mappings(self) -> Mapping["KeyCombination", Any]: ...
 
 
 @runtime_checkable
 class LayoutKeyMappingWidget(Protocol):
-    def get_layout_key_mappings(self) -> set["KeyCombination"]:
-        ...
+    def get_layout_key_mappings(self) -> set["KeyCombination"]: ...
 
 
 @runtime_checkable
 class DisplayTextWidget(Protocol):
     text: str
 
-    def set_text_if_empty(self, text: str) -> bool:
-        ...
+    def set_text_if_empty(self, text: str) -> bool: ...
 
 
 @runtime_checkable
 class BringToFrontGuardWidget(Protocol):
-    def mark_skip_delayed_bring_to_front(self) -> None:
-        ...
+    def mark_skip_delayed_bring_to_front(self) -> None: ...
 
-    def should_skip_delayed_bring_to_front(self) -> bool:
-        ...
+    def should_skip_delayed_bring_to_front(self) -> bool: ...
 
-    def clear_skip_delayed_bring_to_front(self) -> None:
-        ...
+    def clear_skip_delayed_bring_to_front(self) -> None: ...
 
 
 def set_selected(widget: Any, selected: bool) -> bool:
@@ -209,9 +184,7 @@ def supports_editing_interaction(widget: Any) -> bool:
     return widget.supports_editing_interaction()
 
 
-def check_resize_direction(
-    widget: Any, x: float, y: float
-) -> ResizeDirection | None:
+def check_resize_direction(widget: Any, x: float, y: float) -> ResizeDirection | None:
     if not isinstance(widget, ResizeHitTestWidget):
         return None
     if not widget.supports_resizing():
@@ -219,9 +192,7 @@ def check_resize_direction(
     return widget.check_resize_direction(x, y)
 
 
-def start_resize(
-    widget: Any, x: float, y: float, resize_direction: ResizeDirection
-) -> bool:
+def start_resize(widget: Any, x: float, y: float, resize_direction: ResizeDirection) -> bool:
     if not isinstance(widget, ResizeSessionWidget):
         return False
     if not widget.supports_resizing():

@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import configparser
-from dataclasses import dataclass
-from enum import Enum
 import os
-from pathlib import Path
 import re
 import shlex
+from dataclasses import dataclass
+from enum import Enum
+from pathlib import Path
 
 from .host import host_command
 from .instance_store import resolve_aio_home
@@ -95,9 +95,7 @@ class InstanceService:
         if env_inst_dir and os.environ.get("WAYDROID_AIO_INSTANCE") == self.instance_id:
             env["WAYDROID_AIO_INSTANCE_DIR"] = env_inst_dir
         elif aio_home := os.environ.get("WAYDROID_AIO_HOME"):
-            env["WAYDROID_AIO_INSTANCE_DIR"] = str(
-                Path(aio_home) / "instances" / self.instance_id
-            )
+            env["WAYDROID_AIO_INSTANCE_DIR"] = str(Path(aio_home) / "instances" / self.instance_id)
         if extra:
             env.update(extra)
         return env

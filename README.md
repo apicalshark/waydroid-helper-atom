@@ -56,6 +56,9 @@ The AppImage is built reproducibly inside an Arch Linux container (Docker or Pod
 # Fast compression for rapid local iteration
 FAST_COMPRESS=1 ./docker/build-in-docker.sh --fast
 
+# Fast local iteration skipping the post-build AppImage smoke test
+SKIP_APPIMAGE_TEST=1 FAST_COMPRESS=1 ./docker/build-in-docker.sh --fast
+
 # Force a full non-cached AppDir rebuild
 FULL_REBUILD=1 ./docker/build-in-docker.sh --full
 
@@ -63,9 +66,9 @@ FULL_REBUILD=1 ./docker/build-in-docker.sh --full
 REBUILD_IMAGE=1 ./docker/build-in-docker.sh
 ```
 
-Output is written to `dist/Waydroid-AIO-<version>-x86_64.AppImage`.
+Output is written to `dist/Waydroid-AIO-<version>-x86_64.AppImage` along with `dist/Waydroid-AIO-<version>-x86_64.AppImage.sha256` and `dist/SHA256SUMS`. Container builds run the headless AppImage smoke test by default (`SKIP_APPIMAGE_TEST=0`).
 
-## Testing
+## Testing & Verification
 
 ```sh
 # Python unit & static guard tests (headless core, extensions, engine imports, Adwaita guard, entrypoint, XAPK)
@@ -73,7 +76,17 @@ pytest tests/
 
 # Shell tests for POSIX filesystem guard and AppRun routing
 bash tests/test-fs-guard.sh
+
+# Lint, format, type-check, and shellcheck
+ruff check
+ruff format --check
+mypy app/waydroid_aio/core
+shellcheck docker/build-in-docker.sh packaging/make-aio-appimage.sh tests/test-fs-guard.sh runtime/AppRun runtime/waydroid-aio-bridge
 ```
+
+## Releases
+
+Pushing a version tag `vX.Y.Z` matching `version` in `app/meson.build` triggers `.github/workflows/release.yml`, which runs the full test/lint suite, builds and smoke-tests the release AppImage, generates `SHA256SUMS` and SLSA build provenance, and publishes the GitHub Release.
 
 ## Architecture & Documentation
 

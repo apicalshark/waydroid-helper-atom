@@ -1,15 +1,16 @@
 """Key, wheel or gamepad-triggered touchscreen gestures."""
 
 from gettext import gettext as _
+
+from waydroid_aio.engine.widgets.base.paired_gesture import PairedGesture
 from waydroid_aio.engine.widgets.base.placed_path import PlacedPath
 from waydroid_aio.engine.widgets.base.timed_gesture import TimedGesture
-from waydroid_aio.engine.widgets.base.paired_gesture import PairedGesture
-from waydroid_aio.engine.widgets.decorators import Editable
 from waydroid_aio.engine.widgets.config import (
     create_dropdown_config,
     create_slider_config,
     create_switch_config,
 )
+from waydroid_aio.engine.widgets.decorators import Editable
 
 
 @Editable
@@ -26,12 +27,8 @@ class Swipe(PlacedPath, TimedGesture):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.add_config_item(
-            create_slider_config("pause", _("Hold at start (ms)"), 0, 0, 2000)
-        )
-        self.add_config_item(
-            create_switch_config("straight", _("Use a straight line"), False)
-        )
+        self.add_config_item(create_slider_config("pause", _("Hold at start (ms)"), 0, 0, 2000))
+        self.add_config_item(create_switch_config("straight", _("Use a straight line"), False))
 
     def set_recorded_path(self, points, duration, canvas_width, canvas_height):
         self.set_config_value("duration", max(16, min(3000, duration)))
@@ -52,9 +49,7 @@ class Scroll(PairedGesture):
     DEFAULT_BINDINGS = ("Up", "Down")
     ROW_ICONS = ("⌃", "⌄")
     WIDGET_NAME = _("Scroll gesture")
-    WIDGET_DESCRIPTION = _(
-        "Bind a key or wheel notch to scroll within the selected area"
-    )
+    WIDGET_DESCRIPTION = _("Bind a key or wheel notch to scroll within the selected area")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -97,8 +92,7 @@ class Pinch(PairedGesture):
         # Leave a small initial separation so gesture recognizers never see
         # two coincident fingers. Both tracks share the placed control's X.
         tracks = [
-            [(0.5, 0.5 + sign * radius * 0.04), (0.5, 0.5 + sign * radius)]
-            for sign in (-1, 1)
+            [(0.5, 0.5 + sign * radius * 0.04), (0.5, 0.5 + sign * radius)] for sign in (-1, 1)
         ]
         if reverse != self.get_config_value("inward"):
             return [p[::-1] for p in tracks]

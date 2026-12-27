@@ -4,12 +4,12 @@
 # against the mounted workspace.
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 
 IMAGE_TAG=${WAYDROID_AIO_BUILDER_IMAGE:-waydroid-aio-arch-builder:latest}
 REBUILD_IMAGE=${REBUILD_IMAGE:-0}
-SKIP_APPIMAGE_TEST=${SKIP_APPIMAGE_TEST:-1}
+SKIP_APPIMAGE_TEST=${SKIP_APPIMAGE_TEST:-0}
 DEBLOAT_PKGS=${DEBLOAT_PKGS:-1}
 FAST_COMPRESS=${FAST_COMPRESS:-0}
 FULL_REBUILD=${FULL_REBUILD:-0}

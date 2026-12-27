@@ -37,7 +37,7 @@ class GamepadRightStick:
             self.owner.aim_at(x, y)
             return True
         if self.wait_for_center:
-            self.wait_for_center = hypot(x, y) > .12
+            self.wait_for_center = hypot(x, y) > 0.12
             return True
         return False
 
@@ -46,7 +46,7 @@ class GamepadRightStick:
             self.owner = self.binding = None
             # Do not turn the tail of this aiming motion into a camera pan.
             # Another skill can still claim the current position immediately.
-            self.wait_for_center = hypot(*self.position) > .12
+            self.wait_for_center = hypot(*self.position) > 0.12
 
     def cancel_at(self, x: float, y: float) -> bool:
         if self.owner is None:

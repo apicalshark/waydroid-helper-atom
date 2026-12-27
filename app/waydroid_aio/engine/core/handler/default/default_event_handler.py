@@ -5,17 +5,20 @@
 处理未被其他处理器处理的事件，提供兜底的默认行为
 """
 
-from waydroid_aio.core.log import logger
 from typing import Callable
 
+from waydroid_aio.core.log import logger
 from waydroid_aio.engine.core.handler.default.default_key_handler import (
     KeyboardDefault,
     KeyInjectMode,
 )
-from waydroid_aio.engine.core.handler.default.default_mouse_handler import \
-    MouseDefault
+from waydroid_aio.engine.core.handler.default.default_mouse_handler import MouseDefault
 from waydroid_aio.engine.core.handler.event_handlers import (
-    EventHandlerPriority, InputEvent, InputEventHandler, InputEventType)
+    EventHandlerPriority,
+    InputEvent,
+    InputEventHandler,
+    InputEventType,
+)
 from waydroid_aio.engine.core.runtime import ControllerRuntimeContext
 
 

@@ -10,8 +10,8 @@ from typing import Any, Protocol
 import gi
 from gi.repository import Gdk, Gtk
 
-from waydroid_aio.engine.ui.layout_file_actions import LayoutFileActions
 from waydroid_aio.core.log import logger
+from waydroid_aio.engine.ui.layout_file_actions import LayoutFileActions
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
@@ -99,9 +99,7 @@ class ContextMenuManager:
         self._flow_box: "Gtk.FlowBox | None" = None
         self._tool_flow: "Gtk.FlowBox | None" = None
 
-    def show_widget_creation_menu(
-        self, x: int, y: int, widget_factory: WidgetFactoryView
-    ):
+    def show_widget_creation_menu(self, x: int, y: int, widget_factory: WidgetFactoryView):
         if self._popover is None:
             self._create_popover()
 
@@ -178,9 +176,7 @@ class ContextMenuManager:
             flow_box.remove(child)
             child = next_child
 
-    def _update_menu_content(
-        self, x: int, y: int, widget_factory: WidgetFactoryView
-    ) -> None:
+    def _update_menu_content(self, x: int, y: int, widget_factory: WidgetFactoryView) -> None:
         self._clear_flow_box(self._flow_box)
         self._clear_flow_box(self._tool_flow)
 
@@ -191,9 +187,7 @@ class ContextMenuManager:
         if not getattr(self.parent_window, "embedded", False):
             self._populate_tool_buttons(widget_factory)
 
-    def _populate_widget_buttons(
-        self, x: int, y: int, widget_factory: WidgetFactoryView
-    ) -> None:
+    def _populate_widget_buttons(self, x: int, y: int, widget_factory: WidgetFactoryView) -> None:
         filtered_types = []
         for widget_type in widget_factory.get_available_types():
             widget_class = widget_factory.widget_classes.get(widget_type)
@@ -230,8 +224,12 @@ class ContextMenuManager:
             display_name = metadata.get("name", widget_type.title())
             button = Gtk.Button(label=str(display_name))
             if getattr(self.parent_window, "embedded", False):
-                if (getattr(widget_factory.widget_classes[widget_type], "REQUIRES_ANALOG_TRIGGER", False)
-                        and (not self.parent_window.gamepad or not self.parent_window.gamepad.available_triggers)):
+                if getattr(
+                    widget_factory.widget_classes[widget_type], "REQUIRES_ANALOG_TRIGGER", False
+                ) and (
+                    not self.parent_window.gamepad
+                    or not self.parent_window.gamepad.available_triggers
+                ):
                     button.set_sensitive(False)
                     button.set_tooltip_text(_("Requires a controller with analog triggers"))
                 content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
@@ -294,13 +292,9 @@ class ContextMenuManager:
                     self.parent_window.begin_swipe_placement(widget)
                     return
                 if getattr(self.parent_window, "embedded", False):
-                    width, height = (
-                        self.parent_window.screen_geometry.get_host_resolution()
-                    )
+                    width, height = self.parent_window.screen_geometry.get_host_resolution()
                     x = round(max(0, min(x - widget.width / 2, width - widget.width)))
-                    y = round(
-                        max(0, min(y - widget.height / 2, height - widget.height))
-                    )
+                    y = round(max(0, min(y - widget.height / 2, height - widget.height)))
                 self.parent_window.create_widget_at_position(widget, x, y)
                 if getattr(self.parent_window, "embedded", False):
                     from waydroid_aio.engine import widget_capabilities
@@ -327,9 +321,7 @@ class ContextMenuManager:
         )
 
     def load_layout(self, widget_factory: WidgetFactoryView) -> None:
-        self.file_actions.load_layout(
-            lambda path: self.open_layout(path, widget_factory)
-        )
+        self.file_actions.load_layout(lambda path: self.open_layout(path, widget_factory))
 
     def open_layout(self, path: str, widget_factory: WidgetFactoryView) -> int:
         return self.layout_service.load_layout(

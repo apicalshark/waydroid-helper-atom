@@ -3,20 +3,19 @@
 按键映射管理器
 负责管理和处理所有的按键映射订阅和触发
 """
+
 import itertools
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Protocol, runtime_checkable
 
-from waydroid_aio.engine.core.event_bus import (Event, EventType,
-                                                       EventBus)
+from waydroid_aio.core.log import logger
+from waydroid_aio.engine.core.event_bus import Event, EventBus, EventType
 from waydroid_aio.engine.core.handler.event_handlers import (
     InputEvent,
     InputEventSource,
     InputEventType,
 )
 from waydroid_aio.engine.core.key_system import Key, KeyCombination
-from waydroid_aio.core.log import logger
-
 
 MappingTriggerCallback = Callable[[KeyCombination, InputEvent], bool]
 MappingReleaseCallback = Callable[[KeyCombination, InputEvent | None], bool]
@@ -30,15 +29,13 @@ class KeyMappingTarget(Protocol):
         self,
         key_combination: KeyCombination | None = None,
         event: InputEvent | None = None,
-    ) -> bool:
-        ...
+    ) -> bool: ...
 
     def on_key_released(
         self,
         key_combination: KeyCombination | None = None,
         event: InputEvent | None = None,
-    ) -> bool:
-        ...
+    ) -> bool: ...
 
 
 @dataclass(slots=True)
@@ -68,12 +65,8 @@ class KeyMappingManager:
         self._widget_states: dict[int, dict[str, Any]] = {}
         self.event_bus = event_bus
 
-        self.event_bus.subscribe(
-            EventType.MACRO_KEY_PRESSED, self._on_macro_key_pressed
-        )
-        self.event_bus.subscribe(
-            EventType.MACRO_KEY_RELEASED, self._on_macro_key_released
-        )
+        self.event_bus.subscribe(EventType.MACRO_KEY_PRESSED, self._on_macro_key_pressed)
+        self.event_bus.subscribe(EventType.MACRO_KEY_RELEASED, self._on_macro_key_released)
 
     def _on_macro_key_pressed(self, event: Event[Key]):
         self.handle_key_press(
@@ -127,9 +120,7 @@ class KeyMappingManager:
             release_callback=release_callback,
             condition=condition,
             required_states=required_states or [],
-            reentrant=(
-                self.get_target_reentrant(target) if reentrant is None else reentrant
-            ),
+            reentrant=(self.get_target_reentrant(target) if reentrant is None else reentrant),
         )
 
         if key_combination not in self._key_subscriptions:
@@ -143,7 +134,6 @@ class KeyMappingManager:
         target_id = id(widget)
         # 创建一个副本进行迭代，因为我们可能会在循环中修改字典
         for key_combination in list(self._key_subscriptions.keys()):
-
             # 过滤掉属于该widget的订阅
             self._key_subscriptions[key_combination] = [
                 sub
@@ -157,9 +147,7 @@ class KeyMappingManager:
 
         return True
 
-    def unsubscribe_key(
-        self, widget: KeyMappingTarget, key_combination: KeyCombination
-    ) -> bool:
+    def unsubscribe_key(self, widget: KeyMappingTarget, key_combination: KeyCombination) -> bool:
         """取消widget的特定按键订阅"""
         target_id = id(widget)
 
@@ -167,10 +155,7 @@ class KeyMappingManager:
             self._key_subscriptions[key_combination] = [
                 sub
                 for sub in self._key_subscriptions[key_combination]
-                if not (
-                    sub.target_id == target_id
-                    and sub.key_combination == key_combination
-                )
+                if not (sub.target_id == target_id and sub.key_combination == key_combination)
             ]
 
             if not self._key_subscriptions[key_combination]:
@@ -192,8 +177,7 @@ class KeyMappingManager:
     def get_target_reentrant(self, target: KeyMappingTarget) -> bool:
         """Read reentrant capability from either class or instance metadata."""
         return bool(
-            getattr(target, "IS_REENTRANT", False)
-            or getattr(target, "is_reentrant", False)
+            getattr(target, "IS_REENTRANT", False) or getattr(target, "is_reentrant", False)
         )
 
     def handle_key_press(self, event: InputEvent) -> bool:
@@ -214,8 +198,7 @@ class KeyMappingManager:
                 # 检查这个key_combination是否有非重入的订阅
                 if key_combination in self._key_subscriptions:
                     has_non_reentrant = any(
-                        not sub.reentrant
-                        for sub in self._key_subscriptions[key_combination]
+                        not sub.reentrant for sub in self._key_subscriptions[key_combination]
                     )
                     if has_non_reentrant:
                         return True  # 有非重入的订阅在处理，消费事件
@@ -306,18 +289,13 @@ class KeyMappingManager:
                             del self._triggered_mappings[key_combination]
                     except Exception:
                         # 如果回调函数执行过程中出现异常，确保清理预记录的映射
-                        if (
-                            not already_triggered
-                            and key_combination in self._triggered_mappings
-                        ):
+                        if not already_triggered and key_combination in self._triggered_mappings:
                             del self._triggered_mappings[key_combination]
                         raise
 
         return triggered_any
 
-    def _check_mapping_release(
-        self, released_key: Key, event: InputEvent | None = None
-    ) -> bool:
+    def _check_mapping_release(self, released_key: Key, event: InputEvent | None = None) -> bool:
         """处理映射释放，返回是否有映射被释放"""
         released_any = False
         # 使用 list() 来创建副本，因为我们可能在循环中删除元素
@@ -348,8 +326,7 @@ class KeyMappingManager:
                         conditions.append("reentrant")
                     conditions_str = f" ({', '.join(conditions)})" if conditions else ""
                     logger.debug(
-                        f"Mapping: {key_combo} -> "
-                        f"{sub.target_name}#{sub.target_id}{conditions_str}"
+                        f"Mapping: {key_combo} -> {sub.target_name}#{sub.target_id}{conditions_str}"
                     )
 
     def pulse_key(self, event):
@@ -369,9 +346,7 @@ class KeyMappingManager:
         handled = False
         for combo in sorted(matches, key=len, reverse=True):
             for sub in tuple(self._key_subscriptions[combo]):
-                if self._check_subscription_conditions(sub) and sub.trigger_callback(
-                    combo, press
-                ):
+                if self._check_subscription_conditions(sub) and sub.trigger_callback(combo, press):
                     sub.release_callback(combo, release)
                     handled = True
             if handled:

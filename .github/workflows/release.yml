@@ -1,0 +1,139 @@
+name: Release AppImage
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: "Create GitHub Release as a draft"
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark GitHub Release as a prerelease"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify Release Candidate
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Extract and verify version against tag
+        id: version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          meson_version=$(awk -F"'" '/version:/ {print $2; exit}' app/meson.build)
+          if [ -z "$meson_version" ]; then
+            echo "ERROR: Could not parse version from app/meson.build" >&2
+            exit 1
+          fi
+          echo "version=$meson_version" >> "$GITHUB_OUTPUT"
+          if [ "$REF_TYPE" = "tag" ]; then
+            expected_tag="v${meson_version}"
+            if [ "$REF_NAME" != "$expected_tag" ]; then
+              echo "ERROR: Tag '$REF_NAME' does not match app/meson.build version '$meson_version' (expected '$expected_tag')" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install verification tools
+        run: |
+          python -m pip install --upgrade pip pytest ruff mypy
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+
+      - name: Run Python unit & architectural guard tests
+        run: pytest tests/
+
+      - name: Run POSIX filesystem guard & AppRun routing tests
+        run: bash tests/test-fs-guard.sh
+
+      - name: Run Ruff, Mypy, ShellCheck, and syntax checks
+        run: |
+          ruff check
+          ruff format --check
+          mypy app/waydroid_aio/core
+          shellcheck \
+            docker/build-in-docker.sh \
+            packaging/make-aio-appimage.sh \
+            tests/test-fs-guard.sh \
+            runtime/AppRun \
+            runtime/waydroid-aio-bridge
+          sh -n runtime/AppRun docker/build-in-docker.sh packaging/make-aio-appimage.sh
+          bash -n runtime/waydroid-aio-bridge tests/test-fs-guard.sh
+          gcc -Wall -Wextra -fsyntax-only packaging/fakeroot-wrap.c
+
+  release:
+    name: Build, Attest & Publish AppImage
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build cached Arch builder image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.arch-builder
+          load: true
+          tags: waydroid-aio-arch-builder:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build full release AppImage with smoke test
+        run: ./docker/build-in-docker.sh
+
+      - name: Verify generated AppImage checksums
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          for f in *.AppImage.sha256; do
+            sha256sum -c "$f"
+          done
+
+      - name: Generate SLSA build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*.AppImage"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || format('v{0}', needs.verify.outputs.version) }}
+          draft: ${{ inputs.draft || false }}
+          prerelease: ${{ inputs.prerelease || false }}
+          generate_release_notes: true
+          files: |
+            dist/*.AppImage
+            dist/*.AppImage.sha256
+            dist/SHA256SUMS

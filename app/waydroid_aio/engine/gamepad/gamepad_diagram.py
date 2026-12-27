@@ -41,9 +41,7 @@ class GamepadDiagram(Gtk.Widget):
 
     def configure(self, layout):
         resource = f"/{APP_ID.replace('.', '/')}/gamepads/{layout}.svg"
-        data = Gio.resources_lookup_data(
-            resource, Gio.ResourceLookupFlags.NONE
-        ).get_data()
+        data = Gio.resources_lookup_data(resource, Gio.ResourceLookupFlags.NONE).get_data()
         self.artwork = ControllerArtwork(data)
         self._state = ((False,) * 26, (0,) * 6, ())
         self._texture_key = None
@@ -60,9 +58,7 @@ class GamepadDiagram(Gtk.Widget):
         self._style_manager = Adw.StyleManager.get_for_display(self.get_display())
         for prop in ("dark", "high-contrast", "accent-color-rgba"):
             if self._style_manager.find_property(prop):
-                handler = self._style_manager.connect(
-                    "notify::" + prop, self._style_changed
-                )
+                handler = self._style_manager.connect("notify::" + prop, self._style_changed)
                 self._style_handlers.append(handler)
         self.queue_draw()
 
@@ -81,13 +77,9 @@ class GamepadDiagram(Gtk.Widget):
 
     def _palette(self):
         context = self.get_style_context()
-        foreground = (
-            self.get_color() if hasattr(self, "get_color") else context.get_color()
-        )
+        foreground = self.get_color() if hasattr(self, "get_color") else context.get_color()
         _, background = context.lookup_color("view_bg_color")
-        manager = self._style_manager or Adw.StyleManager.get_for_display(
-            self.get_display()
-        )
+        manager = self._style_manager or Adw.StyleManager.get_for_display(self.get_display())
         if hasattr(manager, "get_accent_color_rgba"):
             accent = manager.get_accent_color_rgba()
         else:
@@ -134,9 +126,7 @@ class GamepadDiagram(Gtk.Widget):
             x, y = normalize_stick(axes[i], axes[i + 1])
             snapshot.save()
             snapshot.translate(
-                Graphene.Point().init(
-                    x * inputs.travel_x * fit, y * inputs.travel_y * fit
-                )
+                Graphene.Point().init(x * inputs.travel_x * fit, y * inputs.travel_y * fit)
             )
             snapshot.append_node(node)
             snapshot.restore()

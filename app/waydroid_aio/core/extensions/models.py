@@ -311,9 +311,7 @@ class Catalog:
     def resolve_legacy_name(self, legacy_name: str) -> tuple[Extension, str | None] | None:
         return self._legacy_lookup.get(legacy_name)
 
-    def with_release_hooks(
-        self, extension_id: str, release_id: str, hooks: HooksSpec
-    ) -> Catalog:
+    def with_release_hooks(self, extension_id: str, release_id: str, hooks: HooksSpec) -> Catalog:
         updated_extensions: list[Extension] = []
         changed = False
         for ext in self.extensions:
@@ -415,16 +413,10 @@ class InstalledPackage:
             variant_id = None
             release_id = version
             provides = [
-                tok
-                for raw in (desc.get("provides") or [])
-                for tok in str(raw).split()
-                if tok
+                tok for raw in (desc.get("provides") or []) for tok in str(raw).split() if tok
             ]
             conflicts = [
-                tok
-                for raw in (desc.get("conflicts") or [])
-                for tok in str(raw).split()
-                if tok
+                tok for raw in (desc.get("conflicts") or []) for tok in str(raw).split() if tok
             ]
 
         provides = ["arm_translation" if p == "arm_translaton" else p for p in provides]

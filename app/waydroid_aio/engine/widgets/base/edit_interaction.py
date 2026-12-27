@@ -3,9 +3,9 @@ from __future__ import annotations
 from typing import Callable, Protocol
 
 from waydroid_aio.engine.widgets.base.edit_controls import (
+    EditableControlHost,
     EditControlAction,
     EditControls,
-    EditableControlHost,
 )
 
 

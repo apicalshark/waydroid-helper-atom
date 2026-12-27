@@ -6,7 +6,6 @@ import asyncio
 import os
 import sys
 from gettext import gettext as _
-from pathlib import Path
 
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
@@ -113,17 +112,13 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 theme.add_resource_path(icon_path)
 
         self.set_title(self._window_title())
-        self.viewport = EmulatorViewport(
-            compositor_type()(socket=self.session.socket), self.canvas
-        )
+        self.viewport = EmulatorViewport(compositor_type()(socket=self.session.socket), self.canvas)
         self.viewport.set_mapping_input(False)
         self.screen_geometry.set_host_resolution(*self.viewport.mapping_size)
         self.notification_box.set_margin_top(12)
 
         self.preferences = create_preferences_settings()
-        self.viewport.set_offload_enabled(
-            self.preferences.get_boolean("emulator-graphics-offload")
-        )
+        self.viewport.set_offload_enabled(self.preferences.get_boolean("emulator-graphics-offload"))
         self.preferences.connect(
             "changed::emulator-graphics-offload",
             self._on_offload_setting_changed,
@@ -135,9 +130,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self.location_window: VirtualLocationWindow | None = None
         self.active_display_mode = None
         self._display_connected = False
-        self.last_display_mode = load_display_mode(
-            self.preferences, "emulator-last-display-mode"
-        )
+        self.last_display_mode = load_display_mode(self.preferences, "emulator-last-display-mode")
         inst_dir = (
             self.instance_config.instance_dir(self.store.aio_home)
             if self.instance_config is not None
@@ -146,9 +139,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self.extension_repository = ExtensionRepository(
             storage_dir=inst_dir / "helper-config" / "extensions"
         )
-        self.tools = EmulatorTools(
-            self, instance_id=self.instance_id, slot=self.slot
-        )
+        self.tools = EmulatorTools(self, instance_id=self.instance_id, slot=self.slot)
         self.recorder = InputRecording(self)
         self.gamepad = None
         if GAMEPAD:
@@ -372,11 +363,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
     def _use_waydroid_geometry(self, native_size) -> None:
         configured = [int(value) if value.isdecimal() else 0 for value in native_size]
         guest_w, guest_h = self.viewport.output_size
-        size = (
-            (configured[0] or guest_w, configured[1] or guest_h)
-            if any(configured)
-            else None
-        )
+        size = (configured[0] or guest_w, configured[1] or guest_h) if any(configured) else None
         self._configure_output(size)
 
     def _configure_output(self, size) -> None:
@@ -413,19 +400,13 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
         address = await self.session.start(dpi=mode.dpi)
         native_size = await read_native_size(self.session.properties)
-        if await clear_conflicting_native_size(
-            self.session.properties, native_size, logical_size
-        ):
-            logger.info(
-                "Reopening embedded Waydroid after clearing fixed output %s", native_size
-            )
+        if await clear_conflicting_native_size(self.session.properties, native_size, logical_size):
+            logger.info("Reopening embedded Waydroid after clearing fixed output %s", native_size)
             await self.session.close()
             address = await self.session.start(dpi=mode.dpi)
             native_size = await read_native_size(self.session.properties)
             if any(native_size):
-                logger.warning(
-                    "Waydroid restored fixed display dimensions %s", native_size
-                )
+                logger.warning("Waydroid restored fixed display dimensions %s", native_size)
                 self._use_waydroid_geometry(native_size)
         return address
 
@@ -482,9 +463,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             await self._wait_for_adb_authorization(service.adb_helper)
             await apply_android_mode(service.adb_helper.serial, mode)
             if not await service.setup():
-                raise RuntimeError(
-                    _("Could not connect the Android input controls over ADB.")
-                )
+                raise RuntimeError(_("Could not connect the Android input controls over ADB."))
             await asyncio.wait_for(self.server.connected_event.wait(), 20)
             self.fixed.set_visible(self.server.connected_event.is_set())
             self.viewport.set_mapping_input(self.server.connected_event.is_set())
@@ -499,9 +478,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             try:
                 await self.tools.location.attach(service.adb_helper.serial)
             except Exception as error:
-                logger.exception(
-                    "Could not restore virtual GPS on %s", self.session.socket
-                )
+                logger.exception("Could not restore virtual GPS on %s", self.session.socket)
                 self.show_notification(str(error))
             self.ime_setup.attach(service.adb_helper.serial)
             self._queue_resolution_refresh()
@@ -585,15 +562,17 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             return
         if self.profile_dialog is None:
             self.profile_dialog = MappingProfilesDialog(self, self.profiles.kind)
-            self.profile_dialog.on_dismissed(
-                lambda *_: setattr(self, "profile_dialog", None)
-            )
+            self.profile_dialog.on_dismissed(lambda *_: setattr(self, "profile_dialog", None))
         self.profile_dialog.present()
 
     def attach_widget_at_position(self, widget, x, y) -> None:
         widget.profile_kind = self.profiles.kind
         widget.enable_hint_settings()
-        if self.gamepad and widget.profile_kind == "gamepad" and hasattr(widget, "enable_trigger_repeat"):
+        if (
+            self.gamepad
+            and widget.profile_kind == "gamepad"
+            and hasattr(widget, "enable_trigger_repeat")
+        ):
             widget.enable_trigger_repeat(self.gamepad.available_triggers)
         super().attach_widget_at_position(widget, x, y)
         widget.get_config_manager().connect(
@@ -603,7 +582,11 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
     def _on_widget_settings_requested(self, event) -> None:
         widget = event.source
-        if self.gamepad and widget.profile_kind == "gamepad" and hasattr(widget, "enable_trigger_repeat"):
+        if (
+            self.gamepad
+            and widget.profile_kind == "gamepad"
+            and hasattr(widget, "enable_trigger_repeat")
+        ):
             widget.enable_trigger_repeat(self.gamepad.available_triggers)
         super()._on_widget_settings_requested(event)
 
@@ -840,9 +823,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                         dx -= origin[0] - self._drag_width
                     if "n" in edge:
                         dy -= origin[1] - self._drag_height
-                return self.viewport.drag_width(
-                    self._drag_width, map_h / map_w, edge, dx, dy
-                )
+                return self.viewport.drag_width(self._drag_width, map_h / map_w, edge, dx, dy)
 
             self._cancel_pending_resize()
             width = width_at((self.viewport.get_width(), self.viewport.get_height()))
@@ -882,9 +863,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
     def _update_resize_handles(self, *_) -> None:
         enabled = not self.preferences.get_boolean("emulator-lock-size")
         for handle in self.resize_handles:
-            handle.set_visible(
-                enabled and not self.is_fullscreen() and not self.is_maximized()
-            )
+            handle.set_visible(enabled and not self.is_fullscreen() and not self.is_maximized())
 
     # --- Dialogs & Cross-Window Actions ---
 
@@ -929,10 +908,14 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         try:
             launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
             clean_env = clean_owned_graphics_env()
-            for key in ("GSK_RENDERER", "MESA_VK_WSI_PRESENT_MODE", "vblank_mode",
-                        "WAYDROID_AIO_OWNED_GRAPHICS_ENV",
-                        "WAYDROID_AIO_ACTIVE_RENDERER",
-                        "WAYDROID_AIO_ACTIVE_PRESENT_MODE"):
+            for key in (
+                "GSK_RENDERER",
+                "MESA_VK_WSI_PRESENT_MODE",
+                "vblank_mode",
+                "WAYDROID_AIO_OWNED_GRAPHICS_ENV",
+                "WAYDROID_AIO_ACTIVE_RENDERER",
+                "WAYDROID_AIO_ACTIVE_PRESENT_MODE",
+            ):
                 if key not in clean_env:
                     launcher.unsetenv(key)
             launcher.spawnv(argv)
@@ -967,9 +950,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 and self.server.connected_event.is_set()
                 and not self.restarting
             )
-            self.device_settings.display.set_runtime_mode(
-                self.active_display_mode, connected
-            )
+            self.device_settings.display.set_runtime_mode(self.active_display_mode, connected)
 
     def _set_active_display_mode(self, mode, *, connected: bool = True) -> None:
         self.active_display_mode = mode
@@ -1072,14 +1053,10 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         max_width = self.viewport.DEFAULT_WINDOW_SIZE[0] * 4
         if monitor:
             geometry = monitor.get_geometry()
-            max_width = min(
-                geometry.width - 24, (geometry.height - 100) * map_w // map_h
-            )
+            max_width = min(geometry.width - 24, (geometry.height - 100) * map_w // map_h)
         self.toolbar.set_compact(min(width, max_width) < 560)
         self.toolbar.fit_menubar(max(360, min(round(width), max_width)))
-        min_width = max(
-            360, self.toolbar.widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
-        )
+        min_width = max(360, self.toolbar.widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0])
         self.windowed_width = max(min_width, min(round(width), max_width))
         height = round(self.windowed_width * map_h / map_w)
         self.viewport.set_size_request(self.windowed_width, height)

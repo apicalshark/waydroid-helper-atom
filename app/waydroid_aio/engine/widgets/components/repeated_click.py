@@ -5,37 +5,38 @@
 """
 
 import asyncio
-from waydroid_aio.engine.widgets.base import control_art as art
 from enum import Enum
-from gettext import gettext as _, pgettext
+from gettext import gettext as _
+from gettext import pgettext
 from typing import TYPE_CHECKING
 
+from waydroid_aio.engine.widgets.base import control_art as art
+
 if TYPE_CHECKING:
-    from cairo import Context, Surface
     from waydroid_aio.engine.widgets.base.base_widget import EditableRegion
 
+from waydroid_aio.core.log import logger
 from waydroid_aio.engine.android.input import (
     AMotionEventAction,
     AMotionEventButtons,
 )
 from waydroid_aio.engine.core import (
+    ControllerRuntimeContext,
     Event,
     EventType,
     KeyCombination,
-    ControllerRuntimeContext,
 )
 from waydroid_aio.engine.core.control_msg import InjectTouchEventMsg
 from waydroid_aio.engine.core.handler.event_handlers import InputEvent
-from waydroid_aio.engine.widgets.base.touch_control import TouchControl
 from waydroid_aio.engine.core.key_system import bound_trigger
+from waydroid_aio.engine.widgets.base.touch_control import TouchControl
 from waydroid_aio.engine.widgets.base.trigger_repeat import TriggerRepeat
 from waydroid_aio.engine.widgets.config import (
     create_dropdown_config,
-    create_text_config,
     create_switch_config,
+    create_text_config,
 )
 from waydroid_aio.engine.widgets.decorators import Editable
-from waydroid_aio.core.log import logger
 
 
 class OperatingMethod(Enum):
@@ -122,16 +123,24 @@ class RepeatedClick(TouchControl):
     def enable_trigger_repeat(self, available):
         self.available_triggers = available
         if not self.get_config_manager().get_config("variable_rate"):
-            self.add_config_item(create_switch_config(
-                "variable_rate", _("Vary rate with trigger travel"), False,
-                description=_("A soft pull starts at two taps per second. A full pull uses the configured rate."),
-            ))
+            self.add_config_item(
+                create_switch_config(
+                    "variable_rate",
+                    _("Vary rate with trigger travel"),
+                    False,
+                    description=_(
+                        "A soft pull starts at two taps per second. A full pull uses the configured rate."
+                    ),
+                )
+            )
             self.event_bus.subscribe(EventType.GAMEPAD_TRIGGER, self._trigger_axis, subscriber=self)
         self._update_config_visibility()
 
     def _variable_trigger(self):
-        if (self.get_config_value("variable_rate")
-                and self.get_config_value("operating_method") == OperatingMethod.LONG_PRESS_COMBO.value):
+        if (
+            self.get_config_value("variable_rate")
+            and self.get_config_value("operating_method") == OperatingMethod.LONG_PRESS_COMBO.value
+        ):
             return bound_trigger(self.final_keys)
         return None
 
@@ -150,15 +159,19 @@ class RepeatedClick(TouchControl):
         return "repeated_click_count"
 
     def get_edit_chrome_radius(self):
-        return min(self.width, self.height) * .29
+        return min(self.width, self.height) * 0.29
 
     def draw_selection_border(self, cr, width, height):
-        art.ring(cr, width/2, height/2, self.get_edit_chrome_radius(), self.is_selected)
+        art.ring(cr, width / 2, height / 2, self.get_edit_chrome_radius(), self.is_selected)
 
     def draw_widget_content(self, cr, width, height):
-        art.disc(cr, width/2, height/2, self.get_edit_chrome_radius(), art.BODY, art.OUTLINE)
-        for offset, label in ((-9, "▴"), (0, str(self.get_config_value(self._count_key()))), (9, "▾")):
-            art.caption(cr, 6, height/2 + offset, label, 7)
+        art.disc(cr, width / 2, height / 2, self.get_edit_chrome_radius(), art.BODY, art.OUTLINE)
+        for offset, label in (
+            (-9, "▴"),
+            (0, str(self.get_config_value(self._count_key()))),
+            (9, "▾"),
+        ):
+            art.caption(cr, 6, height / 2 + offset, label, 7)
 
     def adjust_at(self, x, y):
         dy = y - self.height / 2
@@ -252,9 +265,7 @@ class RepeatedClick(TouchControl):
             ),
             pressure=pressure,
             action_button=AMotionEventButtons.PRIMARY,
-            buttons=(
-                AMotionEventButtons.PRIMARY if action == AMotionEventAction.DOWN else 0
-            ),
+            buttons=(AMotionEventButtons.PRIMARY if action == AMotionEventAction.DOWN else 0),
         )
         self.event_bus.emit(Event(EventType.CONTROL_MSG, self, msg))
 
@@ -310,9 +321,7 @@ class RepeatedClick(TouchControl):
             self._is_clicking = True
             # LONG_PRESS_COMBO模式：开始连击
             try:
-                clicks_per_second = int(
-                    self.get_config_value("clicks_per_second") or "20"
-                )
+                clicks_per_second = int(self.get_config_value("clicks_per_second") or "20")
                 clicks_per_second = max(1, min(clicks_per_second, 100))  # 限制范围1-100
 
                 # 创建新的异步任务
@@ -358,9 +367,7 @@ class RepeatedClick(TouchControl):
                 click_count = max(1, min(click_count, 999))  # 限制范围1-100
 
                 # 创建新的异步任务
-                self._click_task = asyncio.create_task(
-                    self._click_after_button_click(click_count)
-                )
+                self._click_task = asyncio.create_task(self._click_after_button_click(click_count))
 
             except ValueError:
                 pass
@@ -374,9 +381,7 @@ class RepeatedClick(TouchControl):
                 "name": "按键映射",
                 "bounds": (0, 0, self.width, self.height),
                 "get_keys": lambda: self.final_keys.copy(),
-                "set_keys": lambda keys: setattr(
-                    self, "final_keys", set(keys) if keys else set()
-                ),
+                "set_keys": lambda keys: setattr(self, "final_keys", set(keys) if keys else set()),
             }
         ]
 
@@ -443,9 +448,7 @@ class RepeatedClick(TouchControl):
         self.add_config_item(repeated_click_count_config)
 
         # 添加配置变更回调
-        self.add_config_change_callback(
-            "operating_method", self._on_operating_method_changed
-        )
+        self.add_config_change_callback("operating_method", self._on_operating_method_changed)
 
     def _on_operating_method_changed(self, key: str, value: str, from_ui: bool) -> None:
         """操作方式配置变更回调"""

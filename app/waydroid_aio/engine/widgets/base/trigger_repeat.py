@@ -17,11 +17,11 @@ class TriggerRepeat:
     def update(self, device, travel, peak_rate):
         if self.device is not None and self.device != device:
             return
-        if travel is None or travel <= .04:
+        if travel is None or travel <= 0.04:
             self.stop()
             return
         minimum = min(2, peak_rate)
-        rate = minimum + (peak_rate - minimum) * (travel - .04) / .96
+        rate = minimum + (peak_rate - minimum) * (travel - 0.04) / 0.96
         self.interval_us = round(1_000_000 / rate)
         if self.device is None:
             self.device = device

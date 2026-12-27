@@ -1,0 +1,19 @@
+# Allowlist build context for docker/Dockerfile.arch-builder.
+# Keep in sync with COPY directives in docker/Dockerfile.arch-builder.
+*
+
+# Required COPY inputs
+!app/
+!packaging/make-aio-appimage.sh
+!packaging/fakeroot-wrap.c
+!packaging/waydroid-aio.desktop
+
+# Exclude generated artifacts, caches, and Meson subproject downloads under app/
+app/**/__pycache__/
+app/**/*.py[cod]
+app/**/$py.class
+app/subprojects/casilda/
+app/subprojects/libmanette/
+app/subprojects/packagecache/
+app/data/*.gresource
+app/data/gschemas.compiled

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 import shutil
+from pathlib import Path
 
 from .host import bundled_environment, bundled_tool_path
 from .subprocess_manager import SubprocessError

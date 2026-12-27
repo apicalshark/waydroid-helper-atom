@@ -1,0 +1,28 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c # v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: check-merge-conflict
+      - id: check-added-large-files
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: 580f4ecf88124e8226fb96231fe92f115d14b339 # v0.17.8
+    hooks:
+      - id: ruff-check
+        types_or: [python, pyi]
+        files: ^(app/|tests/|runtime/waydroid-aio-xapk$)
+      - id: ruff-format
+        types_or: [python, pyi]
+        files: ^(app/|tests/|runtime/waydroid-aio-xapk$)
+
+  - repo: https://github.com/koalaman/shellcheck-precommit
+    rev: fa7775332effdcc0cc63c567b64307237ac8f875 # v0.12.0
+    hooks:
+      - id: shellcheck
+        types_or: [shell, file]
+        files: ^(docker/build-in-docker\.sh|packaging/make-aio-appimage\.sh|tests/test-fs-guard\.sh|runtime/AppRun|runtime/waydroid-aio-bridge)$

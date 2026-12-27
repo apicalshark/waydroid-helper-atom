@@ -137,9 +137,7 @@ def _validate_jailed_rel_path(base: Path, raw_path: str, context: str) -> Path:
     if ancestor.exists() or ancestor.is_symlink():
         resolved_ancestor = ancestor.resolve()
         if not resolved_ancestor.is_relative_to(base_resolved):
-            raise ValueError(
-                f"{context}: symlink ancestor escapes {base_resolved}: {raw_path!r}"
-            )
+            raise ValueError(f"{context}: symlink ancestor escapes {base_resolved}: {raw_path!r}")
     return normalized
 
 
@@ -187,7 +185,9 @@ def validate_tx_plan_paths(plan: dict[str, Any], instance_dir: Path) -> None:
         elif action == "extract_overlay":
             archive = step.get("archive")
             if not isinstance(archive, str) or not archive.strip():
-                raise ValueError(f"Step {idx} (extract_overlay): 'archive' must be a non-empty string")
+                raise ValueError(
+                    f"Step {idx} (extract_overlay): 'archive' must be a non-empty string"
+                )
             archive_path = Path(archive)
             if archive_path.is_file():
                 with tarfile.open(archive_path, "r:*") as tf:
@@ -239,6 +239,8 @@ def validate_tx_plan_paths(plan: dict[str, Any], instance_dir: Path) -> None:
             dest = step.get("dest")
             if not isinstance(src, str) or not src.strip():
                 raise ValueError(f"Step {idx} (cp_to_data): 'src' must be a non-empty string")
+            if not isinstance(dest, str) or not dest.strip():
+                raise ValueError(f"Step {idx} (cp_to_data): 'dest' must be a non-empty string")
             dest_path = _validate_jailed_rel_path(data_dir, dest, f"step {idx} (cp_to_data)")
             if dest_path.is_symlink():
                 raise ValueError(f"Step {idx} (cp_to_data): destination is a symlink: {dest!r}")
@@ -465,9 +467,7 @@ class ExtensionManager:
     def check_compatibility(self, release: Release) -> CompatibilityReport:
         return check_compatibility(release, self.arch, self.current_android_version)
 
-    def has_compatible_release(
-        self, extension: Extension, variant_id: str | None = None
-    ) -> bool:
+    def has_compatible_release(self, extension: Extension, variant_id: str | None = None) -> bool:
         return has_compatible_release(
             extension, self.arch, self.current_android_version, variant_id
         )
@@ -478,9 +478,7 @@ class ExtensionManager:
     def recommend_release(
         self, extension: Extension, variant_id: str | None = None
     ) -> Release | None:
-        return recommend_release(
-            extension, self.arch, self.current_android_version, variant_id
-        )
+        return recommend_release(extension, self.arch, self.current_android_version, variant_id)
 
     def detect_conflicts(self, extension: Extension) -> list[ConflictInfo]:
         return detect_conflicts(extension, self.installed, self.catalog)
@@ -629,13 +627,13 @@ class ExtensionManager:
         pkgdir.mkdir(parents=True, exist_ok=True)
 
         build_script = (
-            'set -eo pipefail\n'
+            "set -eo pipefail\n"
             'cd "$startdir"\n'
             'source "$startdir/EXTENSION"\n'
-            'if declare -F prepare >/dev/null 2>&1; then\n'
-            '    prepare\n'
-            'fi\n'
-            'package\n'
+            "if declare -F prepare >/dev/null 2>&1; then\n"
+            "    prepare\n"
+            "fi\n"
+            "package\n"
             'tar -czpf "$archive" -C "$pkgdir" .\n'
         )
 
@@ -666,7 +664,9 @@ class ExtensionManager:
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
-                env=env if fakeroot_bin == str(bundled_fakeroot) else host_environment(env, system_path=True),
+                env=env
+                if fakeroot_bin == str(bundled_fakeroot)
+                else host_environment(env, system_path=True),
             )
             assert proc.stdout is not None
             async for raw_line in proc.stdout:
@@ -895,9 +895,7 @@ class ExtensionManager:
                     host_progress_range=(0.55, 0.97),
                 )
 
-                self._emit_progress(
-                    extension_id, release.id, "completed", _("Completed"), 1.0
-                )
+                self._emit_progress(extension_id, release.id, "completed", _("Completed"), 1.0)
                 self._emit_log(extension_id, f"Successfully completed {plan.kind.value}.")
                 self._active_op = None
                 self._emit("installed-changed")
@@ -960,9 +958,7 @@ class ExtensionManager:
                     host_progress_range=(0.20, 0.85),
                 )
 
-                self._emit_progress(
-                    extension_id, inst.release_id, "completed", _("Completed"), 1.0
-                )
+                self._emit_progress(extension_id, inst.release_id, "completed", _("Completed"), 1.0)
                 self._emit_log(extension_id, "Successfully completed uninstall.")
                 self._active_op = None
                 self._emit("installed-changed")

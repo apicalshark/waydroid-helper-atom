@@ -6,7 +6,9 @@ from dataclasses import dataclass
 
 from waydroid_aio.engine.android.input import AMotionEventAction as Motion
 from waydroid_aio.engine.core.control_msg import (
-    InjectTouchEventMsg, PointerId, scale_coordinates,
+    InjectTouchEventMsg,
+    PointerId,
+    scale_coordinates,
 )
 
 PINCH_POINTERS = (PointerId.GENERIC_FINGER, PointerId.VIRTUAL_FINGER)
@@ -24,8 +26,7 @@ def _logical_rect(match, matrix):
     # Rotations by a quarter turn also exchange the horizontal/vertical axes.
     x0, x1 = a * left + b * top + tx, a * right + b * bottom + tx
     y0, y1 = c * left + d * top + ty, c * right + d * bottom + ty
-    return (round(min(x0, x1)), round(min(y0, y1)),
-            round(max(x0, x1)), round(max(y0, y1)))
+    return (round(min(x0, x1)), round(min(y0, y1)), round(max(x0, x1)), round(max(y0, y1)))
 
 
 def touch_interval(dump, x, y, width, height):
@@ -120,9 +121,13 @@ class PinchContacts:
 
     def _message(self, finger, action):
         return InjectTouchEventMsg(
-            action, self.pointer_ids[finger],
-            (self.last_x[finger], self.y, *self.resolution), self.resolution,
-            0.0 if action == Motion.UP else 1.0, 0, 0,
+            action,
+            self.pointer_ids[finger],
+            (self.last_x[finger], self.y, *self.resolution),
+            self.resolution,
+            0.0 if action == Motion.UP else 1.0,
+            0,
+            0,
         )
 
     def down(self):
@@ -150,14 +155,20 @@ class PinchContacts:
 @dataclass
 class RecordedPinch:
     """Logical pinch records written by earlier Helper builds."""
+
     action: int
     position: tuple[int, int, int, int]
     device_resolution: tuple[int, int]
     scale: float
 
     def __post_init__(self):
-        if (self.action not in (Motion.DOWN, Motion.MOVE, Motion.UP, Motion.CANCEL)
-                or len(self.position) != 4 or len(self.device_resolution) != 2
-                or self.position[2] <= 0 or self.position[3] <= 0
-                or not math.isfinite(self.scale) or self.scale <= 0):
+        if (
+            self.action not in (Motion.DOWN, Motion.MOVE, Motion.UP, Motion.CANCEL)
+            or len(self.position) != 4
+            or len(self.device_resolution) != 2
+            or self.position[2] <= 0
+            or self.position[3] <= 0
+            or not math.isfinite(self.scale)
+            or self.scale <= 0
+        ):
             raise ValueError("Invalid recorded pinch")

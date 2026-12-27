@@ -5,30 +5,25 @@
 """
 
 import asyncio
-import math
 from abc import ABC, abstractmethod
 from gettext import pgettext
-from typing import TYPE_CHECKING, NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple
 
-
+from waydroid_aio.core.log import logger
 from waydroid_aio.engine.android import AMotionEventAction, AMotionEventButtons
 from waydroid_aio.engine.core.control_msg import InjectTouchEventMsg
-from waydroid_aio.core.log import logger
 
 if TYPE_CHECKING:
-    from cairo import Context, Surface
-    from gi.repository import Gtk
     from waydroid_aio.engine.widgets.base.base_widget import EditableRegion
 
-from waydroid_aio.engine.core.handler.event_handlers import InputEvent
 
-from cairo import FontSlant, FontWeight
 from waydroid_aio.engine.core import (
     ControllerRuntimeContext,
     Event,
     EventType,
     KeyCombination,
 )
+from waydroid_aio.engine.core.handler.event_handlers import InputEvent
 from waydroid_aio.engine.widgets.base.base_widget import BaseWidget
 from waydroid_aio.engine.widgets.config import create_textarea_config
 from waydroid_aio.engine.widgets.decorators import Editable
@@ -53,6 +48,7 @@ class Command(ABC):
 
     async def cancel(self, context: "Macro") -> None:
         """取消/释放命令的状态，默认实现为空操作"""
+        return None
 
 
 class KeyPressCommand(Command):
@@ -143,9 +139,7 @@ class PressCommand(Command):
         # ["x,y", "x1,y1"...]
         self.points = points
         # Use deterministic identifiers based on point content for consistent pointer ID management
-        self._point_identifiers = [
-            self._create_point_identifier(point) for point in points
-        ]
+        self._point_identifiers = [self._create_point_identifier(point) for point in points]
 
     def _create_point_identifier(self, point: str) -> tuple[int, int]:
         """
@@ -247,9 +241,7 @@ class ReleaseCommand(Command):
         # ["x,y", "x1,y1"...]
         self.points = points
         # Use the same deterministic identifier system as PressCommand
-        self._point_identifiers = [
-            self._create_point_identifier(point) for point in points
-        ]
+        self._point_identifiers = [self._create_point_identifier(point) for point in points]
 
     def _create_point_identifier(self, point: str) -> tuple[int, int]:
         """
@@ -394,13 +386,12 @@ class SleepCommand(Command):
         if self.sleep_time > 0:
             await asyncio.sleep(self.sleep_time)
 
+
 class ReleaseAllCommand(Command):
     """释放所有按键命令"""
 
     async def execute(self, context: "Macro") -> None:
-        context.event_bus.emit(
-            Event(type=EventType.MACRO_RELEASE_ALL, source=context, data=None)
-        )
+        context.event_bus.emit(Event(type=EventType.MACRO_RELEASE_ALL, source=context, data=None))
 
 
 class EnterStaringCommand(Command):
@@ -517,17 +508,21 @@ class ToggleGroupCommand(Command):
         if len(command_groups) != 2:
             return
         self.current_group = 0  # 跟踪当前应该执行的命令组 (0 或 1)
-        
+
         # 解析两组命令，重用 CommandParser 的逻辑
-        self.command_group_a = CommandParser.parse_command_lines(command_groups[0].strip().split(';'))
-        self.command_group_b = CommandParser.parse_command_lines(command_groups[1].strip().split(';'))
+        self.command_group_a = CommandParser.parse_command_lines(
+            command_groups[0].strip().split(";")
+        )
+        self.command_group_b = CommandParser.parse_command_lines(
+            command_groups[1].strip().split(";")
+        )
         self.command_groups = [self.command_group_a, self.command_group_b]
 
     async def execute(self, context: "Macro") -> None:
         # 执行当前命令组中的所有命令
         for command in self.command_groups[self.current_group]:
             await command.execute(context)
-        
+
         # 切换到另一个命令组
         self.current_group = 1 - self.current_group
 
@@ -771,7 +766,7 @@ class Macro(BaseWidget):
                 "- Lines starting with # are comments\n"
                 "- Use 'mouse' as coordinate to use current cursor position",
             ),
-            event_bus=self.event_bus
+            event_bus=self.event_bus,
         )
         self.add_config_item(macro_config)
         # self.add_config_change_callback("macro_command", self.on_macro_command_changed)
@@ -785,18 +780,14 @@ class Macro(BaseWidget):
 
     def on_macro_command_changed(self, config_manager):
         """当宏命令文本框内容改变时，解析并存储预解析的命令对象"""
-        parts = self.config_manager.get_value("macro_command").split(
-            "release_actions", 1
-        )
+        parts = self.config_manager.get_value("macro_command").split("release_actions", 1)
 
         # 解析按下命令
         self.press_commands = CommandParser.parse_command_lines(parts[0].strip().splitlines())
 
         # 解析释放命令
         if len(parts) > 1:
-            self.release_commands = CommandParser.parse_command_lines(
-                parts[1].strip().splitlines()
-            )
+            self.release_commands = CommandParser.parse_command_lines(parts[1].strip().splitlines())
         else:
             self.release_commands = []
 
@@ -806,9 +797,9 @@ class Macro(BaseWidget):
         from waydroid_aio.engine.widgets.base import control_art as art
 
         super().draw_widget_content(cr, width, height)
-        x, y = width * .64, height * .82
+        x, y = width * 0.64, height * 0.82
         art.rounded(cr, x - 8, y - 4, 16, 8, 3)
-        cr.set_source_rgb(.04, .57, .88)
+        cr.set_source_rgb(0.04, 0.57, 0.88)
         cr.fill()
         art.caption(cr, x, y, "‹/›", 8)
 
@@ -858,9 +849,7 @@ class Macro(BaseWidget):
         )
         return True
 
-    async def _execute_commands_async(
-        self, commands: list[Command], task_type: str = "unknown"
-    ):
+    async def _execute_commands_async(self, commands: list[Command], task_type: str = "unknown"):
         """异步执行预解析的宏命令列表"""
         try:
             for command in commands:
@@ -906,7 +895,6 @@ class Macro(BaseWidget):
                 except Exception:
                     logger.exception("Failed to cancel macro command")
 
-
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -919,9 +907,7 @@ class Macro(BaseWidget):
                 "name": "按键映射",
                 "bounds": (0, 0, self.width, self.height),
                 "get_keys": lambda: self.final_keys.copy(),
-                "set_keys": lambda keys: setattr(
-                    self, "final_keys", set(keys) if keys else set()
-                ),
+                "set_keys": lambda keys: setattr(self, "final_keys", set(keys) if keys else set()),
             }
         ]
 

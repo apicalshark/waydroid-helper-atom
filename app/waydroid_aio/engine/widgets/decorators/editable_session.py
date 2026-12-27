@@ -6,8 +6,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from waydroid_aio.engine.core.key_system import Key, KeyCombination
 from waydroid_aio.core.log import logger
+from waydroid_aio.engine.core.key_system import Key, KeyCombination
 
 if TYPE_CHECKING:
     from waydroid_aio.engine.widgets.base.base_widget import (
@@ -116,7 +116,10 @@ class EditableCaptureSession:
         kind = getattr(widget, "profile_kind", None)
         if kind and key.name.startswith("Pad_") != (kind == "gamepad"):
             return
-        if getattr(widget, "REQUIRES_ANALOG_TRIGGER", False) and key.name not in ("Pad_LT", "Pad_RT"):
+        if getattr(widget, "REQUIRES_ANALOG_TRIGGER", False) and key.name not in (
+            "Pad_LT",
+            "Pad_RT",
+        ):
             return
         if key in self.held_keys:
             return  # Auto-repeat does not start a new chord.

@@ -106,9 +106,7 @@ class RootConfig(GObject.Object):
             for binding in bindings:
                 yield config_object, binding
 
-    def _get_setting_value(
-        self, config_object: GObject.Object, binding: SettingsBinding
-    ) -> Any:
+    def _get_setting_value(self, config_object: GObject.Object, binding: SettingsBinding) -> Any:
         try:
             return self._settings.get_value(binding.settings_key).unpack()
         except Exception as exc:

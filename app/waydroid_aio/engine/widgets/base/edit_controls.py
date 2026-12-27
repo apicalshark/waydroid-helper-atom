@@ -43,10 +43,14 @@ class EditControls:
     def __init__(self):
         self.hover = EditControlHoverState()
 
-    def default_delete_button_bounds(self, width: int, height: int, radius: float | None = None) -> tuple[int, int, int, int]:
+    def default_delete_button_bounds(
+        self, width: int, height: int, radius: float | None = None
+    ) -> tuple[int, int, int, int]:
         return self._bounds_at_angle(width, height, -math.pi / 4, radius)
 
-    def default_settings_button_bounds(self, width: int, height: int, radius: float | None = None) -> tuple[int, int, int, int]:
+    def default_settings_button_bounds(
+        self, width: int, height: int, radius: float | None = None
+    ) -> tuple[int, int, int, int]:
         radius = radius if radius is not None else min(width, height) / 2 - 3
         return self._bounds_at_angle(width, height, math.pi / 4, radius + self.BUTTON_SIZE * 0.75)
 
@@ -109,7 +113,7 @@ class EditControls:
 
         x, y, w, h = host.get_delete_button_bounds()
 
-        color = (.8, .18, .2, 1) if self.hover.delete else (.04, .05, .07, .95)
+        color = (0.8, 0.18, 0.2, 1) if self.hover.delete else (0.04, 0.05, 0.07, 0.95)
         cr.set_source_rgba(*color)
         cr.new_sub_path()
         cr.arc(x + w / 2, y + h / 2, w / 2, 0, 2 * math.pi)
@@ -132,14 +136,14 @@ class EditControls:
 
         symbol = getattr(host, "SETTINGS_SYMBOL", "gear")
         if symbol == "record":
-            cr.set_source_rgba(.12, .14, .19, .94)
+            cr.set_source_rgba(0.12, 0.14, 0.19, 0.94)
             cr.arc(center_x, center_y, w / 2, 0, math.tau)
             cr.fill()
-            cr.set_source_rgb(1, .32 if self.hover.settings else .12, .45)
+            cr.set_source_rgb(1, 0.32 if self.hover.settings else 0.12, 0.45)
             cr.arc(center_x, center_y, w / 5, 0, math.tau)
             cr.fill()
             return
-        cr.set_source_rgba(*((.15,.79,1,1) if self.hover.settings else (1,1,1,.96)))
+        cr.set_source_rgba(*((0.15, 0.79, 1, 1) if self.hover.settings else (1, 1, 1, 0.96)))
         if symbol == "pencil":
             cr.save()
             cr.translate(center_x, center_y)
@@ -186,7 +190,7 @@ class EditControls:
         cr.fill()
 
         cr.save()
-        cr.set_source_rgba(.12,.14,.18,1)
+        cr.set_source_rgba(0.12, 0.14, 0.18, 1)
         cr.new_path()
         cr.arc(center_x, center_y, hole_radius, 0, 2 * math.pi)
         cr.fill()
@@ -198,7 +202,9 @@ class EditControls:
         self.hover.settings = settings
         return changed
 
-    def _bounds_at_angle(self, width: int, height: int, angle: float, radius: float | None = None) -> tuple[int, int, int, int]:
+    def _bounds_at_angle(
+        self, width: int, height: int, angle: float, radius: float | None = None
+    ) -> tuple[int, int, int, int]:
         center_x = width / 2
         center_y = height / 2
         if radius is None:

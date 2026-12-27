@@ -7,6 +7,7 @@ import importlib.machinery
 import importlib.util
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -21,6 +22,7 @@ def load_xapk_module():
     spec = importlib.util.spec_from_loader("waydroid_aio_xapk", loader)
     assert spec is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules["waydroid_aio_xapk"] = module
     loader.exec_module(module)
     return module
 
@@ -167,7 +169,15 @@ class TestXapkInstaller(unittest.TestCase):
         )
         self.assertEqual(
             runner.commands[1],
-            ["adb", "-s", "192.168.240.55:5555", "shell", "mkdir", "-p", "/sdcard/Android/obb/com.example.rpg"],
+            [
+                "adb",
+                "-s",
+                "192.168.240.55:5555",
+                "shell",
+                "mkdir",
+                "-p",
+                "/sdcard/Android/obb/com.example.rpg",
+            ],
         )
         self.assertEqual(runner.commands[2][:4], ["adb", "-s", "192.168.240.55:5555", "push"])
         self.assertEqual(
@@ -183,7 +193,9 @@ class TestXapkInstaller(unittest.TestCase):
             zf.writestr("Android/obb/com.example.legacy/patch.2.com.example.legacy.obb", b"obb")
 
         runner = FakeRunner()
-        plan = xapk.install_package(xapk_file, serial="192.168.240.66:5555", abi="x86_64", runner=runner)
+        plan = xapk.install_package(
+            xapk_file, serial="192.168.240.66:5555", abi="x86_64", runner=runner
+        )
 
         self.assertEqual(len(plan.obb_files), 1)
         self.assertEqual(
@@ -198,7 +210,9 @@ class TestXapkInstaller(unittest.TestCase):
             zf.writestr("../escape.apk", b"evil")
 
         with self.assertRaises(ValueError):
-            xapk.install_package(bad_zip, serial="192.168.240.77:5555", abi="x86_64", runner=FakeRunner())
+            xapk.install_package(
+                bad_zip, serial="192.168.240.77:5555", abi="x86_64", runner=FakeRunner()
+            )
 
     def test_adb_failure_raises_runtime_error(self) -> None:
         apk_file = self.tmpdir / "fail.apk"
@@ -211,7 +225,9 @@ class TestXapkInstaller(unittest.TestCase):
     def test_cli_dry_run_exits_zero(self) -> None:
         apk_file = self.tmpdir / "cli.apk"
         apk_file.write_bytes(b"fake")
-        rc = xapk.main(["--serial", "192.168.240.99:5555", "--abi", "x86_64", "--dry-run", str(apk_file)])
+        rc = xapk.main(
+            ["--serial", "192.168.240.99:5555", "--abi", "x86_64", "--dry-run", str(apk_file)]
+        )
         self.assertEqual(rc, 0)
 
 

@@ -1,8 +1,8 @@
 """Play timed multi-finger paths in the geometry of a placed mapping control."""
 
-from bisect import bisect_right
 import math
 import time
+from bisect import bisect_right
 from gettext import gettext as _
 
 from gi.repository import GLib
@@ -46,19 +46,13 @@ class TimedGesture(TouchControl):
         super().draw_widget_content(cr, width, height)
         cr.set_source_rgba(0.56, 0.87, 1, 0.98)
         for path in self.paths(False):
-            art.guide(
-                cr, [(7 + x * (width - 14), 7 + y * (height - 14)) for x, y in path]
-            )
+            art.guide(cr, [(7 + x * (width - 14), 7 + y * (height - 14)) for x, y in path])
 
     def paths(self, reverse):
         raise NotImplementedError
 
     def on_key_triggered(self, key_combination=None, event=None):
-        wheel = (
-            event is not None
-            and event.key is not None
-            and event.key.name.startswith("Wheel_")
-        )
+        wheel = event is not None and event.key is not None and event.key.name.startswith("Wheel_")
         if wheel and self.timer and self.wheel_direction == event.key.name:
             # Real wheels can report several notches in one frame. Restarting
             # at the origin for every notch would cancel the stroke before a
@@ -70,16 +64,14 @@ class TimedGesture(TouchControl):
         reverse = self.reverse_binding(key_combination, event)
         self.tracks = []
         for finger, track in enumerate(self.paths(reverse)):
-            points = [
-                (self.x + x * self.width, self.y + y * self.height) for x, y in track
-            ]
+            points = [(self.x + x * self.width, self.y + y * self.height) for x, y in track]
             if not self.touch(finger, Motion.DOWN, *points[0]):
                 self.stop_gesture()
                 return False
             # Parameterize by distance so densely sampled corners in a drawn
             # stroke do not slow down compared to a long straight segment.
             lengths = [0.0]
-            for start, end in zip(points, points[1:]):
+            for start, end in zip(points, points[1:], strict=False):
                 lengths.append(lengths[-1] + math.dist(start, end))
             self.tracks.append((points, lengths))
         self.next_vertices = [1] * len(self.tracks)
@@ -92,9 +84,7 @@ class TimedGesture(TouchControl):
             1,
             max(
                 0,
-                (time.monotonic() - self.started)
-                * 1000
-                / self.get_config_value("duration"),
+                (time.monotonic() - self.started) * 1000 / self.get_config_value("duration"),
             ),
         )
         for finger, (points, lengths) in enumerate(self.tracks):
@@ -113,9 +103,7 @@ class TimedGesture(TouchControl):
             )
             x, y = points[i]
             nx, ny = points[i + 1]
-            self.touch(
-                finger, Motion.MOVE, x + (nx - x) * portion, y + (ny - y) * portion
-            )
+            self.touch(finger, Motion.MOVE, x + (nx - x) * portion, y + (ny - y) * portion)
         if fraction == 1:
             self.timer = 0
             pending = self.next_gesture()

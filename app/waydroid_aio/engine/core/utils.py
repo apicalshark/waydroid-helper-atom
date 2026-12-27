@@ -27,12 +27,12 @@ def clamp(value: float, min_value: float, max_value: float) -> float:
 
 
 def is_point_in_rect(
-    point_x: int|float,
-    point_y: int|float,
-    rect_x: int|float,
-    rect_y: int|float,
-    rect_width: int|float,
-    rect_height: int|float,
+    point_x: int | float,
+    point_y: int | float,
+    rect_x: int | float,
+    rect_y: int | float,
+    rect_width: int | float,
+    rect_height: int | float,
 ) -> bool:
     """检查点是否在矩形内"""
     return (
@@ -57,8 +57,7 @@ class PointerIdManager:
         self._available_ids: set[int] = set(range(1, 11))
         self._allocated_ids: dict[Any, int] = {}  # widget_id -> pointer_id
 
-
-    def allocate(self, widget:Any) -> int | None:
+    def allocate(self, widget: Any) -> int | None:
         """为 widget 分配一个 pointer_id"""
         # widget_id = id(widget)
         widget_id = widget
@@ -86,7 +85,6 @@ class PointerIdManager:
 
         pointer_id = self._allocated_ids.pop(widget_id)
         self._available_ids.add(pointer_id)
-
 
         return True
 

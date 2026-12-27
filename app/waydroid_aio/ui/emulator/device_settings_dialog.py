@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from gettext import gettext as _
 import os
+from gettext import gettext as _
 
 from gi.repository import Adw, Gtk
 
@@ -23,18 +23,24 @@ def performance_page(settings) -> Gtk.Widget:
     toolbar.set_content(page)
 
     active_renderer = (
-        os.environ.get("WAYDROID_AIO_ACTIVE_RENDERER")
-        or os.environ.get("GSK_RENDERER")
-        or "auto"
-    ).strip().lower()
+        (os.environ.get("WAYDROID_AIO_ACTIVE_RENDERER") or os.environ.get("GSK_RENDERER") or "auto")
+        .strip()
+        .lower()
+    )
     active_present = (
-        os.environ.get("WAYDROID_AIO_ACTIVE_PRESENT_MODE")
-        or os.environ.get("MESA_VK_WSI_PRESENT_MODE")
-        or "auto"
-    ).strip().lower()
+        (
+            os.environ.get("WAYDROID_AIO_ACTIVE_PRESENT_MODE")
+            or os.environ.get("MESA_VK_WSI_PRESENT_MODE")
+            or "auto"
+        )
+        .strip()
+        .lower()
+    )
 
     def _update_restart_banner() -> None:
-        pending_renderer = (settings.get_string("emulator-window-renderer") or "auto").strip().lower()
+        pending_renderer = (
+            (settings.get_string("emulator-window-renderer") or "auto").strip().lower()
+        )
         pending_present = (settings.get_string("emulator-present-mode") or "auto").strip().lower()
         banner.set_revealed(
             pending_renderer != active_renderer or pending_present != active_present
@@ -62,9 +68,7 @@ def performance_page(settings) -> Gtk.Widget:
     )
 
     def _on_renderer_selected(combo, _pspec) -> None:
-        settings.set_string(
-            "emulator-window-renderer", renderer_values[combo.get_selected()]
-        )
+        settings.set_string("emulator-window-renderer", renderer_values[combo.get_selected()])
         _update_restart_banner()
 
     renderer_row.connect("notify::selected", _on_renderer_selected)
@@ -91,9 +95,7 @@ def performance_page(settings) -> Gtk.Widget:
     )
 
     def _on_present_selected(combo, _pspec) -> None:
-        settings.set_string(
-            "emulator-present-mode", present_values[combo.get_selected()]
-        )
+        settings.set_string("emulator-present-mode", present_values[combo.get_selected()])
         _update_restart_banner()
 
     present_row.connect("notify::selected", _on_present_selected)

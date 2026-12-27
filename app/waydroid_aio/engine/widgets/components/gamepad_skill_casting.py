@@ -1,6 +1,7 @@
 """Hold a gamepad button and aim a virtual skill stick with the right stick."""
 
-from gettext import gettext as _, pgettext
+from gettext import gettext as _
+from gettext import pgettext
 from math import hypot
 
 from waydroid_aio.engine.android.input import AMotionEventAction as Motion
@@ -17,7 +18,9 @@ class GamepadSkillCasting(TouchControl):
     EMBEDDED_ONLY = True
     MIN_WIDTH = MIN_HEIGHT = 25
     WIDGET_NAME = pgettext("Controller Widgets", "Skill Casting")
-    WIDGET_DESCRIPTION = _("Hold the bound button, aim with the right stick, and release the button to cast")
+    WIDGET_DESCRIPTION = _(
+        "Hold the bound button, aim with the right stick, and release the button to cast"
+    )
 
     def __init__(self, x=0, y=0, width=150, height=150, **kwargs):
         diameter = min(width, height)
@@ -36,8 +39,8 @@ class GamepadSkillCasting(TouchControl):
         cx, cy = width / 2, height / 2
         cap = self.get_edit_chrome_radius()
         art.disc(cr, cx, cy, cap, art.BODY, art.OUTLINE)
-        art.disc(cr, cx, cy, cap * .74, (.16, .26, .32, .78))
-        art.disc(cr, cx, cy, cap * .48, (.2, .34, .40, .66))
+        art.disc(cr, cx, cy, cap * 0.74, (0.16, 0.26, 0.32, 0.78))
+        art.disc(cr, cx, cy, cap * 0.48, (0.2, 0.34, 0.40, 0.66))
         if self.is_selected or self.is_hovered:
             art.ring(cr, cx, cy, max(1, self.radius - 1.5), self.is_selected)
 
@@ -45,8 +48,14 @@ class GamepadSkillCasting(TouchControl):
         art.ring(cr, width / 2, height / 2, self.get_edit_chrome_radius(), self.is_selected)
 
     def on_key_triggered(self, key_combination=None, event=None):
-        if (not self.mapping_mode or not event or event.event_type != InputEventType.KEY_PRESS
-                or not event.right_stick or not key_combination or event.key not in key_combination):
+        if (
+            not self.mapping_mode
+            or not event
+            or event.event_type != InputEventType.KEY_PRESS
+            or not event.right_stick
+            or not key_combination
+            or event.key not in key_combination
+        ):
             return False
         if self.stick or not event.right_stick.claim(self, key_combination):
             return True  # A held skill has exclusive aim until its button goes up.
@@ -64,8 +73,10 @@ class GamepadSkillCasting(TouchControl):
         scale = self.radius / max(1, hypot(x, y))
         cx, cy = self.center
         w, h = self.screen_geometry.get_host_resolution()
-        point = (max(0, min(w - 1, round(cx + x * scale))),
-                 max(0, min(h - 1, round(cy + y * scale))))
+        point = (
+            max(0, min(w - 1, round(cx + x * scale))),
+            max(0, min(h - 1, round(cy + y * scale))),
+        )
         if self.contacts.get(0) != point:
             self.touch(0, Motion.MOVE, *point)
 

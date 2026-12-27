@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import asyncio
-from gettext import gettext as _, pgettext
+from gettext import gettext as _
+from gettext import pgettext
 
 from gi.repository import Adw, Gdk, Gtk
 
@@ -157,8 +158,14 @@ class WidgetSettingsPopoverPresenter:
         # The cancel button is shared by the skills in this profile. Its
         # presence in the layout is the setting, including after undo/import.
         def target():
-            return next((w for w in self.window.workspace_manager.iter_widgets()
-                         if isinstance(w, GamepadCancelCasting)), None)
+            return next(
+                (
+                    w
+                    for w in self.window.workspace_manager.iter_widgets()
+                    if isinstance(w, GamepadCancelCasting)
+                ),
+                None,
+            )
 
         toggle = add_switch_row(group, pgettext("Controller Widgets", "Enable Cancel Button"))
         toggle.set_active(target() is not None)
@@ -170,7 +177,8 @@ class WidgetSettingsPopoverPresenter:
                 if button is not None:
                     width, height = widget.screen_geometry.get_host_resolution()
                     self.window.create_widget_at_position(
-                        button, max(0, min(width - button.width, .8 * width - button.width / 2)),
+                        button,
+                        max(0, min(width - button.width, 0.8 * width - button.width / 2)),
                         max(0, min(height - button.height, (height - button.height) / 2)),
                     )
             elif not row.get_active() and current is not None:

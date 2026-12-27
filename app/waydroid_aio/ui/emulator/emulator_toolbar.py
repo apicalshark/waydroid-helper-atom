@@ -589,9 +589,7 @@ class EmulatorToolbar:
         popover.add_controller(click)
 
     def _system_window_menu(self) -> None:
-        if not self.menu_event or not self.window.get_surface().show_window_menu(
-            self.menu_event
-        ):
+        if not self.menu_event or not self.window.get_surface().show_window_menu(self.menu_event):
             self.window.show_notification(
                 _("Open the title bar's system menu to change window stacking.")
             )

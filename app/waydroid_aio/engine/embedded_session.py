@@ -23,9 +23,7 @@ def compositor_type():
 
         return Casilda.Compositor
     except (ImportError, ValueError) as error:
-        raise RuntimeError(
-            _("Could not load the Casilda compositor: %s") % error
-        ) from error
+        raise RuntimeError(_("Could not load the Casilda compositor: %s") % error) from error
 
 
 class EmbeddedSession:
@@ -41,9 +39,7 @@ class EmbeddedSession:
         # teardown releases both independently of the GObject finalizer.
         self._runtime_dir = TemporaryDirectory(prefix="aio-", dir=display_directory())
         self.socket = str(
-            (Path(self._runtime_dir.name) / "wayland-0").relative_to(
-                GLib.get_user_runtime_dir()
-            )
+            (Path(self._runtime_dir.name) / "wayland-0").relative_to(GLib.get_user_runtime_dir())
         )
         self.launcher = None
 
@@ -99,8 +95,7 @@ class EmbeddedSession:
                     logger.warning(
                         "Embedded launcher exited on %s: %s",
                         self.socket,
-                        self.launcher.stderr_text().strip()
-                        or self.launcher.stdout_text().strip(),
+                        self.launcher.stderr_text().strip() or self.launcher.stdout_text().strip(),
                     )
                     raise RuntimeError(
                         _("Waydroid exited during startup (status %s).")

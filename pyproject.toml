@@ -1,0 +1,26 @@
+[tool.pytest.ini_options]
+python_files = ["test_*.py", "test-*.py"]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+extend-include = ["runtime/waydroid-aio-xapk"]
+
+[tool.ruff.lint]
+select = ["E9", "F", "B", "I", "PLE"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "app"
+explicit_package_bases = true
+files = ["app/waydroid_aio/core"]
+warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = ["httpx", "httpx.*", "yaml", "yaml.*"]
+ignore_missing_imports = true

@@ -1,0 +1,161 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [atomic]
+  push:
+    branches: [atomic]
+  schedule:
+    # Weekly Monday 06:00 UTC rebuild to catch upstream Arch/packaging drift
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Unit & Guard Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pip pytest
+
+      - name: Run Python unit & architectural guard tests
+        run: pytest tests/
+
+      - name: Run POSIX filesystem guard & AppRun routing tests
+        run: bash tests/test-fs-guard.sh
+
+  lint-and-syntax:
+    name: Lint, Type & Syntax Checks
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Ruff, Mypy, and ShellCheck
+        run: |
+          python -m pip install --upgrade pip ruff mypy
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck
+
+      - name: Run Ruff lint
+        run: ruff check
+
+      - name: Run Ruff format check
+        run: ruff format --check
+
+      - name: Run Mypy on headless core layer
+        run: mypy app/waydroid_aio/core
+
+      - name: Run ShellCheck on shell scripts
+        run: |
+          shellcheck \
+            docker/build-in-docker.sh \
+            packaging/make-aio-appimage.sh \
+            tests/test-fs-guard.sh \
+            runtime/AppRun \
+            runtime/waydroid-aio-bridge
+
+      - name: Check POSIX and Bash shell syntax
+        run: |
+          sh -n runtime/AppRun docker/build-in-docker.sh packaging/make-aio-appimage.sh
+          bash -n runtime/waydroid-aio-bridge tests/test-fs-guard.sh
+
+      - name: Check C launcher syntax
+        run: gcc -Wall -Wextra -fsyntax-only packaging/fakeroot-wrap.c
+
+  changes:
+    name: Detect Packaging Changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      packaging: ${{ steps.filter.outputs.packaging }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check modified paths
+        id: filter
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            packaging:
+              - 'docker/**'
+              - 'packaging/**'
+              - 'app/meson.build'
+              - 'app/subprojects/**'
+              - 'patches/**'
+              - 'runtime/**'
+
+  container-build:
+    name: Arch Container AppImage Build
+    needs: [test, lint-and-syntax, changes]
+    if: >-
+      always() &&
+      needs.test.result == 'success' &&
+      needs.lint-and-syntax.result == 'success' &&
+      (github.event_name != 'pull_request' || needs.changes.outputs.packaging == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build cached Arch builder image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile.arch-builder
+          load: true
+          tags: waydroid-aio-arch-builder:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and smoke-test AppImage
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            FAST_COMPRESS=1 ./docker/build-in-docker.sh --fast
+          else
+            ./docker/build-in-docker.sh
+          fi
+
+      - name: Verify AppImage SHA-256 checksum
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+
+      - name: Upload AppImage and checksum artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: waydroid-aio-appimage-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            dist/*.AppImage
+            dist/*.AppImage.sha256
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14

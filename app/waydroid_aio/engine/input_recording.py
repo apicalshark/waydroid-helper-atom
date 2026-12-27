@@ -9,16 +9,16 @@ from gettext import gettext as _
 
 from gi.repository import Gio
 
+from waydroid_aio.core.log import logger
 from waydroid_aio.engine.core.control_msg import (
-    PointerId,
     InjectKeycodeMsg,
     InjectScrollEventMsg,
     InjectTextMsg,
     InjectTouchEventMsg,
+    PointerId,
 )
-from waydroid_aio.engine.core.pinch import PinchContacts, RecordedPinch
-from waydroid_aio.core.log import logger
 from waydroid_aio.engine.core.event_bus import Event, EventType
+from waydroid_aio.engine.core.pinch import PinchContacts, RecordedPinch
 
 
 class InputRecording:
@@ -35,12 +35,8 @@ class InputRecording:
         self.events = []
         self.started = None
         self.player = None
-        window.event_bus.subscribe(
-            EventType.COPY_RECORDING, self._copy, subscriber=self
-        )
-        window.event_bus.subscribe(
-            EventType.PLAY_RECORDING, self._play_binding, subscriber=self
-        )
+        window.event_bus.subscribe(EventType.COPY_RECORDING, self._copy, subscriber=self)
+        window.event_bus.subscribe(EventType.PLAY_RECORDING, self._play_binding, subscriber=self)
 
     def snapshot(self):
         names = {cls: name for name, cls in self.TYPES.items()}
@@ -56,9 +52,7 @@ class InputRecording:
             self.window.show_notification(_("Record or import input first"))
 
     def _play_binding(self, event):
-        self.window.run_device_action(
-            lambda: self.play(self.decode_document(event.data))
-        )
+        self.window.run_device_action(lambda: self.play(self.decode_document(event.data)))
 
     def toggle(self):
         if self.started is not None:
@@ -67,9 +61,7 @@ class InputRecording:
         elif self.player is None and self.window.server.connected_event.is_set():
             self.events = []
             self.started = time.monotonic()
-            self.window.event_bus.subscribe(
-                EventType.CONTROL_MSG, self._capture, subscriber=self
-            )
+            self.window.event_bus.subscribe(EventType.CONTROL_MSG, self._capture, subscriber=self)
             self.window.show_notification(_("Recording Android input"))
 
     def _capture(self, event):
@@ -102,9 +94,7 @@ class InputRecording:
                 None,
             )
 
-        self.window.tools.pick_file(
-            _("Export recording"), "*.json", save, "recording.json"
-        )
+        self.window.tools.pick_file(_("Export recording"), "*.json", save, "recording.json")
 
     @classmethod
     def decode(cls, content):
@@ -116,9 +106,7 @@ class InputRecording:
             raise ValueError(_("Unknown recording format"))
         events = []
         for timestamp, name, fields in document["events"]:
-            if not math.isfinite(timestamp) or timestamp < (
-                events[-1][0] if events else 0
-            ):
+            if not math.isfinite(timestamp) or timestamp < (events[-1][0] if events else 0):
                 raise ValueError(_("Invalid recording timestamp"))
             message = cls.TYPES[name](**fields)
             if not isinstance(message, RecordedPinch):
@@ -128,9 +116,7 @@ class InputRecording:
 
     def load(self):
         async def read(path):
-            events = await asyncio.to_thread(
-                lambda: self.decode(path.read_text(encoding="utf-8"))
-            )
+            events = await asyncio.to_thread(lambda: self.decode(path.read_text(encoding="utf-8")))
             self.stop()
             self.events = events
             self.window.show_notification(_("Recording loaded"))
@@ -161,9 +147,7 @@ class InputRecording:
                     owner = (self, msg.pointer_id)
                     pool = self.window.pointer_id_manager
                     pointer = (
-                        pool.allocate(owner)
-                        if msg.action == 0
-                        else pool.get_allocated_id(owner)
+                        pool.allocate(owner) if msg.action == 0 else pool.get_allocated_id(owner)
                     )
                     if pointer is None:
                         continue
@@ -212,7 +196,8 @@ class InputRecording:
                             yield release
                     try:
                         contacts = await PinchContacts.at(
-                            msg.position, self.window.screen_geometry.get_resolution(),
+                            msg.position,
+                            self.window.screen_geometry.get_resolution(),
                             self.window.scrcpy_lifecycle.adb_helper.read_input_windows,
                         )
                     except (OSError, RuntimeError, TimeoutError) as error:

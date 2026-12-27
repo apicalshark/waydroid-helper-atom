@@ -10,14 +10,12 @@ from waydroid_aio.engine.core.key_system import Key, KeyCombination, KeyRegistry
 
 @runtime_checkable
 class KeyLayoutProvider(Protocol):
-    def get_layout_key_mappings(self) -> set[KeyCombination]:
-        ...
+    def get_layout_key_mappings(self) -> set[KeyCombination]: ...
 
 
 @runtime_checkable
 class DirectionalKeyLayoutProvider(Protocol):
-    def get_layout_direction_keys(self) -> dict[str, KeyCombination | None]:
-        ...
+    def get_layout_direction_keys(self) -> dict[str, KeyCombination | None]: ...
 
 
 class WidgetLayoutKeyCodec:
@@ -31,16 +29,12 @@ class WidgetLayoutKeyCodec:
     def __init__(self, key_registry: KeyRegistry):
         self._key_registry = key_registry
 
-    def serialize_key_combination(
-        self, key_combination: KeyCombination | None
-    ) -> list[str]:
+    def serialize_key_combination(self, key_combination: KeyCombination | None) -> list[str]:
         if not key_combination:
             return []
         return [str(key) for key in key_combination.keys]
 
-    def deserialize_key_combination(
-        self, key_names: list[str]
-    ) -> KeyCombination | None:
+    def deserialize_key_combination(self, key_names: list[str]) -> KeyCombination | None:
         keys: list[Key] = []
         for key_name in key_names:
             key = self._key_registry.deserialize_key(key_name)
@@ -53,10 +47,12 @@ class WidgetLayoutKeyCodec:
             return self._serialize_directional_pad_keys(widget)
 
         if hasattr(widget, "get_layout_binding_rows"):
-            return {"binding_rows": {
-                direction: [self.serialize_key_combination(c) for c in sorted(keys, key=str)]
-                for direction, keys in widget.get_layout_binding_rows().items()
-            }}
+            return {
+                "binding_rows": {
+                    direction: [self.serialize_key_combination(c) for c in sorted(keys, key=str)]
+                    for direction, keys in widget.get_layout_binding_rows().items()
+                }
+            }
 
         if not isinstance(widget, KeyLayoutProvider):
             return {}
@@ -67,8 +63,7 @@ class WidgetLayoutKeyCodec:
 
         return {
             self.DEFAULT_KEYS_FIELD: [
-                self.serialize_key_combination(key_combination)
-                for key_combination in default_keys
+                self.serialize_key_combination(key_combination) for key_combination in default_keys
             ]
         }
 
@@ -85,8 +80,11 @@ class WidgetLayoutKeyCodec:
         if widget_type in ("scroll", "pinch") and "binding_rows" in widget_data:
             rows = widget_data["binding_rows"]
             create_kwargs["binding_rows"] = {
-                d: {combo for names in rows.get(d, [])
-                    if (combo := self.deserialize_key_combination(names))}
+                d: {
+                    combo
+                    for names in rows.get(d, [])
+                    if (combo := self.deserialize_key_combination(names))
+                }
                 for d in ("forward", "reverse")
             }
             return
@@ -108,9 +106,7 @@ class WidgetLayoutKeyCodec:
 
         return {
             self.DIRECTION_KEYS_FIELD: {
-                direction: self.serialize_key_combination(
-                    direction_keys.get(direction)
-                )
+                direction: self.serialize_key_combination(direction_keys.get(direction))
                 for direction in self.DIRECTIONS
             }
         }
@@ -125,8 +121,6 @@ class WidgetLayoutKeyCodec:
             return
 
         create_kwargs[self.DIRECTION_KEYS_FIELD] = {
-            direction: self.deserialize_key_combination(
-                direction_data.get(direction, [])
-            )
+            direction: self.deserialize_key_combination(direction_data.get(direction, []))
             for direction in self.DIRECTIONS
         }

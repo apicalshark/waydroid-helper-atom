@@ -9,7 +9,7 @@ set -eu
 #   ./Waydroid-AIO.AppImage xapk <args...>          -> Native APK/APKS/APKM/XAPK installer CLI
 #   ./Waydroid-AIO.AppImage bridge <args...>        -> Privileged host bridge entrypoint (invoked via pkexec)
 
-APPDIR=${APPDIR:-$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)}
+APPDIR=${APPDIR:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)}
 export APPDIR
 export PATH="$APPDIR/bin:$PATH"
 export WAYDROID_AIO_APPDIR="$APPDIR"

@@ -1,23 +1,20 @@
 import asyncio
 from collections.abc import Callable
 
-from waydroid_aio.engine.core.control_msg import ControlMsg
-from waydroid_aio.engine.core.event_bus import (Event, EventType,
-                                                       EventBus)
 from waydroid_aio.core.log import logger
+from waydroid_aio.engine.core.control_msg import ControlMsg
+from waydroid_aio.engine.core.event_bus import Event, EventBus, EventType
 
 
 class Server:
-    def __init__(self, host: str = "0.0.0.0", port: int = 10721, event_bus: EventBus|None = None):
+    def __init__(self, host: str = "0.0.0.0", port: int = 10721, event_bus: EventBus | None = None):
         self.host: str = host
         self.port: int = port
-        self.message_queue: asyncio.Queue[bytes | Callable[[], None] | None] = (
-            asyncio.Queue()
-        )
+        self.message_queue: asyncio.Queue[bytes | Callable[[], None] | None] = asyncio.Queue()
         if event_bus:
             self.event_bus = event_bus
         else:
-            raise
+            raise ValueError("event_bus is required")
         self.event_bus.subscribe(EventType.CONTROL_MSG, self.send_msg, subscriber=self)
         self.server: asyncio.Server | None = None
         self.writers: list[asyncio.StreamWriter] = []
@@ -94,7 +91,7 @@ class Server:
                 await self.server.serve_forever()
         except Exception as e:
             logger.error(f"Failed to start server: {e}")
-            self.started_event.set() # Set event on failure to avoid deadlocks
+            self.started_event.set()  # Set event on failure to avoid deadlocks
 
     async def wait_started(self):
         await self.started_event.wait()

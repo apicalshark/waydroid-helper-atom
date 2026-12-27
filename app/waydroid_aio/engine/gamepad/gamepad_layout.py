@@ -1,7 +1,7 @@
 """Select controller artwork and translate libmanette inputs into its layer order."""
 
-from math import hypot
 import re
+from math import hypot
 
 from .gamepad_hardware import DEVICE_IDS
 
@@ -39,12 +39,28 @@ BUTTON_INDICES = {code: index for index, code in enumerate(BUTTON_CODES)}
 STICK_AXES = {0: 0, 1: 1, 3: 2, 4: 3}
 
 PLAYSTATION_BUTTON_LABELS = {
-    "A": "×", "B": "○", "X": "□", "Y": "△",
-    "LB": "L1", "RB": "R1", "LT": "L2", "RT": "R2", "LS": "L3", "RS": "R3",
+    "A": "×",
+    "B": "○",
+    "X": "□",
+    "Y": "△",
+    "LB": "L1",
+    "RB": "R1",
+    "LT": "L2",
+    "RT": "R2",
+    "LS": "L3",
+    "RS": "R3",
 }
 SWITCH_BUTTON_LABELS = {
-    "A": "B", "B": "A", "X": "Y", "Y": "X",
-    "LB": "L", "RB": "R", "LT": "ZL", "RT": "ZR", "LS": "Ⓛ", "RS": "Ⓡ",
+    "A": "B",
+    "B": "A",
+    "X": "Y",
+    "Y": "X",
+    "LB": "L",
+    "RB": "R",
+    "LT": "ZL",
+    "RT": "ZR",
+    "LS": "Ⓛ",
+    "RS": "Ⓡ",
 }
 
 
@@ -60,15 +76,13 @@ def button_labels_for(family, mapped):
         if mapped:
             # A solo Joy-Con's SDL layout is horizontal, with both rail buttons
             # as shoulders. The arrows point away from the diamond's center.
-            return {"A": "↓", "B": "→", "X": "←", "Y": "↑",
-                    "LB": "SL", "RB": "SR", "LS": "Ⓛ"}
+            return {"A": "↓", "B": "→", "X": "←", "Y": "↑", "LB": "SL", "RB": "SR", "LS": "Ⓛ"}
         return {"LB": "L", "RB": "SL", "LT": "ZL", "RT": "SR", "LS": "Ⓛ"}
     if family == "joycon-right":
         if mapped:
             # Rotating the right unit puts A at the bottom and X on the right.
             # SDL assigns its only stick to the logical left-stick slot.
-            return {"A": "A", "B": "X", "X": "B", "Y": "Y",
-                    "LB": "SL", "RB": "SR", "LS": "Ⓡ"}
+            return {"A": "A", "B": "X", "X": "B", "Y": "Y", "LB": "SL", "RB": "SR", "LS": "Ⓡ"}
         return {**SWITCH_BUTTON_LABELS, "X": "X", "Y": "Y", "LB": "SL", "LT": "SR"}
     return {}
 

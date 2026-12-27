@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
 import secrets
 import tempfile
+from datetime import datetime
 from gettext import gettext as _
 from pathlib import Path
 
@@ -24,9 +24,7 @@ PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 def _write_file_stream(src: Path, dest: Path) -> None:
     """Stream-copy src into dest via GIO so portal grants work."""
-    out = Gio.File.new_for_path(str(dest)).replace(
-        None, False, Gio.FileCreateFlags.NONE, None
-    )
+    out = Gio.File.new_for_path(str(dest)).replace(None, False, Gio.FileCreateFlags.NONE, None)
     try:
         with src.open("rb") as fh:
             while chunk := fh.read(1024 * 1024):
@@ -65,13 +63,9 @@ class EmulatorTools:
         self.window = window
         session = getattr(window, "session", None)
         resolved_instance_id = (
-            instance_id
-            if instance_id is not None
-            else getattr(session, "instance_id", None)
+            instance_id if instance_id is not None else getattr(session, "instance_id", None)
         )
-        resolved_slot = (
-            slot if slot is not None else getattr(session, "slot", None)
-        )
+        resolved_slot = slot if slot is not None else getattr(session, "slot", None)
         self.location = VirtualLocation(
             window.preferences,
             instance_id=resolved_instance_id,
@@ -104,9 +98,7 @@ class EmulatorTools:
 
         def on_done(src, result, *, is_save: bool):
             try:
-                gfile = (
-                    src.save_finish(result) if is_save else src.open_finish(result)
-                )
+                gfile = src.save_finish(result) if is_save else src.open_finish(result)
             except GLib.Error as err:
                 if err.matches(Gtk.DialogError.quark(), Gtk.DialogError.DISMISSED):
                     return
@@ -123,9 +115,7 @@ class EmulatorTools:
 
     def screenshot(self):
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        self.pick_file(
-            _("Screenshot"), "*.png", self._screenshot, f"Waydroid-{stamp}.png"
-        )
+        self.pick_file(_("Screenshot"), "*.png", self._screenshot, f"Waydroid-{stamp}.png")
 
     async def _screenshot(self, path: Path):
         raw = await self.adb_client.device_command("exec-out", "screencap", "-p")
@@ -192,15 +182,12 @@ class EmulatorTools:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), 195)
             if proc.returncode not in (0, 130):
                 raise RuntimeError(
-                    (stderr or stdout).decode(errors="replace").strip()
-                    or _("Recording failed.")
+                    (stderr or stdout).decode(errors="replace").strip() or _("Recording failed.")
                 )
             recorded = True
             cache_root = Path(GLib.get_user_cache_dir()) / "waydroid-aio"
             cache_root.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(
-                prefix="aio-record-", dir=cache_root
-            ) as directory:
+            with tempfile.TemporaryDirectory(prefix="aio-record-", dir=cache_root) as directory:
                 movie = Path(directory) / "recording.mp4"
                 await adb.device_command("pull", remote, str(movie), timeout=180)
                 if not movie.stat().st_size:
@@ -218,13 +205,9 @@ class EmulatorTools:
                     try:
                         await adb.device_command("shell", "rm", "-f", remote)
                     except Exception:
-                        logger.warning(
-                            "Failed to clean up temporary Android recording %s", remote
-                        )
+                        logger.warning("Failed to clean up temporary Android recording %s", remote)
                 else:
-                    logger.warning(
-                        "Preserving Android recording %s after save failure", remote
-                    )
+                    logger.warning("Preserving Android recording %s after save failure", remote)
             finally:
                 self.record_task = self.record_pid = None
                 self.record_ready.set()
@@ -248,9 +231,7 @@ class EmulatorTools:
 
     async def rotate(self):
         current = (
-            (await self.adb_client.device_command("shell", "wm", "user-rotation"))
-            .decode()
-            .split()
+            (await self.adb_client.device_command("shell", "wm", "user-rotation")).decode().split()
         )
         orientation = int(current[-1]) if current and current[-1].isdigit() else 0
         await self.adb_client.device_command(

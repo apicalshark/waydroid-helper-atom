@@ -42,14 +42,8 @@ def test_resolve_application_id_manager_and_emulator():
     from waydroid_aio.entrypoint import resolve_application_id
 
     assert resolve_application_id(None, 0) == "io.github.waydroid_aio.Desktop"
-    assert (
-        resolve_application_id("inst-1", 1)
-        == "io.github.waydroid_aio.Desktop.Emulator.slot1"
-    )
-    assert (
-        resolve_application_id("default", 0)
-        == "io.github.waydroid_aio.Desktop.Emulator.slot0"
-    )
+    assert resolve_application_id("inst-1", 1) == "io.github.waydroid_aio.Desktop.Emulator.slot1"
+    assert resolve_application_id("default", 0) == "io.github.waydroid_aio.Desktop.Emulator.slot0"
 
 
 def test_configure_gi_typelib_path_prepends_existing_dirs(tmp_path: Path, monkeypatch):
@@ -138,27 +132,23 @@ def test_clean_owned_graphics_env_strips_only_owned_keys():
 
 def test_perf_hud_graphics_label_reflects_live_offload_and_present_mode(monkeypatch):
     from types import SimpleNamespace
-    from waydroid_aio.ui.emulator.perf_hud_overlay import PerfHudOverlay
+
+    from waydroid_aio.core.perf_metrics import format_graphics_label
 
     monkeypatch.setenv("GSK_RENDERER", "vulkan")
     monkeypatch.setenv("MESA_VK_WSI_PRESENT_MODE", "immediate")
 
     fake_viewport = SimpleNamespace(can_offload=True, offload_enabled=True)
-    fake_hud = SimpleNamespace(
-        _viewport=fake_viewport,
-        _collector=SimpleNamespace(detect_gpu_driver=lambda: "AMD RADV (renderD128)"),
-        _format_renderer_name=PerfHudOverlay._format_renderer_name,
-        _format_present_mode=PerfHudOverlay._format_present_mode,
-    )
+    gpu_driver = "AMD RADV (renderD128)"
 
-    label_on = PerfHudOverlay._format_graphics_label(fake_hud)
+    label_on = format_graphics_label(gpu_driver, viewport=fake_viewport)
     assert label_on == "AMD RADV (renderD128) · Vulkan · No VSync · Offload"
 
     fake_viewport.offload_enabled = False
-    label_off = PerfHudOverlay._format_graphics_label(fake_hud)
+    label_off = format_graphics_label(gpu_driver, viewport=fake_viewport)
     assert label_off == "AMD RADV (renderD128) · Vulkan · No VSync · Composited"
 
     monkeypatch.setenv("MESA_VK_WSI_PRESENT_MODE", "fifo")
     monkeypatch.setenv("GSK_RENDERER", "gl")
-    label_fifo = PerfHudOverlay._format_graphics_label(fake_hud)
+    label_fifo = format_graphics_label(gpu_driver, viewport=fake_viewport)
     assert label_fifo == "AMD RADV (renderD128) · OpenGL · VSync · Composited"

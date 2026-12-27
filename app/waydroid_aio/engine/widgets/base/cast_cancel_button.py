@@ -84,7 +84,7 @@ class CastCancelButton(BaseWidget):
 
     def draw_widget_content(self, cr, width, height):
         super().draw_widget_content(cr, width, height)
-        art.caption(cr, width / 2, height * .76, "×", 10)
+        art.caption(cr, width / 2, height * 0.76, "×", 10)
 
     def on_key_released(self, key_combination=None, event=None):
         """按键释放时不做任何操作"""
@@ -97,9 +97,7 @@ class CastCancelButton(BaseWidget):
                 "name": "按键映射",
                 "bounds": (0, 0, self.width, self.height),
                 "get_keys": lambda: self.final_keys.copy(),
-                "set_keys": lambda keys: setattr(
-                    self, "final_keys", set(keys) if keys else set()
-                ),
+                "set_keys": lambda keys: setattr(self, "final_keys", set(keys) if keys else set()),
             }
         ]
 

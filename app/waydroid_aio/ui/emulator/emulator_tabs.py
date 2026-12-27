@@ -22,9 +22,7 @@ def _app_metadata(package: str):
         entry = GLib.KeyFile()
         title = package
         try:
-            entry.load_from_file(
-                str(data / "applications" / desktop_id), GLib.KeyFileFlags.NONE
-            )
+            entry.load_from_file(str(data / "applications" / desktop_id), GLib.KeyFileFlags.NONE)
             title = entry.get_locale_string("Desktop Entry", "Name", None)
             icon = entry.get_string("Desktop Entry", "Icon")
             if icon:
@@ -62,9 +60,7 @@ class EmulatorTabs:
         self.home_page.set_tooltip(_("Android Home"))
         self.home_page.set_icon(Gio.ThemedIcon.new_from_names(["waydroid", APP_ID]))
 
-        self.tab_bar = Adw.TabBar(
-            view=self.view, autohide=False, expand_tabs=False, hexpand=True
-        )
+        self.tab_bar = Adw.TabBar(view=self.view, autohide=False, expand_tabs=False, hexpand=True)
         self.tab_bar.add_css_class("inline")
         self._hide_home_close_button(self.tab_bar)
 
@@ -157,9 +153,7 @@ class EmulatorTabs:
         rows.set_size_request(256, -1)
         for index in range(self.view.get_n_pages()):
             page = self.view.get_nth_page(index)
-            row = Adw.ActionRow(
-                title=GLib.markup_escape_text(page.get_title()), activatable=True
-            )
+            row = Adw.ActionRow(title=GLib.markup_escape_text(page.get_title()), activatable=True)
             row.set_title_lines(1)
             row.add_prefix(Gtk.Image(gicon=page.get_icon(), pixel_size=20))
             if page == self.view.get_selected_page():
@@ -173,9 +167,7 @@ class EmulatorTabs:
                 )
                 close.add_css_class("flat")
                 close.add_css_class("circular")
-                close.connect(
-                    "clicked", lambda _button, p=page: self._menu_action(p, True)
-                )
+                close.connect("clicked", lambda _button, p=page: self._menu_action(p, True))
                 row.add_suffix(close)
             row.connect("activated", lambda _row, p=page: self._menu_action(p, False))
             rows.append(row)

@@ -133,7 +133,7 @@ def cross_pad(cr, x, y, radius):
     cr.translate(x, y)
     cr.scale(radius, radius)
     cr.move_to(-0.18, -1)
-    for i in range(4):
+    for _ in range(4):
         cr.line_to(0.18, -1)
         cr.curve_to(0.31, -1, 0.31, -0.89, 0.31, -0.74)
         cr.curve_to(0.31, -0.45, 0.45, -0.31, 0.74, -0.31)

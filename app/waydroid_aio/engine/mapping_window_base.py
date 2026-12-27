@@ -248,9 +248,7 @@ class MappingWindowBase(Adw.ApplicationWindow):
             subscriber=self,
         )
 
-        self.widget_mapping_registrar = WidgetMappingRegistrar(
-            self.register_widget_key_mapping
-        )
+        self.widget_mapping_registrar = WidgetMappingRegistrar(self.register_widget_key_mapping)
         self.event_handler_chain = InputEventHandlerChain()
         self.key_mapping_handler = self.create_key_mapping_handler()
         adb_transport = ScrcpyAdbTransport(AdbClient(serial=adb_serial))
@@ -293,9 +291,7 @@ class MappingWindowBase(Adw.ApplicationWindow):
                 event_bus=self.event_bus,
                 workspace_manager=self.workspace_manager,
                 finish_wheel_zoom=self.default_handler.mouse_handler.finish_wheel_zoom,
-                cancel_zoom=lambda: self.default_handler.mouse_handler.finish_zoom(
-                    cancel=True
-                ),
+                cancel_zoom=lambda: self.default_handler.mouse_handler.finish_zoom(cancel=True),
             )
         )
         self.input_router.install()
@@ -425,17 +421,11 @@ class MappingWindowBase(Adw.ApplicationWindow):
     def restore_all_widgets_opacity(self) -> bool:
         return self.widget_transparency_controller.restore_normal()
 
-    def create_widget_at_position(
-        self, widget: "BaseWidget", x: float, y: float
-    ) -> None:
+    def create_widget_at_position(self, widget: "BaseWidget", x: float, y: float) -> None:
         self.attach_widget_at_position(widget, x, y)
-        self.show_notification(
-            widget.PLACED_HINT or widget.WIDGET_DESCRIPTION, duration_ms=4000
-        )
+        self.show_notification(widget.PLACED_HINT or widget.WIDGET_DESCRIPTION, duration_ms=4000)
 
-    def attach_widget_at_position(
-        self, widget: "BaseWidget", x: float, y: float
-    ) -> None:
+    def attach_widget_at_position(self, widget: "BaseWidget", x: float, y: float) -> None:
         """Attach and register a control for either manual placement or layout restoration."""
         if widget.text:
             for combo in widget.final_keys:
@@ -466,9 +456,7 @@ class MappingWindowBase(Adw.ApplicationWindow):
             self._notification_animation.reset()
 
         self.notification_box.set_opacity(0)
-        animation_target = Adw.PropertyAnimationTarget.new(
-            self.notification_box, "opacity"
-        )
+        animation_target = Adw.PropertyAnimationTarget.new(self.notification_box, "opacity")
         self._notification_animation = Adw.TimedAnimation.new(
             self.notification_box,
             0.0,
@@ -484,19 +472,14 @@ class MappingWindowBase(Adw.ApplicationWindow):
         )
 
     def dismiss_notification(self, text: str) -> None:
-        if (
-            self._notification_fade_out_timer
-            and self.notification_label.get_text() == text
-        ):
+        if self._notification_fade_out_timer and self.notification_label.get_text() == text:
             GLib.source_remove(self._notification_fade_out_timer)
             self._fade_out_notification()
 
     def _fade_out_notification(self):
         opacity = self.notification_box.get_opacity()
         self._notification_animation.reset()
-        animation_target = Adw.PropertyAnimationTarget.new(
-            self.notification_box, "opacity"
-        )
+        animation_target = Adw.PropertyAnimationTarget.new(self.notification_box, "opacity")
         self._notification_animation = Adw.TimedAnimation.new(
             self.notification_box,
             opacity,

@@ -1,12 +1,12 @@
 """Animate input layers annotated from Steam's original SVG components."""
 
+import sys
+import xml.etree.ElementTree as ET
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import groupby
 from math import ceil, floor
-import sys
-import xml.etree.ElementTree as ET
 
 import cairo
 import gi
@@ -35,16 +35,15 @@ class ArtworkPalette:
 
     @staticmethod
     def _luminance(rgb):
-        linear = (
-            c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb
-        )
-        return sum(c * weight for c, weight in zip(linear, (0.2126, 0.7152, 0.0722)))
+        linear = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb)
+        return sum(c * weight for c, weight in zip(linear, (0.2126, 0.7152, 0.0722), strict=False))
 
+    @staticmethod
     @lru_cache(maxsize=256)
-    def source_color(self, value):
+    def _resolve_source_color(value, background_rgb, foreground_rgb, high_contrast):
         if value in ("none", "currentColor"):
             return value
-        if self.high_contrast:
+        if high_contrast:
             return "currentColor"
         if value == "black":
             return value
@@ -53,10 +52,10 @@ class ArtworkPalette:
         rgb = tuple(int(value[i : i + 2], 16) / 255 for i in (1, 3, 5))
         if max(rgb) == min(rgb):
             return value  # Preserve the original neutral thumbstick shading.
-        background = self._luminance(self.background_rgb)
+        background = ArtworkPalette._luminance(background_rgb)
 
         def contrast(candidate):
-            light = self._luminance(candidate)
+            light = ArtworkPalette._luminance(candidate)
             return (max(light, background) + 0.05) / (min(light, background) + 0.05)
 
         if contrast(rgb) >= 3:
@@ -64,22 +63,28 @@ class ArtworkPalette:
         # Steam's pastel glyphs suit its dark surface. Blend only insufficiently
         # contrasting colors toward GTK's foreground, preserving each glyph's
         # hue as far as possible instead of maintaining a second hardcoded theme.
-        if contrast(self.foreground_rgb) < 3:
+        if contrast(foreground_rgb) < 3:
             return "currentColor"
         low, high = 0.0, 1.0
         for _ in range(14):
             amount = (low + high) / 2
             candidate = tuple(
-                c + (ink - c) * amount for c, ink in zip(rgb, self.foreground_rgb)
+                c + (ink - c) * amount for c, ink in zip(rgb, foreground_rgb, strict=False)
             )
             if contrast(candidate) >= 3:
                 high = amount
             else:
                 low = amount
-        adjusted = tuple(
-            c + (ink - c) * high for c, ink in zip(rgb, self.foreground_rgb)
-        )
+        adjusted = tuple(c + (ink - c) * high for c, ink in zip(rgb, foreground_rgb, strict=False))
         return "rgb(%s)" % ",".join(f"{c * 255:.4f}" for c in adjusted)
+
+    def source_color(self, value):
+        return self._resolve_source_color(
+            value,
+            self.background_rgb,
+            self.foreground_rgb,
+            self.high_contrast,
+        )
 
 
 @dataclass(frozen=True)
@@ -128,9 +133,7 @@ class ControllerArtwork:
         children = list(self.source)
         self.source[:] = [e for e in children if e.tag == f"{{{SVG}}}defs"]
         drawables = (e for e in children if e.tag != f"{{{SVG}}}defs")
-        for index, (inputs, shapes) in enumerate(
-            groupby(drawables, LayerInput.from_element)
-        ):
+        for index, (inputs, shapes) in enumerate(groupby(drawables, LayerInput.from_element)):
             group_id = f"input-layer-{index}"
             group = ET.SubElement(self.source, f"{{{SVG}}}g", id=group_id)
             group.extend(shapes)
@@ -140,9 +143,7 @@ class ControllerArtwork:
         viewport = self._viewport(0, 0, self.bounds[2], self.bounds[3])
         for element in self.source.iter():
             if element.get("data-touchpad"):
-                _, ink, _ = handle.get_geometry_for_layer(
-                    "#" + element.get("id"), viewport
-                )
+                _, ink, _ = handle.get_geometry_for_layer("#" + element.get("id"), viewport)
                 self.touchpad = (ink.x, ink.y, ink.width, ink.height)
                 break
 
@@ -246,9 +247,7 @@ class ControllerArtwork:
             )
             return Gsk.TextureNode.new(
                 texture,
-                Graphene.Rect().init(
-                    x / density, y / density, w / density, h / density
-                ),
+                Graphene.Rect().init(x / density, y / density, w / density, h / density),
             )
 
         nodes = []

@@ -38,9 +38,7 @@ class Place:
 
     def gps_property(self):
         lat, lon, alt, speed, bearing = self.coordinates
-        return (
-            f"Fix,gps,{lat:.7f},{lon:.7f},{alt:.2f},{speed:.2f},5.0,{bearing:.2f},0,1.0,90.0,0"
-        )
+        return f"Fix,gps,{lat:.7f},{lon:.7f},{alt:.2f},{speed:.2f},5.0,{bearing:.2f},0,1.0,90.0,0"
 
 
 def coordinate_pair(text):
@@ -75,8 +73,7 @@ class VirtualLocation:
     @property
     def history(self):
         return [
-            Place(*row)
-            for row in self.settings.get_value("emulator-location-history").unpack()
+            Place(*row) for row in self.settings.get_value("emulator-location-history").unpack()
         ]
 
     @property
@@ -98,13 +95,9 @@ class VirtualLocation:
     async def set(self, place):
         async with self._lock:
             await self._apply(place)
-            history = [
-                p for p in self.history if p.coordinates[:2] != place.coordinates[:2]
-            ]
+            history = [p for p in self.history if p.coordinates[:2] != place.coordinates[:2]]
             rows = [astuple(p) for p in [place, *history[:19]]]
-            self.settings.set_value(
-                "emulator-location-history", GLib.Variant("a(sddddd)", rows)
-            )
+            self.settings.set_value("emulator-location-history", GLib.Variant("a(sddddd)", rows))
             self.settings.set_boolean("emulator-location-enabled", True)
 
     async def clear(self):
@@ -141,9 +134,7 @@ class VirtualLocation:
         if not await self.has_driver():
             raise RuntimeError(_("The GNSS driver did not start on this device."))
         if (
-            await device_command(
-                self.serial, "shell", "cmd", "location", "is-location-enabled"
-            )
+            await device_command(self.serial, "shell", "cmd", "location", "is-location-enabled")
         ).strip() != b"true":
             raise RuntimeError(_("Turn on Location in Android settings first."))
         await self._write_property(place.gps_property())

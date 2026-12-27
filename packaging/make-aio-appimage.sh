@@ -15,8 +15,8 @@
 #   --full           Force a full rebuild from scratch (same as FULL_REBUILD=1).
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-REPO_ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+REPO_ROOT=$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)
 
 APP_ID="io.github.waydroid_aio.Desktop"
 APP_SRC_DIR="$REPO_ROOT/app"
@@ -130,12 +130,16 @@ if [ -z "${DEBLOAT_PKGS:-}" ]; then
 	fi
 fi
 
-QUICK_SHARUN_URL=${QUICK_SHARUN_URL:-https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/refs/heads/main/useful-tools/quick-sharun.sh}
-GET_DEBLOATED_URL=${GET_DEBLOATED_URL:-https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/refs/heads/main/useful-tools/get-debloated-pkgs.sh}
+ANYLINUX_APPIMAGES_COMMIT=${ANYLINUX_APPIMAGES_COMMIT:-7fcc4d2154229c73990284c35fd7d3dedb49739a}
+QUICK_SHARUN_URL=${QUICK_SHARUN_URL:-"https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/${ANYLINUX_APPIMAGES_COMMIT}/useful-tools/quick-sharun.sh"}
+QUICK_SHARUN_SHA256=${QUICK_SHARUN_SHA256:-42a8f55991c144a30b627ffe7036c177f45268c04b2d143923d2751b05bc2ecd}
+GET_DEBLOATED_URL=${GET_DEBLOATED_URL:-"https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/${ANYLINUX_APPIMAGES_COMMIT}/useful-tools/get-debloated-pkgs.sh"}
+GET_DEBLOATED_SHA256=${GET_DEBLOATED_SHA256:-5c7959999b4240db8c1870372f07888e9518d85b86992f6d2d4cb77d54af2103}
 
 download_tool() {
 	dst=$1
 	url=$2
+	expected_sha256=$3
 	if [ -x "$dst" ]; then
 		return 0
 	fi
@@ -148,6 +152,11 @@ download_tool() {
 		printf '%s\n' "ERROR: curl or wget is required to download $url" >&2
 		exit 1
 	fi
+	if ! printf '%s  %s\n' "$expected_sha256" "$dst" | sha256sum -c - >/dev/null 2>&1; then
+		printf '%s\n' "ERROR: SHA-256 verification failed for $url (expected $expected_sha256)" >&2
+		rm -f "$dst"
+		exit 1
+	fi
 	chmod +x "$dst"
 }
 
@@ -155,7 +164,7 @@ if command -v quick-sharun >/dev/null 2>&1; then
 	QUICK_SHARUN=$(command -v quick-sharun)
 else
 	QUICK_SHARUN="$TOOLS_DIR/quick-sharun"
-	download_tool "$QUICK_SHARUN" "$QUICK_SHARUN_URL"
+	download_tool "$QUICK_SHARUN" "$QUICK_SHARUN_URL" "$QUICK_SHARUN_SHA256"
 fi
 
 if [ "$DEBLOAT_PKGS" = 1 ] && [ "$USE_INCREMENTAL" = 0 ]; then
@@ -163,7 +172,7 @@ if [ "$DEBLOAT_PKGS" = 1 ] && [ "$USE_INCREMENTAL" = 0 ]; then
 		GET_DEBLOATED_PKGS=$(command -v get-debloated-pkgs)
 	else
 		GET_DEBLOATED_PKGS="$TOOLS_DIR/get-debloated-pkgs"
-		download_tool "$GET_DEBLOATED_PKGS" "$GET_DEBLOATED_URL"
+		download_tool "$GET_DEBLOATED_PKGS" "$GET_DEBLOATED_URL" "$GET_DEBLOATED_SHA256"
 	fi
 fi
 
@@ -588,12 +597,22 @@ if ! "$OUTPATH/$OUTNAME" --appimage-envs | grep -Fxq 'APPIMAGE_EXTRACT_AND_RUN=1
 	exit 1
 fi
 
+(
+	cd "$OUTPATH"
+	sha256sum "$OUTNAME" > "${OUTNAME}.sha256"
+	cp "${OUTNAME}.sha256" SHA256SUMS
+)
+
 if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
 	chown -R "$HOST_UID:$HOST_GID" "$OUTPATH" 2>/dev/null || :
 fi
 
 if [ "${SKIP_APPIMAGE_TEST:-0}" != 1 ]; then
-	"$QUICK_SHARUN" --simple-test "$OUTPATH/$OUTNAME"
+	if [ -z "${DISPLAY:-}" ] && command -v xvfb-run >/dev/null 2>&1; then
+		xvfb-run -a "$QUICK_SHARUN" --simple-test "$OUTPATH/$OUTNAME"
+	else
+		"$QUICK_SHARUN" --simple-test "$OUTPATH/$OUTNAME"
+	fi
 fi
 
-printf '%s\n' "==> Done: $OUTPATH/$OUTNAME"
+printf '%s\n' "==> Done: $OUTPATH/$OUTNAME (checksum: $OUTPATH/${OUTNAME}.sha256)"

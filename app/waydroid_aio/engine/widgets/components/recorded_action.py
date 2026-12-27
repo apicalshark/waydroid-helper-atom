@@ -4,9 +4,8 @@ from gettext import gettext as _
 
 from gi.repository import Gtk
 
-from waydroid_aio.engine.widgets.base import control_art as art
-
 from waydroid_aio.engine.core.event_bus import Event, EventType
+from waydroid_aio.engine.widgets.base import control_art as art
 from waydroid_aio.engine.widgets.base.touch_control import TouchControl
 from waydroid_aio.engine.widgets.config import ConfigItem
 from waydroid_aio.engine.widgets.decorators import Editable
@@ -50,16 +49,12 @@ class RecordedAction(TouchControl):
     EMBEDDED_ONLY = True
     SETTINGS_SYMBOL = "record"
     WIDGET_NAME = _("Recorded action")
-    WIDGET_DESCRIPTION = _(
-        "Bind a recording made or imported from the Input recording menu"
-    )
+    WIDGET_DESCRIPTION = _("Bind a recording made or imported from the Input recording menu")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.add_config_item(
-            RecordingConfig(
-                "recording", _("Input recording"), value={"version": 1, "events": []}
-            )
+            RecordingConfig("recording", _("Input recording"), value={"version": 1, "events": []})
         )
 
     def get_delete_button_bounds(self):

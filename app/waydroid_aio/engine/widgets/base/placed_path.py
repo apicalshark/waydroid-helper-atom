@@ -10,15 +10,18 @@ from waydroid_aio.engine.widgets.base.stroke_config import StrokeConfig
 
 class PlacedPath:
     PLACEMENT_HINT = _("Drag on the Android screen to record a swipe")
-    PLACED_HINT = _(
-        "Press the key or button that should replay this swipe"
-    )
+    PLACED_HINT = _("Press the key or button that should replay this swipe")
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.add_config_item(StrokeConfig(
-            "path", _("Draw the swipe path"), value=[[0.1, 0.5], [0.9, 0.5]], visible=False,
-        ))
+        self.add_config_item(
+            StrokeConfig(
+                "path",
+                _("Draw the swipe path"),
+                value=[[0.1, 0.5], [0.9, 0.5]],
+                visible=False,
+            )
+        )
         self.add_config_change_callback("path", self.refresh_mapping_hint)
 
     def placed_points(self):
@@ -32,7 +35,7 @@ class PlacedPath:
     def set_recorded_path(self, points, duration, canvas_width, canvas_height):
         # Include room for the endpoint keycap. The same normalized geometry
         # drives drawing, layout scaling, dragging and Android injection.
-        xs, ys = zip(*points)
+        xs, ys = zip(*points, strict=False)
         x = max(0, math.floor(min(xs)) - 34)
         y = max(0, math.floor(min(ys)) - 24)
         self.width = max(1, min(canvas_width, math.ceil(max(xs)) + 35) - x)
@@ -59,8 +62,15 @@ class PlacedPath:
 
     def get_editable_regions(self):
         x, y = self.keycap_center
-        return [dict(id="default", name=self.WIDGET_NAME, bounds=(x - 24, y - 11, 48, 22),
-                     get_keys=lambda: self.final_keys.copy(), set_keys=self.set_default_keys)]
+        return [
+            dict(
+                id="default",
+                name=self.WIDGET_NAME,
+                bounds=(x - 24, y - 11, 48, 22),
+                get_keys=lambda: self.final_keys.copy(),
+                set_keys=self.set_default_keys,
+            )
+        ]
 
     def capture_key_at_endpoint(self):
         self.get_widget_behavior(EditableWidgetBehavior).capture_at(*self.keycap_center)

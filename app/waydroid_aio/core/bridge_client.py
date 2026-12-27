@@ -5,10 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from pathlib import Path
 import shutil
 import socket
 import sys
+from pathlib import Path
 
 from .host import host_environment
 from .instance_store import InstanceConfig, resolve_aio_home
@@ -138,7 +138,9 @@ class BridgeClient:
             raise ValueError(f"Unsupported waydroid-aio-bridge subcommand: {subcmd}")
         return argv
 
-    async def _rpc(self, subcmd: str, args: list[str] | None = None, *, timeout: float = 300.0) -> dict:
+    async def _rpc(
+        self, subcmd: str, args: list[str] | None = None, *, timeout: float = 300.0
+    ) -> dict:
         reader, writer = await asyncio.wait_for(
             asyncio.open_unix_connection(str(self.socket_path)),
             timeout=2.0,
@@ -300,9 +302,7 @@ class BridgeClient:
         )
 
     async def stop_instance(self, cfg: InstanceConfig) -> str:
-        return await self._run(
-            self.build_argv("stop-instance", instance=cfg.id, slot=cfg.slot)
-        )
+        return await self._run(self.build_argv("stop-instance", instance=cfg.id, slot=cfg.slot))
 
     async def stop_all(self) -> str:
         return await self._run(self.build_argv("stop-all"))

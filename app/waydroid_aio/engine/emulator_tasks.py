@@ -11,7 +11,6 @@ from waydroid_aio.core.log import logger
 
 
 class AndroidTasks:
-
     def __init__(self, serial, update, notify, unavailable=None):
         self.serial = serial
         self.update = update
@@ -38,9 +37,7 @@ class AndroidTasks:
             self.retry_delay = min(self.retry_delay * 2, 15)
 
     async def _session(self):
-        dex = (
-            Path(__file__).resolve().parent / "android/task-monitor.dex"
-        ).read_bytes()
+        dex = (Path(__file__).resolve().parent / "android/task-monitor.dex").read_bytes()
         # A non-PTY shell carries the DEX followed by newline-delimited commands.
         # head consumes exactly the DEX bytes before app_process inherits stdin.
         # Each connection owns its temporary file, including on concurrent starts.

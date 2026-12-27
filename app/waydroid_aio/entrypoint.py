@@ -58,9 +58,7 @@ def configure_gi_typelib_path(libdir: str | None = None) -> str:
         base / "girepository-1.0",
         base / "waydroid-aio" / "gamepad",
     ]
-    existing = [
-        p for p in os.environ.get("GI_TYPELIB_PATH", "").split(os.pathsep) if p
-    ]
+    existing = [p for p in os.environ.get("GI_TYPELIB_PATH", "").split(os.pathsep) if p]
     merged: list[str] = []
     present_dirs: list[str] = []
     for path in candidates:
@@ -145,7 +143,10 @@ def apply_emulator_graphics_env() -> None:
         if renderer != "auto" and "GSK_RENDERER" not in os.environ:
             os.environ["GSK_RENDERER"] = renderer
             owned.append("GSK_RENDERER")
-        if present in ("mailbox", "fifo", "immediate") and "MESA_VK_WSI_PRESENT_MODE" not in os.environ:
+        if (
+            present in ("mailbox", "fifo", "immediate")
+            and "MESA_VK_WSI_PRESENT_MODE" not in os.environ
+        ):
             os.environ["MESA_VK_WSI_PRESENT_MODE"] = present
             owned.append("MESA_VK_WSI_PRESENT_MODE")
         if present == "immediate" and "vblank_mode" not in os.environ:

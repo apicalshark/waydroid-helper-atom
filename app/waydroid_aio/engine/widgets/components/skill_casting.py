@@ -10,23 +10,19 @@ import time
 from dataclasses import dataclass
 from enum import Enum
 from gettext import pgettext
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
-from waydroid_aio.engine.widgets.base import control_art as art
-
-from waydroid_aio.engine.widgets.components.cancel_casting import \
-    CancelCasting
-from waydroid_aio.core.log import logger
 from gi.repository import Gtk
 
+from waydroid_aio.core.log import logger
+from waydroid_aio.engine.widgets.base import control_art as art
+from waydroid_aio.engine.widgets.components.cancel_casting import CancelCasting
+
 if TYPE_CHECKING:
-    from cairo import Context, Surface
     from waydroid_aio.engine.widgets.base.base_widget import EditableRegion
 
-from cairo import FONT_SLANT_NORMAL, FONT_WEIGHT_BOLD
 
-from waydroid_aio.engine.android.input import (AMotionEventAction,
-                                                      AMotionEventButtons)
+from waydroid_aio.engine.android.input import AMotionEventAction, AMotionEventButtons
 from waydroid_aio.engine.core import (
     ControllerRuntimeContext,
     Event,
@@ -39,11 +35,13 @@ from waydroid_aio.engine.core.handler.event_handlers import (
     InputEventType,
 )
 from waydroid_aio.engine.widgets.base.base_widget import BaseWidget
-from waydroid_aio.engine.widgets.config import (create_dropdown_config,
-                                                       create_slider_config,
-                                                       create_switch_config)
-from waydroid_aio.engine.widgets.decorators import (Editable, Resizable,
-                                                           ResizableDecorator)
+from waydroid_aio.engine.widgets.config import (
+    create_dropdown_config,
+    create_slider_config,
+    create_switch_config,
+)
+from waydroid_aio.engine.widgets.decorators import Editable, Resizable, ResizableDecorator
+
 
 class SkillState(Enum):
     """技能释放状态枚举"""
@@ -171,9 +169,7 @@ class SkillCasting(BaseWidget):
         )
 
         # 取消施法相关变量
-        self._cancel_target_position: tuple[float, float] | None = (
-            None  # 取消施法的目标位置
-        )
+        self._cancel_target_position: tuple[float, float] | None = None  # 取消施法的目标位置
 
         # 平滑移动系统参数
         self._move_interval: float = 0.02  # 20ms，转换为秒
@@ -253,11 +249,7 @@ class SkillCasting(BaseWidget):
         if hasattr(event, "data") and hasattr(event.data, "position"):
             # 这是 InputEvent 对象
             position = event.data.position
-        elif (
-            hasattr(event, "data")
-            and isinstance(event.data, dict)
-            and event.data.get("position")
-        ):
+        elif hasattr(event, "data") and isinstance(event.data, dict) and event.data.get("position"):
             # 这是字典格式的事件数据
             position = event.data["position"]
         else:
@@ -340,11 +332,7 @@ class SkillCasting(BaseWidget):
 
         # 从事件中获取取消施法的目标位置
         event_data = event.data
-        if (
-            not isinstance(event_data, dict)
-            or "x" not in event_data
-            or "y" not in event_data
-        ):
+        if not isinstance(event_data, dict) or "x" not in event_data or "y" not in event_data:
             return
 
         cancel_x = event_data["x"]
@@ -418,7 +406,7 @@ class SkillCasting(BaseWidget):
         except asyncio.CancelledError:
             # 被取消时的处理
             await self._release_skill()
-        except Exception as e:
+        except Exception:
             logger.exception("Failed to activate SkillCasting")
             await self._release_skill()
 
@@ -590,9 +578,7 @@ class SkillCasting(BaseWidget):
                 CastTiming.MANUAL.value,
             ],
             option_labels={
-                CastTiming.ON_RELEASE.value: pgettext(
-                    "Controller Widgets", "On Release"
-                ),
+                CastTiming.ON_RELEASE.value: pgettext("Controller Widgets", "On Release"),
                 CastTiming.IMMEDIATE.value: pgettext("Controller Widgets", "Immediate"),
                 CastTiming.MANUAL.value: pgettext("Controller Widgets", "Manual"),
             },
@@ -625,7 +611,7 @@ class SkillCasting(BaseWidget):
             "enable_cancel_button", self._on_cancel_button_config_changed
         )
 
-    def _on_circle_radius_changed(self, key: str, value: int, restoring:bool) -> None:
+    def _on_circle_radius_changed(self, key: str, value: int, restoring: bool) -> None:
         """处理圆半径配置变更"""
         try:
             # self.circle_radius = int(value)
@@ -664,7 +650,7 @@ class SkillCasting(BaseWidget):
         except (ValueError, TypeError):
             pass
 
-    def _on_cast_timing_changed(self, key: str, value: str, restoring:bool) -> None:
+    def _on_cast_timing_changed(self, key: str, value: str, restoring: bool) -> None:
         """处理施法时机配置变更"""
         try:
             # self.cast_timing = str(value)
@@ -672,7 +658,7 @@ class SkillCasting(BaseWidget):
         except (ValueError, TypeError):
             pass
 
-    def _on_cancel_button_config_changed(self, key: str, value: bool, restoring:bool) -> None:
+    def _on_cancel_button_config_changed(self, key: str, value: bool, restoring: bool) -> None:
         """处理取消施法按钮配置变更"""
         if restoring:
             return
@@ -793,7 +779,8 @@ class SkillCasting(BaseWidget):
         def begin(gesture, x, y):
             track = self._radius_track()
             if (
-                self.mapping_mode or not track
+                self.mapping_mode
+                or not track
                 or abs(x - track[0]) > 10
                 or not track[1] - 5 <= y <= track[2] + 5
             ):
@@ -847,11 +834,11 @@ class SkillCasting(BaseWidget):
         # geometry, which is also used by the runtime touch calculation.
         x, y, radius = width / 2, height / 2, self.get_edit_chrome_radius()
         art.disc(cr, x, y, radius, art.BODY, art.OUTLINE)
-        art.disc(cr, x, y, radius * .74, (.16, .26, .32, .78))
-        art.disc(cr, x, y, radius * .48, (.2, .34, .40, .66))
+        art.disc(cr, x, y, radius * 0.74, (0.16, 0.26, 0.32, 0.78))
+        art.disc(cr, x, y, radius * 0.48, (0.2, 0.34, 0.40, 0.66))
         self._draw_radius_track(cr)
         if self.is_selected:
-            cr.set_source_rgba(.6, .85, 1, .65)
+            cr.set_source_rgba(0.6, 0.85, 1, 0.65)
             cr.set_line_width(1)
             # The slider caption leaves a current point. Start the range circle
             # separately so Cairo does not connect that point to the arc.
@@ -869,9 +856,7 @@ class SkillCasting(BaseWidget):
         w, h = self.screen_geometry.get_host_resolution()
         return w, h
 
-    def _map_circle_to_circle(
-        self, mouse_x: float, mouse_y: float
-    ) -> tuple[float, float]:
+    def _map_circle_to_circle(self, mouse_x: float, mouse_y: float) -> tuple[float, float]:
         """
         使用透视投影，将屏幕上的坐标映射到地面圆（世界空间）上，
         再将该圆上的点归一化映射到技能按钮自身的圆形范围内。
@@ -1043,9 +1028,7 @@ class SkillCasting(BaseWidget):
                 "name": "按键映射",
                 "bounds": (0, 0, self.width, self.height),
                 "get_keys": lambda: self.final_keys.copy(),
-                "set_keys": lambda keys: setattr(
-                    self, "final_keys", set(keys) if keys else set()
-                ),
+                "set_keys": lambda keys: setattr(self, "final_keys", set(keys) if keys else set()),
             }
         ]
 

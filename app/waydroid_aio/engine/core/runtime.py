@@ -12,10 +12,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
+from waydroid_aio.core.log import logger
 from waydroid_aio.engine.core.event_bus import EventBus
 from waydroid_aio.engine.core.key_system import KeyCombination, KeyRegistry
 from waydroid_aio.engine.core.utils import PointerIdManager
-from waydroid_aio.core.log import logger
 
 if TYPE_CHECKING:
     from waydroid_aio.engine.core.handler.event_handlers import (
@@ -41,9 +41,7 @@ class WidgetInputEventFactory(Protocol):
         state: int,
     ) -> "InputEvent | None": ...
 
-    def create_scroll_event(
-        self, controller: Any, dx: float, dy: float
-    ) -> "InputEvent": ...
+    def create_scroll_event(self, controller: Any, dx: float, dy: float) -> "InputEvent": ...
 
     def create_mouse_capture_event(
         self,
@@ -232,9 +230,7 @@ class ControllerRuntimeContext:
     input_event_factory: WidgetInputEventFactory
     key_mapping_service: WidgetKeyMappingService
     is_edit_mode: Callable[[], bool]
-    pointer_input_ownership: PointerInputOwnership = field(
-        default_factory=PointerInputOwnership
-    )
+    pointer_input_ownership: PointerInputOwnership = field(default_factory=PointerInputOwnership)
     default_handler_config: DefaultHandlerRuntimeConfig = field(
         default_factory=DefaultHandlerRuntimeConfig
     )

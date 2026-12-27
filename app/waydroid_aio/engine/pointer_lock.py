@@ -35,10 +35,9 @@ class PlatformBase(ABC):
     ) -> None:
         """Register or clear the relative pointer motion callback."""
 
-    def set_pointer_unlocked_callback(
-        self, callback: Callable[[], None] | None
-    ) -> None:
+    def set_pointer_unlocked_callback(self, callback: Callable[[], None] | None) -> None:
         """Optional callback invoked when the compositor unlocks the pointer."""
+        return None
 
 
 def get_platform(widget: Any) -> PlatformBase | None:

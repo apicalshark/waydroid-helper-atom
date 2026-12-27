@@ -23,8 +23,16 @@ from waydroid_aio.core.log import logger
 FEATURED_EXTENSION_IDS: tuple[str, ...] = ("magisk", "libndk", "microg", "gapps")
 
 FEATURED_FALLBACK: list[tuple[str, str, str]] = [
-    ("magisk", _("Magisk"), _("Root management and Zygisk module support for this Android Instance.")),
-    ("libndk", _("libndk ARM Translation"), _("ARM/ARM64 binary translation layer for x86_64 hosts.")),
+    (
+        "magisk",
+        _("Magisk"),
+        _("Root management and Zygisk module support for this Android Instance."),
+    ),
+    (
+        "libndk",
+        _("libndk ARM Translation"),
+        _("ARM/ARM64 binary translation layer for x86_64 hosts."),
+    ),
     ("microg", _("MicroG"), _("Open-source re-implementation of Google Play Services.")),
     ("gapps", _("Google Apps (GApps)"), _("Google Play Store and core Google services overlay.")),
 ]
@@ -145,7 +153,9 @@ class ExtensionView(Adw.PreferencesPage):
             )
             mgr.on(
                 "operation-progress",
-                lambda ext_id, _rel, _stage, msg, _frac, m=mgr: self._on_op_progress(m, ext_id, msg),
+                lambda ext_id, _rel, _stage, msg, _frac, m=mgr: self._on_op_progress(
+                    m, ext_id, msg
+                ),
             )
             mgr.on(
                 "operation-completed",
@@ -219,16 +229,12 @@ class ExtensionView(Adw.PreferencesPage):
     def _on_op_completed(self, mgr: ExtensionManager, ext_id: str, kind: str) -> None:
         if mgr is self._active_manager:
             self._rebuild_extension_rows()
-        self._emit_toast(
-            _("Extension '{ext}' {kind} completed").format(ext=ext_id, kind=kind)
-        )
+        self._emit_toast(_("Extension '{ext}' {kind} completed").format(ext=ext_id, kind=kind))
 
     def _on_op_failed(self, mgr: ExtensionManager, ext_id: str, error: str) -> None:
         if mgr is self._active_manager:
             self._rebuild_extension_rows()
-        self._emit_toast(
-            _("Extension '{ext}' failed: {error}").format(ext=ext_id, error=error)
-        )
+        self._emit_toast(_("Extension '{ext}' failed: {error}").format(ext=ext_id, error=error))
 
     def _clear_ext_rows(self) -> None:
         for row in self._ext_rows:
@@ -367,9 +373,7 @@ class ExtensionView(Adw.PreferencesPage):
         self._emit_toast(_("Installing extension '{ext}'…").format(ext=extension_id))
         asyncio.create_task(self._run_install(mgr, extension_id, release_id))
 
-    async def _run_install(
-        self, mgr: ExtensionManager, extension_id: str, release_id: str
-    ) -> None:
+    async def _run_install(self, mgr: ExtensionManager, extension_id: str, release_id: str) -> None:
         try:
             await mgr.install_release(extension_id, release_id)
         except Exception as exc:

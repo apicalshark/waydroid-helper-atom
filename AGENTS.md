@@ -39,22 +39,44 @@ Key architectural decisions are recorded in [docs/adr/](./docs/adr/) (`0001`–`
 
 ## Verification & Build Commands
 
-Run tests before completing changes:
+Run tests, linting, type checks, and syntax checks before completing changes (matching `.github/workflows/ci.yml`):
 
 ```sh
+# Unit, integration, and static guard tests
 pytest tests/
 bash tests/test-fs-guard.sh
+
+# Python lint, formatting, and headless core type checks
+ruff check
+ruff format --check
+mypy app/waydroid_aio/core
+
+# Shell lint, syntax checks, and C launcher syntax check
+shellcheck docker/build-in-docker.sh packaging/make-aio-appimage.sh tests/test-fs-guard.sh runtime/AppRun runtime/waydroid-aio-bridge
+sh -n runtime/AppRun docker/build-in-docker.sh packaging/make-aio-appimage.sh
+bash -n runtime/waydroid-aio-bridge tests/test-fs-guard.sh
+gcc -Wall -Wextra -fsyntax-only packaging/fakeroot-wrap.c
+
+# Or run all configured pre-commit hooks locally
+pre-commit run --all-files
 ```
 
-Build the AppImage (Docker or Podman):
+Build the AppImage (Docker or Podman). Container builds run the headless `quick-sharun --simple-test` smoke test by default (using `xvfb-run -a` when `DISPLAY` is unset) and write SHA-256 checksums (`dist/<name>.AppImage.sha256` and `dist/SHA256SUMS`):
 
 ```sh
 # Fast incremental repack (overlays Python/data/patches/runtime onto cached base AppDir)
 FAST_COMPRESS=1 ./docker/build-in-docker.sh --fast
 
-# Release compression incremental build
+# Fast local iteration skipping the post-build AppImage smoke test
+SKIP_APPIMAGE_TEST=1 FAST_COMPRESS=1 ./docker/build-in-docker.sh --fast
+
+# Release compression incremental build (runs smoke test by default)
 ./docker/build-in-docker.sh
 
 # Rebuild base Docker image when changing Dockerfile.arch-builder, app/meson.build, or C subprojects
 REBUILD_IMAGE=1 ./docker/build-in-docker.sh
 ```
+
+### Cutting a Release
+
+`.github/workflows/release.yml` builds, smoke-tests, generates SHA-256 checksums and SLSA build provenance, and publishes a GitHub Release automatically when a version tag `vX.Y.Z` is pushed (the tag must match `version:` in `app/meson.build`).

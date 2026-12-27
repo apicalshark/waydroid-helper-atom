@@ -1,5 +1,4 @@
 import asyncio
-import math
 import time
 from enum import Enum
 from gettext import pgettext
@@ -8,13 +7,13 @@ from typing import TYPE_CHECKING, Any, cast
 from waydroid_aio.engine.widgets.base import control_art as art
 
 if TYPE_CHECKING:
-    from cairo import Context, Surface
     from gi.repository import Gtk
+
     from waydroid_aio.engine.pointer_lock import PlatformBase
     from waydroid_aio.engine.widgets.base.base_widget import EditableRegion
 
-from waydroid_aio.engine.android.input import (AMotionEventAction,
-                                                      AMotionEventButtons)
+from waydroid_aio.core.log import logger
+from waydroid_aio.engine.android.input import AMotionEventAction, AMotionEventButtons
 from waydroid_aio.engine.core import (
     ControllerRuntimeContext,
     Event,
@@ -30,7 +29,6 @@ from waydroid_aio.engine.widgets.config import (
     create_slider_config,
     create_switch_config,
 )
-from waydroid_aio.core.log import logger
 
 
 class FireDragState(Enum):
@@ -62,7 +60,7 @@ class Fire(BaseWidget):
         width: int = 50,
         height: int = 50,
         text: str = "",
-        default_keys: set[KeyCombination]|None = None,
+        default_keys: set[KeyCombination] | None = None,
         *,
         runtime_context: ControllerRuntimeContext,
     ):
@@ -74,9 +72,7 @@ class Fire(BaseWidget):
             50,
             pgettext("Controller Widgets", "Fire"),
             text,
-            set(
-                [KeyCombination([runtime_context.key_registry.get_by_name("Mouse_Left")])]
-            ),
+            set([KeyCombination([runtime_context.key_registry.get_by_name("Mouse_Left")])]),
             min_width=25,
             min_height=25,
             runtime_context=runtime_context,
@@ -105,7 +101,7 @@ class Fire(BaseWidget):
             self._on_control_disconnected,
             subscriber=self,
         )
-        
+
         self.setup_config()
 
     def _on_aim_triggered(self, event: Event[None]):
@@ -134,7 +130,7 @@ class Fire(BaseWidget):
                 AMotionEventButtons.PRIMARY,
                 0,
             )
-        
+
     def setup_config(self) -> None:
         """设置配置项"""
         # 添加鼠标按键选择配置
@@ -167,9 +163,7 @@ class Fire(BaseWidget):
             min_value=1,
             max_value=100,
             step=1,
-            description=pgettext(
-                "Controller Widgets", "Adjusts horizontal drag-shot movement"
-            ),
+            description=pgettext("Controller Widgets", "Adjusts horizontal drag-shot movement"),
             sensitive=False,
         )
         vertical_sensitivity_config = create_slider_config(
@@ -179,20 +173,16 @@ class Fire(BaseWidget):
             min_value=1,
             max_value=100,
             step=1,
-            description=pgettext(
-                "Controller Widgets", "Adjusts vertical drag-shot movement"
-            ),
+            description=pgettext("Controller Widgets", "Adjusts vertical drag-shot movement"),
             sensitive=False,
         )
-        
+
         self.add_config_item(mouse_button_config)
         self.add_config_item(drag_shot_config)
         self.add_config_item(horizontal_sensitivity_config)
         self.add_config_item(vertical_sensitivity_config)
         self.add_config_change_callback("mouse_button", self._on_mouse_button_changed)
-        self.add_config_change_callback(
-            "enable_drag_shot", self._on_enable_drag_shot_changed
-        )
+        self.add_config_change_callback("enable_drag_shot", self._on_enable_drag_shot_changed)
         self.add_config_change_callback(
             "drag_horizontal_sensitivity",
             self._on_drag_horizontal_sensitivity_changed,
@@ -203,7 +193,7 @@ class Fire(BaseWidget):
         self.config_manager.connect(
             "confirmed", lambda config_manager: self._update_drag_config_sensitivity()
         )
-        
+
     def _on_mouse_button_changed(self, key: str, value: str, restoring: bool) -> None:
         # Mapping ownership is injected with the widget runtime. The component
         # never reaches through its GTK root to discover application services.
@@ -219,9 +209,7 @@ class Fire(BaseWidget):
             key_mapping_manager.subscribe(self, left_mouse_key)
         self.queue_draw()
 
-    def _on_enable_drag_shot_changed(
-        self, key: str, value: bool, restoring: bool
-    ) -> None:
+    def _on_enable_drag_shot_changed(self, key: str, value: bool, restoring: bool) -> None:
         self._drag_shot_enabled = bool(value)
         self._update_drag_config_sensitivity()
 
@@ -253,14 +241,23 @@ class Fire(BaseWidget):
         config_manager.set_sensitive("drag_horizontal_sensitivity", enabled)
         config_manager.set_sensitive("drag_vertical_sensitivity", enabled)
 
-
     def draw_text_content(self, cr, width, height):
-        art.mouse(cr, width / 2, height / 2, min(width, height) * .24,
-                  self.get_config_value("mouse_button") == "right")
+        art.mouse(
+            cr,
+            width / 2,
+            height / 2,
+            min(width, height) * 0.24,
+            self.get_config_value("mouse_button") == "right",
+        )
 
     def draw_mapping_mode_content(self, cr, width, height):
-        art.mouse(cr, width / 2, height / 2, min(width, height) * .27,
-                  self.get_config_value("mouse_button") == "right")
+        art.mouse(
+            cr,
+            width / 2,
+            height / 2,
+            min(width, height) * 0.27,
+            self.get_config_value("mouse_button") == "right",
+        )
 
     async def _get_drag_state(self) -> FireDragState:
         async with self._drag_state_lock:
@@ -293,9 +290,7 @@ class Fire(BaseWidget):
         self._release_requested = False
         self._drag_task = asyncio.create_task(self._activate_drag_shot())
 
-    async def _wait_for_aim_handoff(
-        self, event_type: EventType
-    ) -> dict[str, Any] | None:
+    async def _wait_for_aim_handoff(self, event_type: EventType) -> dict[str, Any] | None:
         loop = asyncio.get_running_loop()
         future: asyncio.Future[bool] = loop.create_future()
         payload: dict[str, Any] = {
@@ -484,9 +479,7 @@ class Fire(BaseWidget):
         ):
             self._last_sent_drag_px = (px, py)
 
-    def _clamp_to_surface(
-        self, x: float, y: float, w: int, h: int
-    ) -> tuple[float, float]:
+    def _clamp_to_surface(self, x: float, y: float, w: int, h: int) -> tuple[float, float]:
         # Drag shot has no widget/radius limit; this clamp only keeps the
         # serialized touch coordinates inside the valid Android surface.
         if w > 0:
@@ -861,9 +854,7 @@ class Fire(BaseWidget):
                 "name": "按键映射",
                 "bounds": (0, 0, self.width, self.height),
                 "get_keys": lambda: self.final_keys.copy(),
-                "set_keys": lambda keys: setattr(
-                    self, "final_keys", set(keys) if keys else set()
-                ),
+                "set_keys": lambda keys: setattr(self, "final_keys", set(keys) if keys else set()),
             }
         ]
 

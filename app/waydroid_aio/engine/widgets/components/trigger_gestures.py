@@ -13,7 +13,9 @@ from waydroid_aio.engine.widgets.config import create_slider_config
 
 class TriggerSlider(TriggerPath):
     WIDGET_NAME = _("Trigger slider")
-    WIDGET_DESCRIPTION = _("Squeeze or release a trigger to drag in either direction along the drawn path.")
+    WIDGET_DESCRIPTION = _(
+        "Squeeze or release a trigger to drag in either direction along the drawn path."
+    )
     PLACEMENT_HINT = _("Draw the slider path, then squeeze the trigger to bind it")
 
     def __init__(self, *args, **kwargs):
@@ -30,12 +32,14 @@ class TriggerSlider(TriggerPath):
         if not self.contacts:
             if fraction == 0:
                 return
-            self.points = [(self.x + px * self.width, self.y + py * self.height)
-                           for px, py in self.placed_points()]
+            self.points = [
+                (self.x + px * self.width, self.y + py * self.height)
+                for px, py in self.placed_points()
+            ]
             if not self.touch(0, Motion.DOWN, *self.points[0]):
                 return
             self.lengths = [0.0]
-            for start, end in zip(self.points, self.points[1:]):
+            for start, end in zip(self.points, self.points[1:], strict=False):
                 self.lengths.append(self.lengths[-1] + dist(start, end))
             self.previous = 0.0
 
@@ -44,10 +48,15 @@ class TriggerSlider(TriggerPath):
         # slow, precise moves independent of the size of the recorded path.
         offset = fraction * self.lengths[-1]
         if offset >= self.previous:
-            crossed = range(bisect_right(self.lengths, self.previous), bisect_left(self.lengths, offset))
+            crossed = range(
+                bisect_right(self.lengths, self.previous), bisect_left(self.lengths, offset)
+            )
         else:
-            crossed = range(bisect_left(self.lengths, self.previous) - 1,
-                            bisect_right(self.lengths, offset) - 1, -1)
+            crossed = range(
+                bisect_left(self.lengths, self.previous) - 1,
+                bisect_right(self.lengths, offset) - 1,
+                -1,
+            )
         for index in crossed:
             self._move(self.points[index])
         index = min(len(self.points) - 2, bisect_right(self.lengths, offset) - 1)
@@ -65,15 +74,23 @@ class DualStageTrigger(TriggerPath):
     ENDPOINTS_ONLY = True
     DEFAULT_TRIGGER = "Pad_LT"
     WIDGET_NAME = _("Dual-stage trigger")
-    WIDGET_DESCRIPTION = _("Hold the first point on a soft pull and add the second point on a full pull.")
-    PLACEMENT_HINT = _("Drag from the soft-pull target to the full-pull target, then squeeze the trigger")
+    WIDGET_DESCRIPTION = _(
+        "Hold the first point on a soft pull and add the second point on a full pull."
+    )
+    PLACEMENT_HINT = _(
+        "Drag from the soft-pull target to the full-pull target, then squeeze the trigger"
+    )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.add_config_item(TriggerThresholds("thresholds", _("Trigger thresholds"), value=[25, 85]))
+        self.add_config_item(
+            TriggerThresholds("thresholds", _("Trigger thresholds"), value=[25, 85])
+        )
 
     def set_recorded_path(self, points, duration, canvas_width, canvas_height):
-        return super().set_recorded_path([points[0], points[-1]], duration, canvas_width, canvas_height)
+        return super().set_recorded_path(
+            [points[0], points[-1]], duration, canvas_width, canvas_height
+        )
 
     def draw_widget_content(self, cr, width, height):
         super().draw_widget_content(cr, width, height)
@@ -94,5 +111,7 @@ class DualStageTrigger(TriggerPath):
         for finger, threshold in enumerate(thresholds):
             if finger not in self.contacts and percent >= threshold:
                 px, py = self.placed_points()[finger]
-                if not self.touch(finger, Motion.DOWN, self.x + px * self.width, self.y + py * self.height):
+                if not self.touch(
+                    finger, Motion.DOWN, self.x + px * self.width, self.y + py * self.height
+                ):
                     break

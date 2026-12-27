@@ -5,8 +5,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from waydroid_aio.engine.core.runtime import WidgetKeyMappingService
 from waydroid_aio.core.log import logger
+from waydroid_aio.engine.core.runtime import WidgetKeyMappingService
 
 if TYPE_CHECKING:
     from waydroid_aio.engine.core.key_system import KeyCombination
@@ -62,8 +62,7 @@ class EditableKeyMappingRegistrar:
                 if success:
                     reentrant = key_mapping_manager.get_target_reentrant(self._widget)
                     logger.debug(
-                        "Successfully register key mapping: %s -> %s "
-                        "(reentrant=%s)",
+                        "Successfully register key mapping: %s -> %s (reentrant=%s)",
                         key_combination,
                         type(self._widget).__name__,
                         reentrant,
@@ -113,8 +112,7 @@ class EditableKeyMappingRegistrar:
                 if success:
                     reentrant = key_mapping_manager.get_target_reentrant(self._widget)
                     logger.debug(
-                        "Successfully register region key mapping: %s -> %s[%s] "
-                        "(reentrant=%s)",
+                        "Successfully register region key mapping: %s -> %s[%s] (reentrant=%s)",
                         key_combination,
                         type(self._widget).__name__,
                         region["id"],
