@@ -28,6 +28,8 @@ from waydroid_aio.core.eco_mode import apply_fps_limit
 from waydroid_aio.core.log import logger
 from waydroid_aio.engine.emulator_display import DisplayMode
 from waydroid_aio.engine.emulator_preferences import add_switch
+from waydroid_aio.ui.a11y import set_accessible_label
+from waydroid_aio.ui.dialogs import present_toast
 
 _LIMIT_DEBOUNCE_MS = 300
 
@@ -46,6 +48,7 @@ class _InstanceDisplayPage(Adw.Bin):
         on_mode_saved: Callable[[DisplayMode], None] | None = None,
         on_instance_updated: Callable[[object], None] | None = None,
         register_flush: Callable[[Callable[[], None]], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__()
         self._instance_cfg = instance_cfg
@@ -54,6 +57,7 @@ class _InstanceDisplayPage(Adw.Bin):
         self._is_running = is_running
         self._on_mode_saved = on_mode_saved
         self._on_instance_updated = on_instance_updated
+        self._on_error = on_error
         self._updating = False
         self._dirty = False
         self._debounce_id = 0
@@ -219,6 +223,8 @@ class _InstanceDisplayPage(Adw.Bin):
             self._update_banner()
         except Exception as exc:
             logger.warning("Could not save display settings: %s", exc)
+            if callable(self._on_error):
+                self._on_error(_("Could not save display settings: {err}").format(err=exc))
 
 
 def performance_page(
@@ -229,6 +235,7 @@ def performance_page(
     bridge=None,
     is_running: bool = True,
     get_serial: Callable[[], str | None] | None = None,
+    is_eco_active: bool | Callable[[], bool] = False,
     on_clipboard_sync_changed=None,
     on_instance_updated: Callable[[object], None] | None = None,
     register_flush: Callable[[Callable[[], None]], None] | None = None,
@@ -379,7 +386,7 @@ def performance_page(
 
         eco_cpu_row = Adw.SpinRow.new_with_range(5, 100, 5)
         eco_cpu_row.set_title(_("Eco Mode CPU Quota (%)"))
-        eco_cpu_row.set_subtitle(_("cgroup v2 CPU ceiling applied while Eco Mode is active"))
+        eco_cpu_row.set_subtitle(_("Maximum CPU share allowed while Eco Mode is active"))
         eco_cpu_row.set_value(int(getattr(instance_cfg, "eco_cpu_quota", 25)))
 
         state: dict[str, object] = {
@@ -396,11 +403,14 @@ def performance_page(
 
         async def _apply_bridge_limits(cpu_val: int | None, ram_val: int | None) -> None:
             try:
+                eco = bool(is_eco_active()) if callable(is_eco_active) else bool(is_eco_active)
                 await bridge.apply_limits(
                     instance_cfg.slot,
                     cpu_cores=cpu_val,
                     ram_mb=ram_val,
+                    eco=eco,
                 )
+                status_banner.set_revealed(False)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -413,7 +423,7 @@ def performance_page(
         async def _apply_fps(fps_val: int | None) -> None:
             serial = get_serial() if callable(get_serial) else None
             ok, msg = await apply_fps_limit(serial, fps_val)
-            if not ok and fps_val:
+            if not ok:
                 status_banner.set_title(msg)
                 status_banner.set_revealed(True)
             else:
@@ -514,18 +524,25 @@ def performance_page(
 
 def device_profile_page(
     *,
+    parent: Gtk.Window | None = None,
     instance_cfg=None,
     store=None,
     restart=None,
     is_running: bool = True,
     on_instance_updated: Callable[[object], None] | None = None,
 ) -> Gtk.Widget:
+    profile_saved_msg = (
+        _("Restart this Android Instance to apply the new device profile.")
+        if is_running
+        else _("Device profile saved — it will apply the next time this instance starts.")
+    )
+    identity_regen_msg = (
+        _("Device identity regenerated — restart this Android Instance to apply.")
+        if is_running
+        else _("Device identity regenerated — it will apply the next time this instance starts.")
+    )
     banner = Adw.Banner(
-        title=(
-            _("Restart this Android Instance to apply the new device profile.")
-            if is_running
-            else _("Device profile saved — it will apply the next time this instance starts.")
-        ),
+        title=profile_saved_msg,
         button_label=_("Restart Now") if (is_running and callable(restart)) else "",
         revealed=False,
     )
@@ -603,6 +620,7 @@ def device_profile_page(
                 error_banner.set_revealed(True)
                 return
         error_banner.set_revealed(False)
+        banner.set_title(profile_saved_msg)
         banner.set_revealed(True)
 
     apply_btn.connect("clicked", _on_apply)
@@ -616,7 +634,7 @@ def device_profile_page(
     )
     regen_btn = Gtk.Button(label=_("Regenerate Identity"), valign=Gtk.Align.CENTER)
 
-    def _on_regenerate(_btn) -> None:
+    def _do_regenerate() -> None:
         if instance_cfg is None or store is None:
             return
         cfg_path: Path = instance_cfg.instance_dir(store.aio_home) / "waydroid.cfg"
@@ -628,7 +646,26 @@ def device_profile_page(
             error_banner.set_revealed(True)
             return
         error_banner.set_revealed(False)
+        banner.set_title(identity_regen_msg)
         banner.set_revealed(True)
+
+    def _on_regenerate(_btn) -> None:
+        if instance_cfg is None or store is None:
+            return
+        alert = Adw.AlertDialog(
+            heading=_("Regenerate Device Identity?"),
+            body=_(
+                "This generates a new Android serial number and device ID for this Android Instance. "
+                "Apps tied to the current device identity may require signing in again."
+            ),
+        )
+        alert.add_response("cancel", _("Cancel"))
+        alert.add_response("regenerate", _("Regenerate Identity"))
+        alert.set_response_appearance("regenerate", Adw.ResponseAppearance.DESTRUCTIVE)
+        alert.set_default_response("cancel")
+        alert.set_close_response("cancel")
+        alert.connect("response", lambda _d, r: _do_regenerate() if r == "regenerate" else None)
+        alert.present(parent or toolbar.get_root())
 
     regen_btn.connect("clicked", _on_regenerate)
     regen_row.add_suffix(regen_btn)
@@ -646,6 +683,7 @@ def storage_captures_page(
     is_running: bool = False,
     on_instance_updated: Callable[[object], None] | None = None,
     register_flush: Callable[[Callable[[], None]], None] | None = None,
+    on_error: Callable[[str], None] | None = None,
 ) -> Gtk.Widget:
     page = Adw.PreferencesPage()
     group = Adw.PreferencesGroup(
@@ -667,6 +705,7 @@ def storage_captures_page(
         tooltip_text=_("Browse Capture Folder"),
         valign=Gtk.Align.CENTER,
     )
+    set_accessible_label(browse_cap, _("Browse Capture Folder"))
     browse_cap.add_css_class("flat")
 
     img_row = Adw.EntryRow(title=_("Custom Base Images Folder (blank = Base Image Pool)"))
@@ -690,6 +729,8 @@ def storage_captures_page(
                 on_instance_updated(updated)
         except Exception as exc:
             logger.warning("Could not save storage settings: %s", exc)
+            if callable(on_error):
+                on_error(_("Could not save storage settings: {err}").format(err=exc))
 
     def _on_storage_timeout() -> bool:
         storage_state["timer_id"] = 0
@@ -737,6 +778,7 @@ def storage_captures_page(
         tooltip_text=_("Browse Base Images Folder"),
         valign=Gtk.Align.CENTER,
     )
+    set_accessible_label(browse_img, _("Browse Base Images Folder"))
     browse_img.add_css_class("flat")
     browse_img.connect("clicked", lambda *_: _pick_folder(_("Select Base Images Folder"), img_row))
     img_row.add_suffix(browse_img)
@@ -810,6 +852,8 @@ def storage_captures_page(
                     on_instance_updated(instance_cfg)
             except Exception as exc:
                 logger.warning("Atomic reset failed for %s: %s", instance_cfg.id, exc)
+                if callable(on_error):
+                    on_error(_("Could not reset instance data: {err}").format(err=exc))
             finally:
                 reset_btn.set_sensitive(not is_running)
 
@@ -840,6 +884,7 @@ class DeviceSettingsDialog(Adw.Dialog):
         bridge=None,
         is_running: bool = True,
         get_serial: Callable[[], str | None] | None = None,
+        is_eco_active: bool | Callable[[], bool] = False,
         on_display_mode_saved=None,
         on_clipboard_sync_changed=None,
         on_instance_updated: Callable[[Any], None] | None = None,
@@ -859,6 +904,7 @@ class DeviceSettingsDialog(Adw.Dialog):
         self.restart = restart
         self._flush_callbacks: list[Callable[[], None]] = []
         self._handler = None
+        self.toast_overlay = Adw.ToastOverlay()
         self.connect("closed", self._on_closed)
 
         self.display: _InstanceDisplayPage | None = None
@@ -873,6 +919,7 @@ class DeviceSettingsDialog(Adw.Dialog):
                 on_mode_saved=on_display_mode_saved,
                 on_instance_updated=on_instance_updated,
                 register_flush=self._flush_callbacks.append,
+                on_error=self._notify_error,
             )
             display_widget: Gtk.Widget = self.display
         else:
@@ -885,11 +932,13 @@ class DeviceSettingsDialog(Adw.Dialog):
             bridge=bridge,
             is_running=is_running,
             get_serial=get_serial,
+            is_eco_active=is_eco_active,
             on_clipboard_sync_changed=on_clipboard_sync_changed,
             on_instance_updated=on_instance_updated,
             register_flush=self._flush_callbacks.append,
         )
         profile_widget = device_profile_page(
+            parent=parent,
             instance_cfg=instance_cfg,
             store=store,
             restart=self._restart,
@@ -903,6 +952,7 @@ class DeviceSettingsDialog(Adw.Dialog):
             is_running=is_running,
             on_instance_updated=on_instance_updated,
             register_flush=self._flush_callbacks.append,
+            on_error=self._notify_error,
         )
 
         theme = Gtk.IconTheme.get_for_display(parent.get_display())
@@ -940,14 +990,18 @@ class DeviceSettingsDialog(Adw.Dialog):
             page.set_icon_name(symbolic if theme.has_icon(symbolic) else fallback)
 
         if hasattr(Adw, "ViewSwitcherSidebar"):
-            self.set_child(self._build_split_view())
+            self.toast_overlay.set_child(self._build_split_view())
         else:
             toolbar = Adw.ToolbarView()
             header = Adw.HeaderBar()
             header.set_title_widget(Adw.ViewSwitcher(stack=self.stack))
             toolbar.add_top_bar(header)
             toolbar.set_content(self.stack)
-            self.set_child(toolbar)
+            self.toast_overlay.set_child(toolbar)
+        self.set_child(self.toast_overlay)
+
+    def _notify_error(self, message: str) -> None:
+        present_toast(self.toast_overlay, message, assertive=True)
 
     def _build_split_view(self) -> Adw.NavigationSplitView:
         def pane(widget: Gtk.Widget, title: str) -> Adw.NavigationPage:

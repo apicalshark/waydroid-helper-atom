@@ -98,3 +98,68 @@ def test_perf_metrics_and_fps_tracker_reset_clears_deltas() -> None:
     collector.reset()
     assert collector._last_usage_usec is None
     assert collector._last_ts is None
+
+
+def test_is_reserved_shortcut_normalizes_modifiers_and_order() -> None:
+    assert is_reserved_shortcut("Control_L+r") is not None
+    assert is_reserved_shortcut("r+Control_R") is not None
+    assert is_reserved_shortcut("Shift_R+Control_L+s") is not None
+    assert is_reserved_shortcut("Alt_L+Control_L+h") is not None
+    assert is_reserved_shortcut("Shift_L+F1") is not None
+    assert is_reserved_shortcut("Control_L+x") is None
+
+
+def test_macro_split_script_sections_ignores_comments_and_is_case_insensitive() -> None:
+    import ast
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    src = (
+        repo / "app" / "waydroid_aio" / "engine" / "widgets" / "components" / "macro.py"
+    ).read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    # Extract and execute split_script_sections directly without importing GTK/gi
+    cls_node = next(
+        n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "CommandParser"
+    )
+    fn_node = next(
+        n
+        for n in cls_node.body
+        if isinstance(n, ast.FunctionDef) and n.name == "split_script_sections"
+    )
+    ns: dict[str, object] = {}
+    mod = ast.Module(
+        body=[
+            ast.ClassDef(name="_Parser", bases=[], keywords=[], body=[fn_node], decorator_list=[])
+        ],
+        type_ignores=[],
+    )
+    ast.fix_missing_locations(mod)
+    exec(compile(mod, "<macro>", "exec"), ns)
+    parser_cls = ns["_Parser"]
+
+    script = "\n".join(
+        [
+            "# release_actions in a comment must not split",
+            "click 100,200",
+            "  RELEASE_ACTIONS  ",
+            "click 300,400",
+        ]
+    )
+    press, release = parser_cls.split_script_sections(script)  # type: ignore[attr-defined]
+    assert any("click 100,200" in line for line in press)
+    assert not any("click 300,400" in line for line in press)
+    assert release == ["click 300,400"]
+    assert "CommandParser.split_script_sections(" in src
+
+
+def test_shortcuts_registry_includes_boss_key_and_edit_mode_chord() -> None:
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    src = (repo / "app" / "waydroid_aio" / "ui" / "shortcuts.py").read_text(encoding="utf-8")
+    assert '"manager.boss-key"' in src
+    assert '"<Control><Alt>h"' in src
+    assert '"<Shift>F1"' in src
+    assert "allow_in_edit_mode" in src
+    assert "allow_in_ime" in src

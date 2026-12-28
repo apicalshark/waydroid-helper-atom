@@ -226,6 +226,10 @@ class TransferCoordinator:
         prev = self._tasks.get(task_id)
         if prev is None or prev.status not in ("failed", "cancelled") or not prev.retryable:
             return None
+        self._tasks.pop(task_id, None)
+        self._asyncio_tasks.pop(task_id, None)
+        if task_id in self._order:
+            self._order.remove(task_id)
         if prev.kind == "push":
             return self.enqueue_push(Path(prev.source), prev.destination)
         if prev.kind == "pull":
@@ -234,4 +238,5 @@ class TransferCoordinator:
             return self.enqueue_pull(prev.source, local_dir)
         if prev.kind == "install_pkg":
             return self.enqueue_install(Path(prev.source))
+        self._emit("changed")
         return None

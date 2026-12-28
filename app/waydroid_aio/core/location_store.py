@@ -9,6 +9,7 @@ import time
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
+from enum import Enum
 from pathlib import Path
 
 from .atomic_fs import atomic_write_json, backup_corrupt_file, locked_update
@@ -214,6 +215,26 @@ def parse_gpx_kml(path: Path) -> list[RouteWaypoint]:
     return points
 
 
+class RoutePlaybackStatus(str, Enum):
+    """Typed playback status for GPX/KML route playback."""
+
+    IDLE = "idle"
+    PLAYING = "playing"
+    STOPPED = "stopped"
+    ERROR = "error"
+
+
+@dataclass(frozen=True)
+class RoutePlaybackState:
+    """Snapshot of route playback state emitted on state transitions."""
+
+    status: RoutePlaybackStatus
+    current_index: int = 0
+    total: int = 0
+    place: StoredPlace | None = None
+    error: str | None = None
+
+
 class RoutePlaybackController:
     """Async GPX/KML route playback with configurable speed (m/s), deadline scheduling, and loop."""
 
@@ -224,26 +245,44 @@ class RoutePlaybackController:
         on_progress: Callable[[int, int, bool], None] | None = None,
         on_error: Callable[[Exception], None] | None = None,
         on_session_start: Callable[[], Awaitable[None]] | None = None,
+        on_state_changed: Callable[[RoutePlaybackState], None] | None = None,
     ) -> None:
         self._on_point = on_point
         self._on_progress = on_progress
         self._on_error = on_error
         self._on_session_start = on_session_start
+        self._on_state_changed = on_state_changed
         self._task: asyncio.Task[None] | None = None
         self.waypoints: list[RouteWaypoint] = []
         self.route_name: str = ""
         self.current_index: int = 0
         self.speed_mps: float = 5.0
         self.loop: bool = False
+        self.state: RoutePlaybackState = RoutePlaybackState(RoutePlaybackStatus.IDLE, 0, 0)
 
     @property
     def is_playing(self) -> bool:
         return self._task is not None and not self._task.done()
 
+    def _emit_state(self, state: RoutePlaybackState) -> None:
+        self.state = state
+        if callable(self._on_state_changed):
+            self._on_state_changed(state)
+
+    def _cancel_task_silent(self) -> None:
+        old_task = self._task
+        self._task = None
+        if old_task is not None and not old_task.done():
+            old_task.cancel()
+
     def load_file(self, path: Path) -> list[RouteWaypoint]:
-        self.waypoints = parse_gpx_kml(path)
+        pts = parse_gpx_kml(path)
+        if self.is_playing:
+            self.stop()
+        self.waypoints = pts
         self.route_name = path.name
         self.current_index = 0
+        self._emit_state(RoutePlaybackState(RoutePlaybackStatus.IDLE, 0, len(self.waypoints)))
         return self.waypoints
 
     def start(self, *, speed_mps: float | None = None, loop: bool | None = None) -> None:
@@ -253,28 +292,35 @@ class RoutePlaybackController:
             self.speed_mps = max(0.5, float(speed_mps))
         if loop is not None:
             self.loop = bool(loop)
-        self.stop()
+        self._cancel_task_silent()
+        self.current_index = 0
+        self._emit_state(RoutePlaybackState(RoutePlaybackStatus.PLAYING, 0, len(self.waypoints)))
         self._task = asyncio.create_task(self._run())
 
     def stop(self) -> None:
-        if self._task is not None and not self._task.done():
-            self._task.cancel()
-        self._task = None
+        self._cancel_task_silent()
         self.current_index = 0
+        self._emit_state(RoutePlaybackState(RoutePlaybackStatus.STOPPED, 0, len(self.waypoints)))
         if callable(self._on_progress):
             self._on_progress(0, len(self.waypoints), False)
 
     async def _run(self) -> None:
+        my_task = asyncio.current_task()
         total = len(self.waypoints)
+        errored = False
         try:
             if callable(self._on_session_start):
                 await self._on_session_start()
             while True:
                 next_deadline = time.monotonic()
                 for idx, wp in enumerate(self.waypoints):
+                    if asyncio.current_task() is not self._task:
+                        return
                     wait = next_deadline - time.monotonic()
                     if wait > 0:
                         await asyncio.sleep(wait)
+                    if asyncio.current_task() is not self._task:
+                        return
                     step_anchor = time.monotonic()
                     next_wp = self.waypoints[idx + 1] if idx + 1 < total else wp
                     bearing = (
@@ -293,7 +339,17 @@ class RoutePlaybackController:
                         bearing=bearing,
                     )
                     await self._on_point(place)
+                    if asyncio.current_task() is not self._task:
+                        return
                     self.current_index = idx + 1
+                    self._emit_state(
+                        RoutePlaybackState(
+                            RoutePlaybackStatus.PLAYING,
+                            idx + 1,
+                            total,
+                            place=place,
+                        )
+                    )
                     if callable(self._on_progress):
                         self._on_progress(idx + 1, total, True)
                     if idx + 1 < total:
@@ -308,10 +364,23 @@ class RoutePlaybackController:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            if callable(self._on_error):
-                self._on_error(exc)
+            if self._task is my_task:
+                errored = True
+                self._emit_state(
+                    RoutePlaybackState(
+                        RoutePlaybackStatus.ERROR,
+                        self.current_index,
+                        total,
+                        error=str(exc),
+                    )
+                )
+                if callable(self._on_error):
+                    self._on_error(exc)
         finally:
-            self._task = None
-            self.current_index = 0
-            if callable(self._on_progress):
-                self._on_progress(0, total, False)
+            if self._task is my_task:
+                self._task = None
+                self.current_index = 0
+                if not errored:
+                    self._emit_state(RoutePlaybackState(RoutePlaybackStatus.IDLE, 0, total))
+                    if callable(self._on_progress):
+                        self._on_progress(0, total, False)

@@ -126,6 +126,12 @@ def _copy_tree_reflink(
             on_progress(counters[0], counters[1])
 
     stack: list[tuple[Path, Path]] = [(src_root, dst_root)]
+    dir_modes: list[tuple[Path, int]] = []
+    try:
+        root_mode = stat.S_IMODE(os.lstat(src_root).st_mode)
+        dir_modes.append((dst_root, root_mode))
+    except OSError:
+        pass
     while stack:
         _check_cancelled(cancel_event, "Clone")
         cur_src, cur_dst = stack.pop()
@@ -144,7 +150,9 @@ def _copy_tree_reflink(
                 elif entry.is_dir(follow_symlinks=False):
                     dst_p.mkdir(parents=True, exist_ok=True)
                     try:
-                        os.chmod(dst_p, stat.S_IMODE(entry.stat(follow_symlinks=False).st_mode))
+                        dir_modes.append(
+                            (dst_p, stat.S_IMODE(entry.stat(follow_symlinks=False).st_mode))
+                        )
                     except OSError:
                         pass
                     stack.append((src_p, dst_p))
@@ -158,7 +166,39 @@ def _copy_tree_reflink(
                     counters[0] += 1
                     counters[1] += copied
                     _emit_throttled()
+    for dst_dir_p, mode in reversed(dir_modes):
+        try:
+            os.chmod(dst_dir_p, mode)
+        except OSError:
+            pass
     _emit_throttled(force=True)
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove a directory tree even when subdirectories or files are read-only."""
+
+    def _onexc(func: Callable[[str], object], p: str, _exc: BaseException) -> None:
+        try:
+            parent = os.path.dirname(p)
+            if parent:
+                os.chmod(parent, stat.S_IMODE(os.lstat(parent).st_mode) | stat.S_IRWXU)
+        except OSError:
+            pass
+        try:
+            st_p = os.lstat(p)
+            if not stat.S_ISLNK(st_p.st_mode):
+                os.chmod(p, stat.S_IMODE(st_p.st_mode) | stat.S_IRWXU)
+        except OSError:
+            pass
+        try:
+            func(p)
+        except OSError:
+            pass
+
+    try:
+        shutil.rmtree(path, onexc=_onexc)
+    except OSError:
+        pass
 
 
 def _validate_dimensions(width: int, height: int, dpi: int) -> None:
@@ -612,9 +652,9 @@ class InstanceStore:
                 with self._rlock:
                     self._instances.pop(committed_id, None)
             if staging is not None and staging.exists():
-                shutil.rmtree(staging, ignore_errors=True)
+                _rmtree_force(staging)
             if committed_dir is not None and committed_dir.exists():
-                shutil.rmtree(committed_dir, ignore_errors=True)
+                _rmtree_force(committed_dir)
             raise
 
     def update_instance(

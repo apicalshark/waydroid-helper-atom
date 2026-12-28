@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from gettext import gettext as _
-from pathlib import Path
 
 import gi
 
@@ -14,6 +13,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, GLib, Gtk
 
+from waydroid_aio.core.diagnostics_service import detect_binder_support
 from waydroid_aio.core.display_presets import DISPLAY_PRESETS
 from waydroid_aio.core.extensions.manager import probe_bwrap_binary_async
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
@@ -21,15 +21,9 @@ from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
 
 def _detect_binder_status() -> tuple[bool, str]:
     """Check kernel binder availability consistently with DiagnosticsService."""
-    for dev in ("/dev/binderfs", "/dev/binder", "/dev/anbox-binder", "/dev/vndbinder"):
-        if Path(dev).exists():
-            return True, _("Detected ({path})").format(path=dev)
-    try:
-        fs_text = Path("/proc/filesystems").read_text(encoding="utf-8")
-        if "binder" in fs_text:
-            return True, _("Detected (binderfs filesystem registered)")
-    except OSError:
-        pass
+    detected, detail = detect_binder_support()
+    if detected:
+        return True, detail
     return False, _("Not detected — load binder_linux before starting Android Instances.")
 
 

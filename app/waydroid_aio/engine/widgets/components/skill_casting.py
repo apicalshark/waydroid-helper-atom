@@ -1029,7 +1029,7 @@ class SkillCasting(BaseWidget):
         return [
             {
                 "id": "default",
-                "name": "按键映射",
+                "name": pgettext("Controller Widgets", "Key Mapping"),
                 "bounds": (0, 0, self.width, self.height),
                 "get_keys": lambda: self.final_keys.copy(),
                 "set_keys": lambda keys: setattr(self, "final_keys", set(keys) if keys else set()),

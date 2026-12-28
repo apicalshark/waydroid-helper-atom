@@ -16,10 +16,15 @@ from gi.repository import Adw, GLib, Gtk
 
 from waydroid_aio.core.bridge_client import BridgeClient
 from waydroid_aio.core.extensions.manager import ExtensionManager, probe_bwrap_binary_async
-from waydroid_aio.core.extensions.models import Extension, ExtensionManagerState
+from waydroid_aio.core.extensions.models import (
+    Extension,
+    ExtensionCancelledError,
+    ExtensionManagerState,
+)
 from waydroid_aio.core.instance_service import InstanceService
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
 from waydroid_aio.core.log import logger
+from waydroid_aio.ui.a11y import set_accessible_label
 
 FEATURED_EXTENSION_IDS: tuple[str, ...] = ("magisk", "libndk", "microg", "gapps")
 
@@ -115,6 +120,7 @@ class ExtensionView(Adw.PreferencesPage):
             tooltip_text=_("Clear Extension Download Cache"),
             valign=Gtk.Align.CENTER,
         )
+        set_accessible_label(self.clear_cache_btn, _("Clear Extension Download Cache"))
         self.clear_cache_btn.add_css_class("flat")
         self.clear_cache_btn.connect("clicked", self._on_clear_cache_clicked)
         self.catalog_row.add_suffix(self.clear_cache_btn)
@@ -124,6 +130,7 @@ class ExtensionView(Adw.PreferencesPage):
             tooltip_text=_("Refresh Extension Catalog"),
             valign=Gtk.Align.CENTER,
         )
+        set_accessible_label(self.refresh_btn, _("Refresh Extension Catalog"))
         self.refresh_btn.add_css_class("flat")
         self.refresh_btn.connect("clicked", self._on_refresh_clicked)
         self.catalog_row.add_suffix(self.refresh_btn)
@@ -220,6 +227,7 @@ class ExtensionView(Adw.PreferencesPage):
             ).format(detail=self._bwrap_error or _("not found"))
             self.bwrap_banner.set_title(msg)
             self.bwrap_banner.set_revealed(True)
+        self._schedule_rebuild()
         return self._bwrap_available
 
     def _on_recheck_bwrap(self, _banner: Adw.Banner) -> None:
@@ -337,6 +345,8 @@ class ExtensionView(Adw.PreferencesPage):
     def _set_row_buttons_sensitive(self, sensitive: bool) -> None:
         for btn in self._row_action_buttons:
             if getattr(btn, "_ext_always_disabled", False):
+                btn.set_sensitive(False)
+            elif getattr(btn, "_ext_requires_bwrap", False) and not self._bwrap_available:
                 btn.set_sensitive(False)
             else:
                 btn.set_sensitive(sensitive)
@@ -459,6 +469,10 @@ class ExtensionView(Adw.PreferencesPage):
                 lambda ext_id, _rel, kind, notices, m=mgr: self._on_op_completed(
                     m, ext_id, kind, notices
                 ),
+            )
+            mgr.on(
+                "operation-cancelled",
+                lambda ext_id, _rel, msg, m=mgr: self._on_op_cancelled(m, ext_id, msg),
             )
             mgr.on(
                 "operation-failed",
@@ -600,6 +614,23 @@ class ExtensionView(Adw.PreferencesPage):
                 dialog.set_default_response("ok")
                 dialog.set_close_response("ok")
                 dialog.present(self._present_parent())
+
+    def _on_op_cancelled(self, mgr: ExtensionManager, ext_id: str, _message: str) -> None:
+        ext_name = self._display_name(mgr, ext_id)
+        snap = self._snapshot_for(mgr.instance_cfg.id)
+        snap.visible = True
+        snap.progress_text = _("Cancelled")
+        snap.status = _("Extension '{ext}' cancelled.").format(ext=ext_name)
+        snap.expanded = False
+        if mgr is self._active_manager:
+            self.op_cancel_btn.set_visible(False)
+            self.progress_group.set_visible(True)
+            self.op_progress.set_text(snap.progress_text)
+            self.op_status_label.set_label(snap.status)
+            self.op_log_expander.set_expanded(False)
+            self._set_row_buttons_sensitive(True)
+            self._schedule_rebuild()
+        self._emit_toast(_("Extension '{ext}' cancelled").format(ext=ext_name))
 
     def _on_op_failed(self, mgr: ExtensionManager, ext_id: str, error: str) -> None:
         ext_name = self._display_name(mgr, ext_id)
@@ -778,7 +809,15 @@ class ExtensionView(Adw.PreferencesPage):
 
         if installed:
             if update_rel is not None:
-                upd_btn = Gtk.Button(label=_("Update"), sensitive=not busy)
+                upd_btn = Gtk.Button(
+                    label=_("Update"),
+                    sensitive=(not busy and self._bwrap_available),
+                )
+                upd_btn._ext_requires_bwrap = True  # type: ignore[attr-defined]
+                if not self._bwrap_available:
+                    upd_btn.set_tooltip_text(
+                        _("Bubblewrap (bwrap) sandbox is required to update extensions.")
+                    )
                 upd_btn.add_css_class("suggested-action")
                 upd_btn.connect(
                     "clicked",
@@ -797,8 +836,9 @@ class ExtensionView(Adw.PreferencesPage):
             can_install = target_rel is not None and (compat is None or compat.is_compatible)
             inst_btn = Gtk.Button(
                 label=_("Install"),
-                sensitive=(can_install and not busy),
+                sensitive=(can_install and not busy and self._bwrap_available),
             )
+            inst_btn._ext_requires_bwrap = True  # type: ignore[attr-defined]
             inst_btn.add_css_class("suggested-action")
             if not can_install:
                 inst_btn._ext_always_disabled = True  # type: ignore[attr-defined]
@@ -806,6 +846,10 @@ class ExtensionView(Adw.PreferencesPage):
                     inst_btn.set_tooltip_text("; ".join(compat.messages))
                 else:
                     inst_btn.set_tooltip_text(_("No compatible release available."))
+            elif not self._bwrap_available:
+                inst_btn.set_tooltip_text(
+                    _("Bubblewrap (bwrap) sandbox is required to install extensions.")
+                )
             if target_rel is not None and can_install:
                 inst_btn.connect(
                     "clicked",
@@ -875,6 +919,8 @@ class ExtensionView(Adw.PreferencesPage):
         ext_name = self._display_name(mgr, extension_id)
         try:
             await mgr.install_release(extension_id, release_id)
+        except ExtensionCancelledError:
+            return
         except Exception as exc:
             logger.error("Extension install failed for %s@%s: %s", extension_id, release_id, exc)
             last = mgr.get_last_progress(extension_id)

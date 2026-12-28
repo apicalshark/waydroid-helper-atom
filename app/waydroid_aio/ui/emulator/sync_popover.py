@@ -499,7 +499,7 @@ class SyncPopover(Gtk.Popover):
             hexpand=True,
             tooltip_text=_("Pin this Emulator Window above others (direct on X11)"),
         )
-        self.pin_btn.connect("toggled", self._on_pin_toggled)
+        self._pin_handler = self.pin_btn.connect("toggled", self._on_pin_toggled)
         extra_row.append(self.pin_btn)
 
         boss_btn = Gtk.Button(
@@ -538,6 +538,7 @@ class SyncPopover(Gtk.Popover):
         else:
             self.status_lbl.set_visible(False)
         self.pause_btn.set_label(_("Resume") if self.controller.paused else _("Pause"))
+        self._update_buttons()
 
     def _on_select_all(self, _btn: Gtk.Button) -> None:
         self.controller.select_all_followers()
@@ -558,7 +559,10 @@ class SyncPopover(Gtk.Popover):
     def _on_pin_toggled(self, btn: Gtk.ToggleButton) -> None:
         pin_fn = getattr(self.controller.window, "set_always_on_top", None)
         if callable(pin_fn):
-            pin_fn(btn.get_active())
+            applied = pin_fn(btn.get_active())
+            if applied is False:
+                with btn.handler_block(self._pin_handler):
+                    btn.set_active(not btn.get_active())
 
     def _trigger_boss_key(self) -> None:
         boss_fn = getattr(self.controller.window, "trigger_boss_key", None)

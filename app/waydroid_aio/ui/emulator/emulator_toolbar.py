@@ -89,17 +89,6 @@ class EmulatorToolbar:
         )
         self.header.pack_end(self.eco_button)
 
-        self.mute_button = Gtk.ToggleButton(
-            icon_name="audio-volume-high-symbolic",
-            tooltip_text=_("Mute / Unmute Audio"),
-            focus_on_click=False,
-        )
-        set_accessible_label(self.mute_button, _("Mute or Unmute Audio"))
-        self._mute_handler = self.mute_button.connect(
-            "toggled", lambda btn: asyncio.create_task(window.set_audio_muted(btn.get_active()))
-        )
-        self.header.pack_end(self.mute_button)
-
         self.record_box = Gtk.Box(spacing=4, visible=False, valign=Gtk.Align.CENTER)
         self.record_pause_btn = Gtk.Button(
             icon_name="media-playback-pause-symbolic",
@@ -161,7 +150,6 @@ class EmulatorToolbar:
         for icon, label, code in (
             ("audio-volume-high-symbolic", _("Volume Up"), AKeyCode.AKEYCODE_VOLUME_UP),
             ("audio-volume-low-symbolic", _("Volume Down"), AKeyCode.AKEYCODE_VOLUME_DOWN),
-            ("audio-volume-muted-symbolic", _("Mute"), AKeyCode.AKEYCODE_VOLUME_MUTE),
         ):
             btn = Gtk.Button(focus_on_click=False)
             btn.add_css_class("flat")
@@ -174,6 +162,17 @@ class EmulatorToolbar:
                 lambda *_a, k=code: (self.volume.popdown(), window.send_key(k)),
             )
             self.volume.items.append(btn)
+
+        self.volume_mute_btn = Gtk.Button(focus_on_click=False)
+        self.volume_mute_btn.add_css_class("flat")
+        mute_content = Gtk.Box(spacing=10)
+        self.volume_mute_icon = Gtk.Image(icon_name="audio-volume-muted-symbolic")
+        self.volume_mute_label = Gtk.Label(label=_("Mute"), xalign=0, hexpand=True)
+        mute_content.append(self.volume_mute_icon)
+        mute_content.append(self.volume_mute_label)
+        self.volume_mute_btn.set_child(mute_content)
+        self.volume_mute_btn.connect("clicked", self._on_popover_mute_clicked)
+        self.volume.items.append(self.volume_mute_btn)
 
         # Top-level Multi-Instance Sync Group button with live master/follower/paused badges
         self.sync_popover = SyncPopover(window.sync_bridge)
@@ -259,14 +258,21 @@ class EmulatorToolbar:
         with self.eco_button.handler_block(self._eco_handler):
             self.eco_button.set_active(bool(enabled))
 
+    def _on_popover_mute_clicked(self, _btn: Gtk.Button) -> None:
+        self.volume.popdown()
+        currently_muted = bool(getattr(self.window.eco_controller, "muted", False))
+        asyncio.create_task(self.window.set_audio_muted(not currently_muted))
+
     def set_mute_state(self, muted: bool) -> None:
         is_muted = bool(muted)
-        with self.mute_button.handler_block(self._mute_handler):
-            self.mute_button.set_active(is_muted)
-        self.mute_button.set_icon_name(
+        self.volume.set_icon_name(
             "audio-volume-muted-symbolic" if is_muted else "audio-volume-high-symbolic"
         )
-        self.mute_button.set_tooltip_text(_("Unmute Audio") if is_muted else _("Mute Audio"))
+        self.volume.set_tooltip_text(_("Volume (Muted)") if is_muted else _("Volume"))
+        self.volume_mute_icon.set_from_icon_name(
+            "audio-volume-high-symbolic" if is_muted else "audio-volume-muted-symbolic"
+        )
+        self.volume_mute_label.set_label(_("Unmute") if is_muted else _("Mute"))
 
     def set_sync_indicator(self, active: bool, count: int) -> None:
         if active:
@@ -351,6 +357,9 @@ class EmulatorToolbar:
 
         def change() -> bool:
             self.volume_timeout = 0
+            level = round(slider.get_value())
+            if level > 0 and getattr(self.window.eco_controller, "muted", False):
+                asyncio.create_task(self.window.set_audio_muted(False))
             self.window.run_device_action(
                 lambda: device_command(
                     self.window.scrcpy_lifecycle.adb_helper.serial,
@@ -361,7 +370,7 @@ class EmulatorToolbar:
                     "--stream",
                     "3",
                     "--set",
-                    str(round(slider.get_value())),
+                    str(level),
                 )
             )
             return GLib.SOURCE_REMOVE
@@ -472,7 +481,7 @@ class EmulatorToolbar:
 
         power_sec = Gio.Menu()
         power_sec.append(_("Restart Android"), "emulator.restart")
-        power_sec.append(_("Stop Container & Unmount"), "emulator.stop-container")
+        power_sec.append(_("Stop Android Instance"), "emulator.stop-container")
         root_menu.append_section(None, power_sec)
 
         self.more.set_menu_model(root_menu)

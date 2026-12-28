@@ -439,8 +439,8 @@ class BaseWidget(Gtk.DrawingArea):
     def draw_text_content(self, cr: "Context[Surface]", width: int, height: int) -> None:
         """绘制文本内容 - 公共逻辑"""
         if self.text:
-            raise NotImplementedError("子类必须实现draw_text_content方法")
-        elif hasattr(self, "title") and self.title and self.title != "组件":
+            raise NotImplementedError("Subclasses must implement draw_text_content()")
+        elif hasattr(self, "title") and self.title and self.title not in ("Widget", "组件"):
             # 如果没有text但有标题，绘制标题
             cr.set_source_rgba(0, 0, 0, 1)
             cr.select_font_face("Arial", FontSlant.NORMAL, FontWeight.BOLD)
@@ -561,7 +561,7 @@ class BaseWidget(Gtk.DrawingArea):
         Args:
             key_combination: 触发的按键组合
         """
-        raise NotImplementedError("子类必须实现on_key_triggered方法")
+        raise NotImplementedError("Subclasses must implement on_key_triggered()")
 
     def on_key_released(
         self,
@@ -573,7 +573,7 @@ class BaseWidget(Gtk.DrawingArea):
         Args:
             key_combination: 弹起的按键组合
         """
-        raise NotImplementedError("子类必须实现on_key_released方法")
+        raise NotImplementedError("Subclasses must implement on_key_released()")
 
     # 为了向后兼容，保留原有的方法
     # def get_config(self) -> dict[str, Any]:

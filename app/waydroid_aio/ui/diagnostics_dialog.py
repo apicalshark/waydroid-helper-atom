@@ -18,6 +18,8 @@ from waydroid_aio.core.diagnostics_service import (
     filter_log_lines,
     run_single_check,
 )
+from waydroid_aio.ui.a11y import set_accessible_label
+from waydroid_aio.ui.dialogs import present_toast
 
 
 class DiagnosticsDialog(Adw.Dialog):
@@ -51,6 +53,7 @@ class DiagnosticsDialog(Adw.Dialog):
 
         header = Adw.HeaderBar()
         refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh All"))
+        set_accessible_label(refresh_btn, _("Refresh All"))
         refresh_btn.connect("clicked", lambda *_: asyncio.create_task(self.refresh()))
         header.pack_start(refresh_btn)
 
@@ -70,6 +73,7 @@ class DiagnosticsDialog(Adw.Dialog):
             icon_name="edit-copy-symbolic",
             tooltip_text=_("Copy Active Log"),
         )
+        set_accessible_label(copy_btn, _("Copy Active Log"))
         copy_btn.connect("clicked", lambda *_: self._copy_logs())
         header.pack_end(copy_btn)
         tv.add_top_bar(header)
@@ -218,14 +222,18 @@ class DiagnosticsDialog(Adw.Dialog):
             orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER
         )
         if check.status != "ok" and check.fix_action:
-            fix_label = _("Open Images") if check.fix_action == "open_images" else _("Copy Fix")
-            fix_btn = Gtk.Button(label=fix_label, valign=Gtk.Align.CENTER)
-            fix_btn.add_css_class("suggested-action")
-            fix_btn.connect(
-                "clicked",
-                lambda _btn, action=check.fix_action: self._run_inline_fix(action),
-            )
-            suffix_box.append(fix_btn)
+            if check.fix_action == "open_images" and not callable(self._on_open_images):
+                fix_btn = None
+            else:
+                fix_label = _("Open Images") if check.fix_action == "open_images" else _("Copy Fix")
+                fix_btn = Gtk.Button(label=fix_label, valign=Gtk.Align.CENTER)
+                fix_btn.add_css_class("suggested-action")
+                fix_btn.connect(
+                    "clicked",
+                    lambda _btn, action=check.fix_action: self._run_inline_fix(action),
+                )
+            if fix_btn is not None:
+                suffix_box.append(fix_btn)
 
         if check.status != "ok" and check.check_id:
             retry_btn = Gtk.Button(label=_("Retry"), valign=Gtk.Align.CENTER)
@@ -250,12 +258,12 @@ class DiagnosticsDialog(Adw.Dialog):
             display = Gdk.Display.get_default()
             if display is not None:
                 display.get_clipboard().set(cmd)
-                self._toast_overlay.add_toast(Adw.Toast.new(_("Copied binder modprobe command")))
+                present_toast(self._toast_overlay, _("Copied binder modprobe command"))
 
     async def _retry_check(self, check_id: str) -> None:
         result = await asyncio.to_thread(run_single_check, check_id, self._aio_home)
         if result is not None:
-            self._toast_overlay.add_toast(Adw.Toast.new(f"{result.name}: {result.status.upper()}"))
+            present_toast(self._toast_overlay, f"{result.name}: {result.status.upper()}")
         checks = await asyncio.to_thread(collect_fast_checks, self._aio_home)
         self._render_checks(checks)
 
@@ -278,10 +286,13 @@ class DiagnosticsDialog(Adw.Dialog):
             return
         buf = tv.get_buffer()
         text = buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+        if not text.strip():
+            present_toast(self._toast_overlay, _("No logs available to copy"))
+            return
         display = Gdk.Display.get_default()
-        if display is not None and text:
+        if display is not None:
             display.get_clipboard().set(text)
-            self._toast_overlay.add_toast(Adw.Toast.new(_("Diagnostics logs copied to clipboard")))
+            present_toast(self._toast_overlay, _("Diagnostics logs copied to clipboard"))
 
     def _pick_export_path(self) -> None:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -308,10 +319,13 @@ class DiagnosticsDialog(Adw.Dialog):
                 self._aio_home,
                 serial=self._serial,
             )
-            self._toast_overlay.add_toast(
-                Adw.Toast.new(_("Saved diagnostics to {name}").format(name=saved.name))
+            present_toast(
+                self._toast_overlay,
+                _("Saved diagnostics to {name}").format(name=saved.name),
             )
         except Exception as exc:
-            self._toast_overlay.add_toast(
-                Adw.Toast.new(_("Diagnostics export failed: {err}").format(err=exc))
+            present_toast(
+                self._toast_overlay,
+                _("Diagnostics export failed: {err}").format(err=exc),
+                assertive=True,
             )

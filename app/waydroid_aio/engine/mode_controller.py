@@ -44,18 +44,18 @@ class ModeController:
         if new_mode == self.MAPPING_MODE:
             self.clear_selections()
             if self.window.get_mapped():
-                self.notify(_("Mapping Mode (F1: Switch Mode)"))
-            self.window.set_title(f"{APP_TITLE} - Mapping Mode (F1: Switch Mode)")
+                self.notify(_("Mapping Mode (Shift+F1: Switch Mode)"))
+            self.window.set_title(f"{APP_TITLE} - Mapping Mode (Shift+F1: Switch Mode)")
             self.window.set_cursor_from_name("default")
             return
 
         self.restore_widget_opacity()
-        self.notify(_("Edit Mode (F1: Switch Mode)"))
-        self.window.set_title(f"{APP_TITLE} - Edit Mode (F1: Switch Mode)")
+        self.notify(_("Edit Mode (Shift+F1: Switch Mode)"))
+        self.window.set_title(f"{APP_TITLE} - Edit Mode (Shift+F1: Switch Mode)")
         self.event_bus.emit(Event(EventType.EXIT_STARING, self.window, None))
 
     def toggle(self, current_mode: str) -> str:
         return self.MAPPING_MODE if current_mode == self.EDIT_MODE else self.EDIT_MODE
 
-    def is_mode_switch_key(self, keyval: int) -> bool:
-        return keyval == Gdk.KEY_F1
+    def is_mode_switch_key(self, keyval: int, state: int = 0) -> bool:
+        return keyval == Gdk.KEY_F1 and bool(state & Gdk.ModifierType.SHIFT_MASK)

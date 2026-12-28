@@ -7,7 +7,7 @@ import asyncio
 from gettext import gettext as _
 from gettext import pgettext
 
-from gi.repository import Adw, Gdk, Gtk
+from gi.repository import Adw, Gdk, GLib, Gtk
 
 from waydroid_aio.engine.core.event_bus import Event, EventBus, EventType
 from waydroid_aio.engine.widgets.components.gamepad_skill_casting import GamepadSkillCasting
@@ -130,7 +130,8 @@ class WidgetSettingsPopoverPresenter:
         popover.set_child(main_box)
 
         title_label = Gtk.Label()
-        title_label.set_markup(f"<b>{widget.WIDGET_NAME} {_('Settings')}</b>")
+        title_text = GLib.markup_escape_text(f"{widget.WIDGET_NAME} {_('Settings')}")
+        title_label.set_markup(f"<b>{title_text}</b>")
         title_label.set_halign(Gtk.Align.CENTER)
         main_box.append(title_label)
 

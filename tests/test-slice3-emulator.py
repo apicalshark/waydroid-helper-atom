@@ -242,3 +242,155 @@ def test_screen_recorder_ffmpeg_command_modes(tmp_path: Path) -> None:
     assert "sink.monitor" in cmd_both
     assert "mic.input" in cmd_both
     assert any("amix=inputs=2" in arg for arg in cmd_both)
+
+
+def test_host_screen_recorder_drains_stderr_guards_stopping_and_notifies_early_exit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import shutil
+
+    from waydroid_aio.core.screen_recorder import HostScreenRecorder
+
+    async def _run() -> None:
+        monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+
+        ended_reasons: list[str | None] = []
+        recorder = HostScreenRecorder("127.0.0.1:5555", on_ended=ended_reasons.append)
+
+        # Strict idle guard: start() must be a no-op while stopping.
+        recorder._state = "stopping"
+        await recorder.start(tmp_path / "ignored.mp4", RecordingConfig(audio_mode="none"))
+        assert recorder.state == "stopping"
+        recorder._state = "idle"
+
+        # Fake ffmpeg (writes stderr lines, waits on stdin close) and fake adb (exits immediately w/o bytes)
+        class _FakeStream:
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._chunks = list(chunks)
+
+            async def read(self, _n: int = 65536) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+            async def readline(self) -> bytes:
+                return self._chunks.pop(0) if self._chunks else b""
+
+        class _FakeStdin:
+            def __init__(self) -> None:
+                self._closed = False
+
+            def write(self, _data: bytes) -> None:
+                pass
+
+            async def drain(self) -> None:
+                pass
+
+            def is_closing(self) -> bool:
+                return self._closed
+
+            def close(self) -> None:
+                self._closed = True
+
+        class _FakeProc:
+            def __init__(self, *, is_ffmpeg: bool) -> None:
+                self.pid = 99999 if is_ffmpeg else 99998
+                self.returncode: int | None = None if is_ffmpeg else 1
+                self.stdin = _FakeStdin() if is_ffmpeg else None
+                self.stdout = None if is_ffmpeg else _FakeStream([])
+                self.stderr = (
+                    _FakeStream([b"warn line 1\n", b"fatal muxer err\n"]) if is_ffmpeg else None
+                )
+
+            def terminate(self) -> None:
+                self.returncode = 0
+
+            def kill(self) -> None:
+                self.returncode = -9
+
+            def send_signal(self, _sig: int) -> None:
+                self.returncode = 0
+
+            async def wait(self) -> int:
+                if self.returncode is None:
+                    self.returncode = 0
+                return self.returncode
+
+        adb_spawns = [0]
+
+        async def _fake_exec(*args, **_kwargs):
+            if "ffmpeg" in str(args[0]):
+                return _FakeProc(is_ffmpeg=True)
+            adb_spawns[0] += 1
+            return _FakeProc(is_ffmpeg=False)
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+        orig_sleep = asyncio.sleep
+        monkeypatch.setattr(asyncio, "sleep", lambda _s: orig_sleep(0))
+
+        await recorder.start(tmp_path / "cap.mp4", RecordingConfig(audio_mode="none"))
+        # Wait until pump hits consecutive failure cap and fires on_ended
+        for _ in range(50):
+            if ended_reasons:
+                break
+            await orig_sleep(0.01)
+
+        assert adb_spawns[0] == 5
+        assert ended_reasons and "failed 5 times" in (ended_reasons[0] or "")
+        assert "fatal muxer err" in recorder.stderr_tail
+        await recorder.stop()
+        assert recorder.state == "idle"
+
+    asyncio.run(_run())
+
+
+def test_route_playback_typed_state_preserves_error_and_guards_restart(tmp_path: Path) -> None:
+    from waydroid_aio.core.location_store import (
+        RoutePlaybackController,
+        RoutePlaybackState,
+        RoutePlaybackStatus,
+        RouteWaypoint,
+    )
+
+    async def _run() -> None:
+        states: list[RoutePlaybackState] = []
+
+        async def _fail_on_second(place) -> None:
+            if place.name == "Route #2":
+                raise RuntimeError("boom")
+
+        ctrl = RoutePlaybackController(_fail_on_second, on_state_changed=states.append)
+        ctrl.waypoints = [
+            RouteWaypoint(35.0, 139.0),
+            RouteWaypoint(35.0001, 139.0),
+        ]
+        ctrl.start(speed_mps=500.0, loop=False)
+        await asyncio.sleep(0.25)
+        # Error state must be preserved in finally (not overwritten with IDLE)
+        assert ctrl.state.status == RoutePlaybackStatus.ERROR
+        assert ctrl.state.error == "boom"
+        assert states[-1].status == RoutePlaybackStatus.ERROR
+
+        # Restarting while playing must not emit stale IDLE from the cancelled task
+        applied: list[str] = []
+
+        async def _slow_apply(place) -> None:
+            applied.append(place.name)
+            await asyncio.sleep(0.05)
+
+        states.clear()
+        ctrl2 = RoutePlaybackController(_slow_apply, on_state_changed=states.append)
+        ctrl2.waypoints = [RouteWaypoint(35.0, 139.0), RouteWaypoint(35.0001, 139.0)]
+        ctrl2.start(speed_mps=500.0, loop=True)
+        await asyncio.sleep(0.02)
+        ctrl2.start(speed_mps=500.0, loop=False)
+        # load_file must stop active playback cleanly
+        gpx = tmp_path / "route.gpx"
+        gpx.write_text(
+            '<gpx><trk><trkseg><trkpt lat="1.0" lon="2.0"/></trkseg></trk></gpx>',
+            encoding="utf-8",
+        )
+        pts = ctrl2.load_file(gpx)
+        assert len(pts) == 1
+        assert not ctrl2.is_playing
+        assert ctrl2.state.status == RoutePlaybackStatus.IDLE
+
+    asyncio.run(_run())

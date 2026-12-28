@@ -370,7 +370,9 @@ class DirectionalPad(BaseWidget):
                 "center": direction_positions[direction],
                 "size": button_size,
                 "key": self.direction_keys[direction],
-                "name": f"{direction}方向",
+                "name": pgettext("Controller Widgets", "{direction} Direction").format(
+                    direction=direction
+                ),
             }
 
     def get_editable_regions(self) -> list[EditableRegion]:

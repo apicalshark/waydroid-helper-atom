@@ -308,44 +308,46 @@ def test_apprun_dbus_policy_matches_rendered_username(tmp_path: Path):
     text = APPRUN_SCRIPT.read_text(encoding="utf-8")
     start = text.index("_dbus_policy_matches() {")
     end = text.index("\n}\n", start) + 3
-    func_def = text[start:end]
+    func_def = text[start:end].replace("/etc/dbus-1/system.d", str(tmp_path))
 
-    template_src = REPO / "runtime" / "dbus" / "id.waydro.Container.conf"
-    template_text = template_src.read_text(encoding="utf-8")
-    assert "@WAYDROID_AIO_USER@" in template_text
+    # Base policy is strictly root-only (per-user per-slot policies are installed by Host Bridge).
+    base_policy = REPO / "runtime" / "dbus" / "id.waydro.Container.conf"
+    base_text = base_policy.read_text(encoding="utf-8")
+    assert "@WAYDROID_AIO_USER@" not in base_text
+    assert '<policy user="root">' in base_text
 
-    installed_ok = tmp_path / "installed_ok.conf"
-    installed_ok.write_text(
-        template_text.replace("@WAYDROID_AIO_USER@", "alice"),
+    installed_base = tmp_path / "id.waydro.Container.conf"
+    installed_base.write_text(base_text, encoding="utf-8")
+    wrong_base = tmp_path / "wrong.conf"
+    wrong_base.write_text("<busconfig/>\n", encoding="utf-8")
+
+    slot_file = tmp_path / "id.waydro.Container.slot0.conf"
+    slot_file.write_text(
+        '<busconfig><policy user="alice"><allow send_destination="id.waydro.Container.slot0"/></policy></busconfig>\n',
         encoding="utf-8",
     )
-    installed_other = tmp_path / "installed_other.conf"
-    installed_other.write_text(
-        template_text.replace("@WAYDROID_AIO_USER@", "bob"),
-        encoding="utf-8",
-    )
-    installed_raw = tmp_path / "installed_raw.conf"
-    installed_raw.write_text(template_text, encoding="utf-8")
 
-    def _run_match(dst: Path, user: str) -> int:
+    def _run_match(dst: Path, slot: str, user: str) -> int:
         proc = subprocess.run(
             [
                 "sh",
                 "-c",
-                f'{func_def}\n_dbus_policy_matches "$1" "$2" "$3"',
+                f'{func_def}\n_dbus_policy_matches "$1" "$2" "$3" "$4"',
                 "sh",
-                str(template_src),
+                str(base_policy),
                 str(dst),
+                slot,
                 user,
             ],
             check=False,
         )
         return proc.returncode
 
-    assert _run_match(installed_ok, "alice") == 0
-    assert _run_match(installed_other, "alice") != 0
-    assert _run_match(installed_raw, "alice") != 0
-    assert _run_match(tmp_path / "missing.conf", "alice") != 0
+    assert _run_match(installed_base, "0", "alice") == 0
+    assert _run_match(installed_base, "0", "bob") != 0
+    assert _run_match(installed_base, "1", "alice") != 0
+    assert _run_match(wrong_base, "0", "alice") != 0
+    assert _run_match(tmp_path / "missing.conf", "0", "alice") != 0
 
 
 def test_xapk_prefilter_extracts_only_selected_members_and_stages_in_aio_home(
