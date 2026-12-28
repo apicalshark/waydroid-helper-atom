@@ -538,6 +538,27 @@ def test_slice3_bwrap_hardening_host_tar_pack_and_hooks_sha256(tmp_path, monkeyp
         assert (members["system/lib64/libdemo.so"].mode & 0o777) == 0o755
         assert members["system/lib64/libdemo.so.1"].issym()
 
+    # 2b. Valid intra-package symlink also succeeds when startdir/pkgdir has a symlinked ancestor
+    real_ancestor = tmp_path / "real-ancestor"
+    real_startdir = real_ancestor / "build-via-symlink"
+    real_startdir.mkdir(parents=True)
+    link_ancestor = tmp_path / "link-ancestor"
+    link_ancestor.symlink_to(real_ancestor)
+    aliased_startdir = link_ancestor / "build-via-symlink"
+    (aliased_startdir / "EXTENSION").write_text(
+        "package() {\n"
+        '  mkdir -p "$pkgdir/system/lib64"\n'
+        '  printf "hello" > "$pkgdir/system/lib64/libdemo.so"\n'
+        '  ln -s libdemo.so "$pkgdir/system/lib64/libdemo.so.1"\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    aliased_archive, aliased_files = asyncio.run(
+        mgr._build_package_fakeroot("demo", aliased_startdir, "demo", "1.0")
+    )
+    assert aliased_archive.is_file()
+    assert aliased_files == ["system/lib64/libdemo.so", "system/lib64/libdemo.so.1"]
+
     # 3. Host tar packer rejects FIFOs, hardlinks, and escaping symlinks
     for case_name, pkg_body in (
         ("fifo", 'mkfifo "$pkgdir/evil.fifo"'),

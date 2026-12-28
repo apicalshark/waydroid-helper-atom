@@ -1178,7 +1178,9 @@ class ExtensionManager:
             try:
                 with tmp_archive.open("wb") as raw_fh:
                     with tarfile.open(fileobj=raw_fh, mode="w") as tf:
-                        for root_dir, dirnames, filenames in os.walk(pkgdir, followlinks=False):
+                        for root_dir, dirnames, filenames in os.walk(
+                            pkg_resolved, followlinks=False
+                        ):
                             dirnames.sort()
                             filenames.sort()
                             root_path = Path(root_dir)
@@ -1186,7 +1188,7 @@ class ExtensionManager:
                             for dname in dirnames:
                                 candidate = root_path / dname
                                 st = os.lstat(candidate)
-                                rel = candidate.relative_to(pkgdir).as_posix()
+                                rel = candidate.relative_to(pkg_resolved).as_posix()
                                 all_member_paths.append(candidate)
                                 if stat.S_ISLNK(st.st_mode):
                                     link_target = os.readlink(candidate)
@@ -1221,7 +1223,7 @@ class ExtensionManager:
                             for fname in filenames:
                                 entry_path = root_path / fname
                                 st = os.lstat(entry_path)
-                                rel = entry_path.relative_to(pkgdir).as_posix()
+                                rel = entry_path.relative_to(pkg_resolved).as_posix()
                                 all_member_paths.append(entry_path)
                                 if stat.S_ISLNK(st.st_mode):
                                     link_target = os.readlink(entry_path)
@@ -1273,7 +1275,7 @@ class ExtensionManager:
                     if symlink_paths:
                         for member_path in all_member_paths:
                             for parent in member_path.parents:
-                                if parent == pkgdir:
+                                if parent == pkg_resolved:
                                     break
                                 if parent in symlink_paths:
                                     raise ValueError(

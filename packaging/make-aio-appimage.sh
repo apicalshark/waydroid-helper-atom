@@ -608,11 +608,29 @@ mkdir -p "${manifest_path%/*}"
 rm -f "$manifest_path"
 manifest_list="$WORK_DIR/runtime-manifest.files"
 : > "$manifest_list"
+appdir_real=$(realpath -- "$APPDIR")
 (
-	cd "$APPDIR"
+	cd "$appdir_real"
 	for tree in bin lib lib64 shared; do
-		if [ -d "$tree" ]; then
-			find "$tree" -type f ! -path 'bin/fakeroot-tools/*'
+		if [ -d "$tree" ] && [ ! -L "$tree" ]; then
+			find "$tree" \
+				-path 'bin/fakeroot-tools' -prune -o \
+				\( -type f -o -type l \) -print | while IFS= read -r cand; do
+				[ -n "$cand" ] || continue
+				if [ -L "$cand" ]; then
+					[ "$cand" != "bin/waydroid-aio-bridge" ] || continue
+					target_real=$(realpath -- "$cand" 2>/dev/null || :)
+					case "$target_real" in
+						"${appdir_real}/"*)
+							if [ -f "$target_real" ] && [ ! -L "$target_real" ]; then
+								printf '%s\n' "$cand"
+							fi
+							;;
+					esac
+				elif [ -f "$cand" ]; then
+					printf '%s\n' "$cand"
+				fi
+			done
 		fi
 	done
 	for single in \

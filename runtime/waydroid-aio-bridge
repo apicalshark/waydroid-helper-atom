@@ -278,6 +278,10 @@ _stage_verified_appdir() {
     local self_real="$3"
     local stage_root="${4:-/run/waydroid-aio/staged-appdir}"
 
+    local src_appdir_real
+    src_appdir_real="$(realpath -- "$src_appdir" 2>/dev/null || true)"
+    [[ -n "$src_appdir_real" && -d "$src_appdir_real" ]] || die "Invalid source --appdir: $src_appdir"
+
     [[ -f "$ref_manifest" && ! -L "$ref_manifest" ]] || die "Missing or symlinked runtime manifest: $ref_manifest"
     _assert_no_symlink_ancestors "$ref_manifest"
 
@@ -315,7 +319,7 @@ _stage_verified_appdir() {
         fi
         digest="${BASH_REMATCH[1]}"
         rel_path="${BASH_REMATCH[2]}"
-        if [[ "$rel_path" == /* || "$rel_path" == *..* || "$rel_path" == ./* ]]; then
+        if [[ "$rel_path" == /* || "$rel_path" == */ || "$rel_path" == "." || "$rel_path" == ./* || "$rel_path" == */. || "$rel_path" == */./* || "$rel_path" == ".." || "$rel_path" == ../* || "$rel_path" == */.. || "$rel_path" == */../* ]]; then
             manifest_err="Unsafe relative path in runtime manifest: $rel_path"
             break
         fi
@@ -360,31 +364,43 @@ _stage_verified_appdir() {
         chmod 0700 "$tmp_stage"
         chown 0:0 "$tmp_stage"
 
-        local src_item dst_item cur_rel part
+        local src_item dst_item cur_rel parent_rel part src_real
         while IFS= read -r line || [[ -n "$line" ]]; do
             [[ -n "$line" ]] || continue
             rel_path="${line:66}"
-            # Verify no symlink component along rel_path inside src_appdir.
-            cur_rel="$src_appdir"
-            local IFS='/'
-            local -a rel_parts=()
-            read -r -a rel_parts <<< "$rel_path"
-            for part in "${rel_parts[@]}"; do
-                [[ -n "$part" ]] || continue
-                cur_rel="${cur_rel}/${part}"
-                if [[ -L "$cur_rel" ]]; then
+            # Verify no symlink component along parent directories of rel_path inside src_appdir.
+            parent_rel="$(dirname -- "$rel_path")"
+            if [[ "$parent_rel" != "." ]]; then
+                cur_rel="$src_appdir_real"
+                local -a parent_parts=()
+                IFS='/' read -r -a parent_parts <<< "$parent_rel"
+                for part in "${parent_parts[@]}"; do
+                    [[ -n "$part" ]] || continue
+                    cur_rel="${cur_rel}/${part}"
+                    if [[ -L "$cur_rel" ]]; then
+                        rm -rf "$tmp_stage"
+                        die "Refusing symlinked parent directory in --appdir: $cur_rel"
+                    fi
+                done
+            fi
+            src_item="${src_appdir_real}/${rel_path}"
+            if [[ -L "$src_item" ]]; then
+                if [[ "$rel_path" == "bin/waydroid-aio-bridge" ]]; then
                     rm -rf "$tmp_stage"
-                    die "Refusing symlinked source path in --appdir: $cur_rel"
+                    die "Refusing symlinked bin/waydroid-aio-bridge in --appdir: $src_item"
                 fi
-            done
-            src_item="${src_appdir}/${rel_path}"
-            if [[ ! -f "$src_item" || -L "$src_item" ]]; then
+                src_real="$(realpath -- "$src_item" 2>/dev/null || true)"
+                if [[ -z "$src_real" || "$src_real" != "${src_appdir_real}/"* || ! -f "$src_real" || -L "$src_real" ]]; then
+                    rm -rf "$tmp_stage"
+                    die "Refusing escaping or non-regular symlink in --appdir: $rel_path"
+                fi
+            elif [[ ! -f "$src_item" ]]; then
                 rm -rf "$tmp_stage"
                 die "Missing or non-regular manifest file in --appdir: $rel_path"
             fi
             dst_item="${tmp_stage}/${rel_path}"
             mkdir -p "$(dirname -- "$dst_item")"
-            if ! cp -- "$src_item" "$dst_item"; then
+            if ! cp -L -- "$src_item" "$dst_item"; then
                 rm -rf "$tmp_stage"
                 die "Failed to copy manifest file into root staging: $rel_path"
             fi
@@ -467,7 +483,7 @@ validate_appdir() {
             local polkit_bridge="/usr/local/libexec/waydroid-aio-bridge"
             local polkit_manifest="/usr/local/libexec/waydroid-aio-runtime.sha256"
             local ref_manifest=""
-            if [[ "$self_real" == "$polkit_bridge" || -e "$polkit_manifest" ]]; then
+            if [[ "$self_real" == "$polkit_bridge" ]]; then
                 [[ -f "$polkit_manifest" && ! -L "$polkit_manifest" ]] || die "Missing or symlinked root-pinned manifest: $polkit_manifest"
                 _assert_no_symlink_ancestors "$polkit_manifest"
                 local m_uid m_mode
@@ -478,7 +494,7 @@ validate_appdir() {
                 fi
                 ref_manifest="$polkit_manifest"
             else
-                # Direct pkexec on bundled bridge without Polkit installed:
+                # Direct pkexec on bundled bridge (including Polkit upgrades or fallback):
                 # require bin/waydroid-aio-bridge to match running bridge and stage via bundled manifest.
                 local app_bridge="$resolved/bin/waydroid-aio-bridge"
                 [[ -f "$app_bridge" && ! -L "$app_bridge" ]] || die "Missing bundled bridge in --appdir: $app_bridge"
