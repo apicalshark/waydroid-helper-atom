@@ -292,6 +292,7 @@ class MappingWindowBase(Adw.ApplicationWindow):
                 workspace_manager=self.workspace_manager,
                 finish_wheel_zoom=self.default_handler.mouse_handler.finish_wheel_zoom,
                 cancel_zoom=lambda: self.default_handler.mouse_handler.finish_zoom(cancel=True),
+                delete_selected_widgets=self.delete_selected_widgets,
             )
         )
         self.input_router.install()
@@ -426,6 +427,24 @@ class MappingWindowBase(Adw.ApplicationWindow):
         if profiles is not None and getattr(profiles, "edit", None) is not None:
             profiles.push_undo_snapshot()
 
+    def begin_undo_transaction(self) -> None:
+        profiles = getattr(self, "profiles", None)
+        if profiles is not None and getattr(profiles, "edit", None) is not None:
+            profiles.begin_transaction()
+
+    def commit_undo_transaction(self) -> None:
+        profiles = getattr(self, "profiles", None)
+        if profiles is not None and getattr(profiles, "edit", None) is not None:
+            if profiles.commit_transaction():
+                refresh = getattr(self, "queue_editor_refresh", None)
+                if callable(refresh):
+                    refresh()
+
+    def cancel_undo_transaction(self) -> None:
+        profiles = getattr(self, "profiles", None)
+        if profiles is not None and getattr(profiles, "edit", None) is not None:
+            profiles.cancel_transaction()
+
     def create_widget_at_position(self, widget: "BaseWidget", x: float, y: float) -> None:
         self._record_undo_checkpoint()
         self.attach_widget_at_position(widget, x, y)
@@ -451,7 +470,10 @@ class MappingWindowBase(Adw.ApplicationWindow):
         self.workspace_manager.clear_interaction_state()
 
     def delete_selected_widgets(self) -> None:
-        self._record_undo_checkpoint()
+        from waydroid_aio.engine import widget_capabilities as capabilities
+
+        if any(capabilities.is_selected(c) for c in self.workspace_manager.iter_widgets()):
+            self._record_undo_checkpoint()
         self.workspace_manager.delete_selected_widgets()
 
     def show_notification(self, text: str, *, duration_ms: int = 1500) -> None:

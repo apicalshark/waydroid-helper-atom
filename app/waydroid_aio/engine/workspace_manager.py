@@ -109,6 +109,9 @@ class WorkspaceManager:
             logger.error("Invalid DELETE_WIDGET payload: None")
             return
 
+        checkpoint = getattr(self.host, "_record_undo_checkpoint", None)
+        if callable(checkpoint):
+            checkpoint()
         self.delete_specific_widget(event.data)
 
     def handle_primary_press(self, n_press, x, y):
@@ -198,6 +201,7 @@ class WorkspaceManager:
 
     def handle_pointer_release(self, x=None, y=None):
         """处理编辑模式下的指针释放事件"""
+        had_transform = bool(self.dragging_widget or self.resizing_widget or self.sub_handle_widget)
         if self.resizing_widget:
             capabilities.notify_resize_release(self.resizing_widget)
         elif self.sub_handle_widget:
@@ -224,6 +228,10 @@ class WorkspaceManager:
                 if behavior:
                     behavior.capture_at(*local)
         self.clear_interaction_state()
+        if had_transform:
+            commit = getattr(self.host, "commit_undo_transaction", None)
+            if callable(commit):
+                commit()
         if x is not None and y is not None:
             self._update_cursor(x, y)
 
@@ -303,6 +311,9 @@ class WorkspaceManager:
 
     def start_widget_drag(self, widget, x, y):
         """开始拖拽widget"""
+        begin_tx = getattr(self.host, "begin_undo_transaction", None)
+        if callable(begin_tx):
+            begin_tx()
         self.dragging_widget = widget
         self.drag_start_x = x
         self.drag_start_y = y
@@ -336,6 +347,9 @@ class WorkspaceManager:
 
     def start_widget_resize(self, widget, x, y, direction):
         """开始调整widget大小"""
+        begin_tx = getattr(self.host, "begin_undo_transaction", None)
+        if callable(begin_tx):
+            begin_tx()
         self.resizing_widget = widget
         self.resize_start_x = x
         self.resize_start_y = y
@@ -353,6 +367,9 @@ class WorkspaceManager:
 
     def start_sub_handle_drag(self, widget, x, y, handle_id):
         """开始拖拽组件内部锚点手柄"""
+        begin_tx = getattr(self.host, "begin_undo_transaction", None)
+        if callable(begin_tx):
+            begin_tx()
         self.sub_handle_widget = widget
         if capabilities.supports_editing_interaction(widget):
             widget.cancel_editing()

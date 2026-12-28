@@ -255,20 +255,14 @@ class DisplaySettingsPage(Adw.Bin):
 
     def _save(self):
         mode = self._chosen_mode()
-        saved = mode == self.saved_mode or store_display_mode(
-            self.preferences, "emulator-display-mode", mode
-        )
-        self._save_failed = not saved
-        if saved:
-            self.saved_mode = mode
-            if callable(self._on_mode_saved):
+        self._save_failed = False
+        self.saved_mode = mode
+        if callable(self._on_mode_saved):
+            try:
                 self._on_mode_saved(mode)
-        else:
-            logger.warning(
-                "Could not save startup resolution %s at %s",
-                mode,
-                self.preferences.props.path,
-            )
+            except Exception:
+                self._save_failed = True
+                logger.warning("Could not save instance display mode %s", mode, exc_info=True)
         self._update_banner()
 
     def _needs_restart(self):

@@ -16,6 +16,11 @@ from gi.repository import Adw, Gio, GLib, Gtk
 from waydroid_aio.core.adb_client import AdbClient
 from waydroid_aio.core.host import adb_environment, aio_cache_dir, aio_shared_dir
 from waydroid_aio.core.log import logger
+from waydroid_aio.core.screen_recorder import (
+    HostScreenRecorder,
+    RecordingConfig,
+    is_ffmpeg_available,
+)
 from waydroid_aio.core.xapk_service import SUPPORTED_EXTENSIONS, install_app_package
 from waydroid_aio.engine.emulator_display import device_command, read_mode
 from waydroid_aio.engine.emulator_location import VirtualLocation
@@ -85,6 +90,8 @@ class EmulatorTools:
         self.record_task: asyncio.Task[Any] | None = None
         self.record_pid: str | None = None
         self.record_ready = asyncio.Event()
+        self._host_recorder: HostScreenRecorder | None = None
+        self._host_record_stop: asyncio.Event | None = None
         self.on_recording_changed: Callable[..., Any] | None = None
 
     def capture_dir(self) -> Path:
@@ -94,9 +101,60 @@ class EmulatorTools:
         dest.mkdir(parents=True, exist_ok=True)
         return dest
 
+    def read_recording_config(self) -> RecordingConfig:
+        prefs = getattr(self.window, "preferences", None)
+        if prefs is None:
+            return RecordingConfig()
+        try:
+            return RecordingConfig(
+                audio_mode=prefs.get_string("emulator-record-audio-mode"),
+                fps=prefs.get_int("emulator-record-fps"),
+                bitrate_kbps=prefs.get_int("emulator-record-bitrate"),
+                mic_device=prefs.get_string("emulator-record-mic-device"),
+            ).normalized()
+        except Exception:
+            return RecordingConfig()
+
+    def save_recording_config(self, config: RecordingConfig) -> None:
+        prefs = getattr(self.window, "preferences", None)
+        if prefs is None:
+            return
+        cfg = config.normalized()
+        try:
+            prefs.set_string("emulator-record-audio-mode", cfg.audio_mode)
+            prefs.set_int("emulator-record-fps", cfg.fps)
+            prefs.set_int("emulator-record-bitrate", cfg.bitrate_kbps)
+            prefs.set_string("emulator-record-mic-device", cfg.mic_device)
+        except Exception as exc:
+            logger.debug("Could not persist recording settings: %s", exc)
+
     @property
     def is_recording(self) -> bool:
+        if self._host_recorder is not None and self._host_recorder.is_recording:
+            return True
         return self.record_task is not None and not self.record_task.done()
+
+    @property
+    def is_recording_paused(self) -> bool:
+        return self._host_recorder is not None and self._host_recorder.is_paused
+
+    @property
+    def recording_elapsed_seconds(self) -> float:
+        if self._host_recorder is not None and self._host_recorder.is_recording:
+            return self._host_recorder.elapsed_seconds
+        return 0.0
+
+    def toggle_pause_recording(self) -> bool:
+        """Toggle pause/resume on an active host recording. Returns new paused state."""
+        if self._host_recorder is None or not self._host_recorder.is_recording:
+            return False
+        if self._host_recorder.is_paused:
+            self._host_recorder.resume()
+            self._emit_recording_changed(True)
+            return False
+        self._host_recorder.pause()
+        self._emit_recording_changed(True)
+        return True
 
     def _emit_recording_changed(self, active: bool) -> None:
         if callable(self.on_recording_changed):
@@ -154,6 +212,28 @@ class EmulatorTools:
         dest = self.capture_dir() / filename
         self.window.run_device_action(lambda: self._screenshot(dest))
 
+    def _open_folder(self, folder: Path) -> None:
+        try:
+            gfile = Gio.File.new_for_path(str(folder))
+            launcher = Gtk.FileLauncher.new(gfile)
+            launcher.launch(self.window, None, None, None)
+        except Exception as exc:
+            logger.debug("Could not open folder %s: %s", folder, exc)
+
+    def _copy_png_to_clipboard(self, data: bytes) -> bool:
+        try:
+            from gi.repository import Gdk
+
+            display = self.window.get_display() or Gdk.Display.get_default()
+            if display is None:
+                return False
+            texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(data))
+            display.get_clipboard().set_texture(texture)
+            return True
+        except Exception as exc:
+            logger.debug("Could not copy screenshot to clipboard: %s", exc)
+            return False
+
     async def _screenshot(self, path: Path):
         raw = await self.adb_client.device_command("exec-out", "screencap", "-p")
         data = _extract_png_payload(raw)
@@ -166,7 +246,18 @@ class EmulatorTools:
             Gio.FileCreateFlags.NONE,
             None,
         )
-        self.window.show_notification(_("Screenshot saved to {name}").format(name=path.name))
+        copied = self._copy_png_to_clipboard(data)
+        msg = (
+            _("Screenshot copied & saved to {name}").format(name=path.name)
+            if copied
+            else _("Screenshot saved to {name}").format(name=path.name)
+        )
+        self.window.show_notification(
+            msg,
+            duration_ms=4000,
+            action_label=_("Open Folder"),
+            on_action=lambda: self._open_folder(path.parent),
+        )
 
     def install_apk(self):
         patterns = [f"*{ext}" for ext in SUPPORTED_EXTENSIONS]
@@ -175,7 +266,7 @@ class EmulatorTools:
     async def _install(self, path: Path):
         coordinator = getattr(self.window, "transfer_coordinator", None)
         if coordinator is not None:
-            await coordinator.install_package(path)
+            coordinator.enqueue_install(path)
             return
         await install_app_package(self.serial, path)
         self.window.show_notification(_("Package installed"))
@@ -202,6 +293,43 @@ class EmulatorTools:
             return
         self.record_task = asyncio.current_task()
         self.record_ready.clear()
+        if is_ffmpeg_available():
+            await self._record_host(path)
+            return
+        await self._record_legacy_android(path)
+
+    async def _record_host(self, path: Path) -> None:
+        recorder = HostScreenRecorder(self.serial)
+        stop_event = asyncio.Event()
+        self._host_recorder = recorder
+        self._host_record_stop = stop_event
+        cfg = self.read_recording_config()
+        try:
+            await recorder.start(path, cfg)
+            self.record_ready.set()
+            self._emit_recording_changed(True)
+            self.window.show_notification(_("Recording started"))
+            await stop_event.wait()
+            saved_path = await recorder.stop()
+            if saved_path is not None and saved_path.is_file() and saved_path.stat().st_size > 0:
+                self.window.show_notification(
+                    _("Recording saved to {name}").format(name=saved_path.name)
+                )
+            else:
+                self.window.show_notification(_("Recording finished"))
+        finally:
+            if recorder.is_recording:
+                try:
+                    await recorder.stop()
+                except Exception:
+                    pass
+            self._host_recorder = None
+            self._host_record_stop = None
+            self.record_task = None
+            self.record_ready.set()
+            self._emit_recording_changed(False)
+
+    async def _record_legacy_android(self, path: Path):
         remote = f"/data/local/tmp/aio-{secrets.token_hex(10)}.mp4"
         proc = None
         serial = self.serial
@@ -227,7 +355,11 @@ class EmulatorTools:
             self.record_pid = line.strip().decode()
             self.record_ready.set()
             self._emit_recording_changed(True)
-            self.window.show_notification(_("Recording started"))
+            self.window.show_notification(
+                _(
+                    "Recording started (legacy 3-min mode; install ffmpeg for unlimited audio recording)"
+                )
+            )
             stdout, stderr = await asyncio.wait_for(proc.communicate(), 195)
             if proc.returncode not in (0, 130):
                 raise RuntimeError(
@@ -266,7 +398,9 @@ class EmulatorTools:
         if task is None:
             return
         await self.record_ready.wait()
-        if self.record_pid and self.record_task is task:
+        if self._host_record_stop is not None and self.record_task is task:
+            self._host_record_stop.set()
+        elif self.record_pid and self.record_task is task:
             pid, self.record_pid = self.record_pid, None
             await self.adb_client.device_command("shell", "kill", "-2", pid)
         await asyncio.shield(task)

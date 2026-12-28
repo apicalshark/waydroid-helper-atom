@@ -551,6 +551,108 @@ class OtherCommand(Command):
 class CommandParser:
     """命令解析器 - 负责解析命令字符串为命令对象"""
 
+    VALID_COMMANDS = frozenset(
+        {
+            "key_press",
+            "key_release",
+            "key_switch",
+            "click",
+            "press",
+            "release",
+            "switch",
+            "toggle_group",
+            "sleep",
+            "release_all",
+            "enter_staring",
+            "exit_staring",
+            "swipehold_radius",
+            "swipehold_radius_switch",
+            "other_command",
+            "release_actions",
+        }
+    )
+
+    @staticmethod
+    def _validate_coord_token(token: str) -> bool:
+        if token.lower() == "mouse":
+            return True
+        if "," not in token:
+            return False
+        parts = token.split(",", 1)
+        try:
+            int(parts[0].strip())
+            int(parts[1].strip())
+            return True
+        except ValueError:
+            return False
+
+    @classmethod
+    def validate_script(cls, script: str) -> list[tuple[int, str]]:
+        """Validate a macro script and return a list of `(line_number, error_message)`."""
+        errors: list[tuple[int, str]] = []
+        seen_release_actions = False
+        for lineno, raw_line in enumerate((script or "").splitlines(), start=1):
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(" ", 1)
+            cmd = parts[0].lower()
+            args_str = parts[1].strip() if len(parts) > 1 else ""
+            if cmd == "release_actions":
+                if seen_release_actions:
+                    errors.append((lineno, "Duplicate 'release_actions' section separator."))
+                elif args_str:
+                    errors.append((lineno, "'release_actions' does not take arguments."))
+                seen_release_actions = True
+                continue
+            if cmd not in cls.VALID_COMMANDS:
+                errors.append((lineno, f"Unknown command '{parts[0]}'."))
+                continue
+            if cmd in ("release_all", "enter_staring", "exit_staring"):
+                continue
+            if cmd in ("key_press", "key_release", "key_switch"):
+                keys = [k.strip() for k in args_str.split(",") if k.strip()]
+                if not keys:
+                    errors.append((lineno, f"'{cmd}' requires at least one key name."))
+            elif cmd in ("click", "press", "release", "switch"):
+                coords = args_str.split()
+                if not coords:
+                    errors.append(
+                        (lineno, f"'{cmd}' requires at least one 'x,y' or 'mouse' coordinate.")
+                    )
+                else:
+                    for tok in coords:
+                        if not cls._validate_coord_token(tok):
+                            errors.append(
+                                (lineno, f"Invalid coordinate '{tok}' (expected 'x,y' or 'mouse').")
+                            )
+                            break
+            elif cmd == "sleep":
+                try:
+                    ms = int(args_str)
+                    if ms < 0:
+                        errors.append((lineno, "'sleep' milliseconds must be >= 0."))
+                except ValueError:
+                    errors.append(
+                        (lineno, f"Invalid sleep duration '{args_str}' (expected integer ms).")
+                    )
+            elif cmd in ("swipehold_radius", "swipehold_radius_switch"):
+                try:
+                    val = float(args_str)
+                    if val <= 0:
+                        errors.append((lineno, f"'{cmd}' factor must be > 0."))
+                except ValueError:
+                    errors.append(
+                        (lineno, f"Invalid radius factor '{args_str}' (expected number).")
+                    )
+            elif cmd == "toggle_group":
+                groups = [g.strip() for g in args_str.split("|")]
+                if len(groups) != 2 or not groups[0] or not groups[1]:
+                    errors.append(
+                        (lineno, "'toggle_group' requires two command groups separated by '|'.")
+                    )
+        return errors
+
     @staticmethod
     def parse_command_lines(lines: list[str]) -> list[Command]:
         """解析命令行列表为Command对象列表"""
@@ -650,12 +752,18 @@ class CommandFactory:
             return ExitStaringCommand()
         elif command_type == "swipehold_radius":
             if args:
-                return SwipeholdRadiusCommand(float(args[0]))
+                try:
+                    return SwipeholdRadiusCommand(float(args[0]))
+                except ValueError:
+                    return None
             else:
                 return None
         elif command_type == "swipehold_radius_switch":
             if args:
-                return SwipeholdRadiusSwitchCommand(float(args[0]))
+                try:
+                    return SwipeholdRadiusSwitchCommand(float(args[0]))
+                except ValueError:
+                    return None
             else:
                 return None
         elif command_type == "toggle_group":
@@ -749,26 +857,26 @@ class Macro(BaseWidget):
             value="",  # 初始为空，后续通过配置加载
             description=pgettext(
                 "Controller Widgets",
-                "The macro commands to execute when triggered. Supported commands:\n"
-                "- key_press <key1,key2,...>: Press keys\n"
-                "- key_release <key1,key2,...>: Release keys\n"
-                "- key_switch <key1,key2,...>: Switch keys (toggle between press/release)\n"
-                "- click <x,y> [x1,y1] ...: Click at coordinates (combines press and release)\n"
-                "- press <x,y> [x1,y1] ...: Press at coordinates (DOWN events only)\n"
-                "- release <x,y> [x1,y1] ...: Release at coordinates (UP events only)\n"
-                "- switch <x,y> [x1,y1] ...: Switch at coordinates (toggle between press/release)\n"
-                "- toggle_group <command_group_1> | <command_group_2>: Toggle between two command groups (use ';' to separate commands within a group)\n"
-                "- sleep <milliseconds>: Delay execution\n"
-                "- release_all: Release all currently pressed keys\n"
-                "- enter_staring: Enter staring/aiming mode\n"
-                "- exit_staring: Exit staring/aiming mode\n"
-                "- swipehold_radius <factor>: Set swipehold radius\n"
-                "- swipehold_radius_switch <factor>: Set swipehold radius and switch\n"
-                "- Use 'release_actions' to separate press and release commands\n"
-                "- Lines starting with # are comments\n"
-                "- Use 'mouse' as coordinate to use current cursor position",
+                "The macro commands to execute when triggered.",
             ),
             event_bus=self.event_bus,
+            validator=CommandParser.validate_script,
+            canvas_pick_hint=pgettext(
+                "Controller Widgets",
+                "Tip: Click anywhere on the emulator canvas to insert x,y coordinates at the cursor.",
+            ),
+            syntax_help=pgettext(
+                "Controller Widgets",
+                "Supported commands (one per line, # for comments):\n"
+                "• click <x,y> [x2,y2 …]  (or 'mouse')\n"
+                "• press <x,y> / release <x,y> / switch <x,y>\n"
+                "• key_press <k1,k2> / key_release <k1,k2> / key_switch <k1,k2>\n"
+                "• sleep <ms>\n"
+                "• toggle_group <cmd1; cmd2> | <cmd3; cmd4>\n"
+                "• release_all / enter_staring / exit_staring\n"
+                "• swipehold_radius <factor> / swipehold_radius_switch <factor>\n"
+                "• release_actions  (starts commands run on key release)",
+            ),
         )
         self.add_config_item(macro_config)
         # self.add_config_change_callback("macro_command", self.on_macro_command_changed)

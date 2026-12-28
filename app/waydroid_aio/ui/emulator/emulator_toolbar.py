@@ -13,6 +13,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gio, GLib, GObject, Gtk
 
+from waydroid_aio.core.sync_bus import SyncConnectionState, SyncRoleState, SyncStatus
 from waydroid_aio.engine.android.keycodes import AKeyCode
 from waydroid_aio.engine.emulator_display import device_command
 from waydroid_aio.engine.mapping_panel import MappingEditorBar, MappingPanel
@@ -99,6 +100,17 @@ class EmulatorToolbar:
         )
         self.header.pack_end(self.mute_button)
 
+        self.record_box = Gtk.Box(spacing=4, visible=False, valign=Gtk.Align.CENTER)
+        self.record_pause_btn = Gtk.Button(
+            icon_name="media-playback-pause-symbolic",
+            tooltip_text=_("Pause / Resume Recording"),
+            visible=False,
+            focus_on_click=False,
+        )
+        set_accessible_label(self.record_pause_btn, _("Pause or Resume Recording"))
+        self.record_pause_btn.connect("clicked", lambda *_: window.toggle_pause_recording())
+        self.record_box.append(self.record_pause_btn)
+
         self.record_pill = Gtk.Button(
             label=_("Stop Recording"),
             visible=False,
@@ -107,7 +119,8 @@ class EmulatorToolbar:
         self.record_pill.add_css_class("destructive-action")
         self.record_pill.add_css_class("pill")
         self.record_pill.connect("clicked", lambda *_: window.stop_active_capture())
-        self.header.pack_end(self.record_pill)
+        self.record_box.append(self.record_pill)
+        self.header.pack_end(self.record_box)
 
         # Grouped Android navigation buttons (Back, Home, Multi-Window / Recents)
         self.nav_box = Gtk.Box(spacing=0, valign=Gtk.Align.CENTER)
@@ -162,16 +175,62 @@ class EmulatorToolbar:
             )
             self.volume.items.append(btn)
 
-        # Sync Group popover (opened from Emulator Menu, anchored to 3-dot button)
+        # Top-level Multi-Instance Sync Group button with live master/follower/paused badges
         self.sync_popover = SyncPopover(window.sync_bridge)
-        self.sync_popover.set_parent(self.more)
         self.sync_popover.connect("closed", lambda *_: self.window.canvas.grab_focus())
+        self._sync_btn_box = Gtk.Box(spacing=4, valign=Gtk.Align.CENTER)
+        self._sync_icon = Gtk.Image(icon_name="network-workgroup-symbolic")
+        self._sync_badge = Gtk.Label(visible=False)
+        self._sync_badge.add_css_class("caption")
+        self._sync_badge.add_css_class("numeric")
+        self._sync_btn_box.append(self._sync_icon)
+        self._sync_btn_box.append(self._sync_badge)
+        self.sync_button = Gtk.MenuButton(
+            tooltip_text=_("Multi-Instance Sync Group"),
+            popover=self.sync_popover,
+            focus_on_click=False,
+        )
+        self.sync_button.set_child(self._sync_btn_box)
+        set_accessible_label(self.sync_button, _("Multi-Instance Sync Group"))
+        self.header.pack_end(self.sync_button)
 
         # Key mapping popover
         self.mapping = self._popover_button("mapping-keyboard-symbolic", _("Key Mapping (F1)"))
         self.header.pack_end(self.mapping)
         self.mapping_panel = MappingPanel(window, self.mapping)
         self.editor = MappingEditorBar(window)
+
+        # One-click quick utility buttons (collapsed in compact mode)
+        self.quick_tools_box = Gtk.Box(spacing=0, valign=Gtk.Align.CENTER)
+        self.quick_tools_box.add_css_class("linked")
+        self.screenshot_button = _icon_button(
+            "camera-photo-symbolic",
+            _("Screenshot (F9)"),
+            window.tools.screenshot,
+        )
+        self.rotate_button = _icon_button(
+            "object-rotate-right-symbolic",
+            _("Rotate Display (Ctrl+R)"),
+            lambda: window.run_device_action(window.tools.rotate),
+        )
+        self.media_button = _icon_button(
+            "folder-pictures-symbolic",
+            _("Media & App Manager"),
+            window.open_media_manager,
+        )
+        self.install_button = _icon_button(
+            "system-software-install-symbolic",
+            _("Install App Package…"),
+            window.tools.install_apk,
+        )
+        for quick_btn in (
+            self.screenshot_button,
+            self.rotate_button,
+            self.media_button,
+            self.install_button,
+        ):
+            self.quick_tools_box.append(quick_btn)
+        self.header.pack_end(self.quick_tools_box)
 
         self.chrome = Gtk.Stack(vhomogeneous=False, hhomogeneous=False)
         self.chrome.add_named(row, "normal")
@@ -194,7 +253,7 @@ class EmulatorToolbar:
         return False
 
     def open_sync_popover(self) -> None:
-        GLib.idle_add(lambda: (self.sync_popover.popup(), GLib.SOURCE_REMOVE)[1])
+        GLib.idle_add(lambda: (self.sync_button.popup(), GLib.SOURCE_REMOVE)[1])
 
     def set_eco_state(self, enabled: bool) -> None:
         with self.eco_button.handler_block(self._eco_handler):
@@ -211,19 +270,56 @@ class EmulatorToolbar:
 
     def set_sync_indicator(self, active: bool, count: int) -> None:
         if active:
-            self.more.add_css_class("accent")
-            self.more.set_tooltip_text(
-                _("Emulator Menu — Sync Active ({n} follower(s))").format(n=count)
+            self.sync_button.add_css_class("accent")
+            self.sync_button.remove_css_class("warning")
+            self._sync_badge.set_label(str(count))
+            self._sync_badge.set_visible(count > 0)
+            self.sync_button.set_tooltip_text(
+                _("Sync Group — Master ({n} follower(s))").format(n=count)
             )
         else:
-            self.more.remove_css_class("accent")
-            self.more.set_tooltip_text(_("Emulator Menu"))
+            self.sync_button.remove_css_class("accent")
+            self.sync_button.remove_css_class("warning")
+            self._sync_badge.set_visible(False)
+            self.sync_button.set_tooltip_text(_("Multi-Instance Sync Group"))
+
+    def set_sync_status(self, status: SyncStatus) -> None:
+        self.sync_button.remove_css_class("accent")
+        self.sync_button.remove_css_class("warning")
+        if status.connection == SyncConnectionState.RECONNECTING:
+            self.sync_button.add_css_class("warning")
+            self._sync_badge.set_label("…")
+            self._sync_badge.set_visible(True)
+            self.sync_button.set_tooltip_text(_("Sync Group — Reconnecting…"))
+        elif status.role == SyncRoleState.MASTER:
+            self.sync_button.add_css_class("accent")
+            self._sync_badge.set_label(f"M:{status.follower_count}")
+            self._sync_badge.set_visible(True)
+            self.sync_button.set_tooltip_text(
+                _("Sync Group — Master ({n} follower(s), Ctrl+Shift+S to pause)").format(
+                    n=status.follower_count
+                )
+            )
+        elif status.role == SyncRoleState.PAUSED:
+            self.sync_button.add_css_class("warning")
+            self._sync_badge.set_label(_("Paused"))
+            self._sync_badge.set_visible(True)
+            self.sync_button.set_tooltip_text(_("Sync Group — Paused (Ctrl+Shift+S to resume)"))
+        elif status.role == SyncRoleState.FOLLOWER:
+            self.sync_button.add_css_class("accent")
+            self._sync_badge.set_label(_("F"))
+            self._sync_badge.set_visible(True)
+            self.sync_button.set_tooltip_text(_("Sync Group — Receiving synced input (Follower)"))
+        else:
+            self._sync_badge.set_visible(False)
+            self.sync_button.set_tooltip_text(_("Multi-Instance Sync Group"))
 
     def set_compact(self, compact: bool) -> None:
         self.editor.compact(compact)
         if self.tabs.compact == compact:
             return
         self.nav_box.set_visible(not compact)
+        self.quick_tools_box.set_visible(not compact)
         self.fullscreen_button.set_visible(not compact)
         self.tabs.set_compact(compact)
 
@@ -292,6 +388,7 @@ class EmulatorToolbar:
             ("media-manager", window.open_media_manager),
             ("screenshot", tools.screenshot),
             ("record", tools.toggle_record),
+            ("recording-settings", window.open_recording_settings),
             ("mapping", self.mapping.popup),
             ("profiles", window.open_profiles),
             ("desktop-ime", window.ime_setup.configure),
@@ -333,6 +430,7 @@ class EmulatorToolbar:
         quick_sec.append(_("Media Manager…"), "emulator.media-manager")
         quick_sec.append(_("Screenshot"), "emulator.screenshot")
         quick_sec.append(_("Start / Stop Screen Recording"), "emulator.record")
+        quick_sec.append(_("Recording Settings…"), "emulator.recording-settings")
         quick_sec.append(_("Virtual Location…"), "emulator.location")
         quick_sec.append(_("Multi-Instance Sync Group"), "emulator.sync-group")
         root_menu.append_section(None, quick_sec)

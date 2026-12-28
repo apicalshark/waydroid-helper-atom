@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import configparser
 import contextlib
 import fcntl
+import io
 import json
 import os
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, TypeVar
+from weakref import WeakKeyDictionary
+
+_T = TypeVar("_T")
+_ASYNC_FILE_LOCKS: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
+    WeakKeyDictionary()
+)
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -58,6 +67,60 @@ def locked_update(path: Path, *, lock_path: Path | None = None) -> Iterator[None
     """Serialize a read-modify-write cycle on `path` using a sibling advisory lockfile."""
     with file_lock(lock_path or sibling_lock_path(path)):
         yield
+
+
+@contextlib.asynccontextmanager
+async def async_file_lock(lock_path: Path, *, poll_interval: float = 0.02) -> AsyncIterator[None]:
+    """Non-blocking cross-process `fcntl.flock` serialized in-process by an `asyncio.Lock`."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    loop = asyncio.get_running_loop()
+    loop_locks = _ASYNC_FILE_LOCKS.setdefault(loop, {})
+    key = str(lock_path.resolve())
+    inproc = loop_locks.setdefault(key, asyncio.Lock())
+    async with inproc:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(poll_interval)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def locked_ini_update(
+    path: Path,
+    mutator: Callable[[configparser.ConfigParser], _T],
+    *,
+    lock_path: Path | None = None,
+    case_sensitive: bool = True,
+    mode: int | None = None,
+) -> _T:
+    """Atomically read-modify-write an INI file under a sibling advisory lock.
+
+    Uses `ConfigParser(interpolation=None)` so raw `%` characters in Android properties
+    or URLs never trigger interpolation errors.
+    """
+    with locked_update(path, lock_path=lock_path):
+        parser = configparser.ConfigParser(interpolation=None)
+        if case_sensitive:
+            parser.optionxform = str  # type: ignore[assignment]
+        if path.is_file():
+            try:
+                parser.read(path, encoding="utf-8")
+            except configparser.Error:
+                pass
+        result = mutator(parser)
+        buf = io.StringIO()
+        parser.write(buf)
+        atomic_write_text(path, buf.getvalue(), mode=mode)
+        return result
 
 
 @contextlib.contextmanager

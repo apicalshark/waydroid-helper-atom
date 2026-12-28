@@ -153,9 +153,11 @@ class VirtualLocationWindow(Adw.Dialog):
         clear_act = Gio.SimpleAction.new("clear", None)
         clear_act.connect("activate", lambda *_: self._change(False))
         loc_actions.add_action(clear_act)
+        self._clear_action = clear_act
         save_fav_act = Gio.SimpleAction.new("save-favorite", None)
         save_fav_act.connect("activate", lambda *_: self._save_current_favorite())
         loc_actions.add_action(save_fav_act)
+        self._save_fav_action = save_fav_act
         self.insert_action_group("location", loc_actions)
         loc_menu = Gio.Menu()
         loc_menu.append(_("Save Current Location to Favorites"), "location.save-favorite")
@@ -277,6 +279,10 @@ class VirtualLocationWindow(Adw.Dialog):
             return
         self.closed = True
         self._cancel_search()
+        if self.service.route_player._on_progress == self._on_route_progress:
+            self.service.route_player._on_progress = None
+        if self.service.route_player._on_error == self._on_route_error:
+            self.service.route_player._on_error = None
         self.results.unparent()
 
     def _cancel_search(self, *_) -> None:
@@ -313,6 +319,16 @@ class VirtualLocationWindow(Adw.Dialog):
     def _show_history(self, _popover: Gtk.Popover) -> None:
         self._choices(self.history_popover, self.service.history, _("No recent locations"))
 
+    def _save_current_favorite(self, name: str | None = None) -> bool:
+        """Save the currently selected location to favorites; returns True if saved."""
+        if self.selection is None:
+            self._toast(_("Select a location on the map first."))
+            return False
+        label = (name or "").strip() or self.selection.name or self._coordinates(self.selection)
+        self.service.add_favorite(replace(self.selection, name=label))
+        self._toast(_("Saved favorite '{name}'").format(name=label))
+        return True
+
     def _show_favorites(self, _popover: Gtk.Popover) -> None:
         box = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
@@ -336,12 +352,8 @@ class VirtualLocationWindow(Adw.Dialog):
         save_btn.set_sensitive(self.selection is not None)
 
         def _on_save_fav(*_a) -> None:
-            if self.selection is None:
-                return
-            label = name_entry.get_text().strip() or self._coordinates(self.selection)
-            self.service.add_favorite(replace(self.selection, name=label))
-            self._toast(_("Saved favorite '{name}'").format(name=label))
-            self._show_favorites(self.favorites_popover)
+            if self._save_current_favorite(name_entry.get_text()):
+                self._show_favorites(self.favorites_popover)
 
         save_btn.connect("clicked", _on_save_fav)
         name_entry.connect("activate", _on_save_fav)
@@ -424,7 +436,40 @@ class VirtualLocationWindow(Adw.Dialog):
         group.add(ctrl_row)
 
         self.route_popover.set_child(group)
+        self.route_popover.connect("show", self._hydrate_route_popover)
         self.service.route_player._on_progress = self._on_route_progress
+        self.service.route_player._on_error = self._on_route_error
+        self._hydrate_route_popover()
+
+    def _hydrate_route_popover(self, *_args) -> None:
+        player = self.service.route_player
+        total = len(player.waypoints)
+        if total > 0:
+            name = player.route_name or _("Loaded route")
+            self._route_file_row.set_subtitle(
+                _("{name} ({n} waypoints)").format(name=name, n=total)
+            )
+            self._route_play_btn.set_sensitive(True)
+        else:
+            self._route_file_row.set_subtitle(_("No route loaded"))
+            self._route_play_btn.set_sensitive(False)
+        self._route_speed_row.set_value(player.speed_mps)
+        self._route_loop_row.set_active(bool(player.loop))
+        if player.is_playing:
+            self._route_play_btn.set_label(_("Stop Route"))
+            self._route_status_row.set_subtitle(
+                _("Waypoint {cur} / {tot}").format(cur=max(1, player.current_index), tot=total)
+            )
+        else:
+            self._route_play_btn.set_label(_("Play Route"))
+            self._route_status_row.set_subtitle(_("Idle"))
+
+    def _on_route_error(self, exc: Exception) -> None:
+        if self.closed:
+            return
+        self._route_play_btn.set_label(_("Play Route"))
+        self._route_status_row.set_subtitle(_("Error"))
+        self._toast(str(exc))
 
     def _pick_route_file(self) -> None:
         dialog = Gtk.FileDialog(title=_("Load GPX or KML Route"))
@@ -585,6 +630,8 @@ class VirtualLocationWindow(Adw.Dialog):
         self.summary.set_tooltip_text(place.name if place and place.name else summary)
         self.apply_button.set_sensitive(place is not None and not self.busy)
         self.clear_button.set_sensitive(self.service.enabled and not self.busy)
+        self._clear_action.set_enabled(self.service.enabled and not self.busy)
+        self._save_fav_action.set_enabled(place is not None and not self.busy)
 
     def _toast(self, text: str) -> None:
         if not self.closed:

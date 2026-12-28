@@ -14,15 +14,18 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, GLib, Gtk
 
-from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
+from waydroid_aio.core.display_presets import (
+    DISPLAY_DPI_BOUNDS,
+    DISPLAY_HEIGHT_BOUNDS,
+    DISPLAY_PRESETS,
+    DISPLAY_WIDTH_BOUNDS,
+)
+from waydroid_aio.core.instance_store import (
+    InstanceConfig,
+    InstanceOperationCancelled,
+    InstanceStore,
+)
 from waydroid_aio.ui.a11y import set_accessible_label
-
-DISPLAY_PRESETS: list[tuple[str, int, int, int]] = [
-    (_("Landscape 1080p (1920×1080 · 240 dpi)"), 1920, 1080, 240),
-    (_("Landscape 720p (1280×720 · 160 dpi)"), 1280, 720, 160),
-    (_("Portrait Phone (1080×1920 · 320 dpi)"), 1080, 1920, 320),
-    (_("Tablet 16:10 (1600×1000 · 240 dpi)"), 1600, 1000, 240),
-]
 
 
 class NewInstanceDialog(Adw.Dialog):
@@ -117,17 +120,21 @@ class NewInstanceDialog(Adw.Dialog):
         init_h = clone_source.height if clone_source else DISPLAY_PRESETS[0][2]
         init_dpi = clone_source.dpi if clone_source else DISPLAY_PRESETS[0][3]
 
-        self.width_row = Adw.SpinRow.new_with_range(360, 3840, 10)
+        self.width_row = Adw.SpinRow.new_with_range(
+            DISPLAY_WIDTH_BOUNDS[0], DISPLAY_WIDTH_BOUNDS[1], 10
+        )
         self.width_row.set_title(_("Width (px)"))
         self.width_row.set_value(init_w)
         display_group.add(self.width_row)
 
-        self.height_row = Adw.SpinRow.new_with_range(360, 3840, 10)
+        self.height_row = Adw.SpinRow.new_with_range(
+            DISPLAY_HEIGHT_BOUNDS[0], DISPLAY_HEIGHT_BOUNDS[1], 10
+        )
         self.height_row.set_title(_("Height (px)"))
         self.height_row.set_value(init_h)
         display_group.add(self.height_row)
 
-        self.dpi_row = Adw.SpinRow.new_with_range(120, 640, 20)
+        self.dpi_row = Adw.SpinRow.new_with_range(DISPLAY_DPI_BOUNDS[0], DISPLAY_DPI_BOUNDS[1], 20)
         self.dpi_row.set_title(_("Density (DPI)"))
         self.dpi_row.set_value(init_dpi)
         display_group.add(self.dpi_row)
@@ -324,6 +331,11 @@ class NewInstanceDialog(Adw.Dialog):
                 progress_cb=_on_progress,
                 cancel_event=self._cancel_event,
             )
+        except InstanceOperationCancelled:
+            self._cancel_event = None
+            self._set_busy(False)
+            self.toast_overlay.add_toast(Adw.Toast.new(_("Android Instance clone cancelled.")))
+            return
         except Exception as exc:
             self._cancel_event = None
             self._set_busy(False)

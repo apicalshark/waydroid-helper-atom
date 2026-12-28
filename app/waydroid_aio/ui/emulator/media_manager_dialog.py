@@ -222,6 +222,21 @@ class MediaManagerDialog(Adw.Dialog):
         scrolled.set_child(self.file_list)
         self._content_stack.add_named(scrolled, "list")
 
+        self._files_status = Adw.StatusPage(
+            icon_name="folder-symbolic",
+            title=_("Empty Folder"),
+            description="",
+        )
+        self._files_status_btn = Gtk.Button(
+            label=_("Retry"),
+            halign=Gtk.Align.CENTER,
+            visible=False,
+        )
+        self._files_status_btn.add_css_class("pill")
+        self._files_status_btn.connect("clicked", self._on_files_status_action)
+        self._files_status.set_child(self._files_status_btn)
+        self._content_stack.add_named(self._files_status, "status")
+
         content_box.append(self._content_stack)
         tv.set_content(content_box)
 
@@ -244,6 +259,8 @@ class MediaManagerDialog(Adw.Dialog):
 
     def _build_apps_tab(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0, hexpand=True, vexpand=True)
+        self._cached_apps: list[InstalledApp] = []
+        self._app_search_query = ""
 
         bar = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
@@ -258,12 +275,16 @@ class MediaManagerDialog(Adw.Dialog):
         install_btn.connect("clicked", lambda *_: self._pick_install_packages())
         bar.append(install_btn)
 
+        self._app_search_entry = Gtk.SearchEntry(
+            placeholder_text=_("Search installed apps…"),
+            hexpand=True,
+        )
+        self._app_search_entry.connect("search-changed", self._on_app_search_changed)
+        bar.append(self._app_search_entry)
+
         sys_check = Gtk.CheckButton(label=_("Show System Apps"))
         sys_check.connect("toggled", self._on_system_apps_toggled)
         bar.append(sys_check)
-
-        spacer = Gtk.Box(hexpand=True)
-        bar.append(spacer)
 
         refresh_apps = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh Apps"))
         refresh_apps.connect("clicked", lambda *_: asyncio.create_task(self.refresh_apps()))
@@ -291,8 +312,72 @@ class MediaManagerDialog(Adw.Dialog):
         scroll.set_child(self.apps_list)
         self._apps_stack.add_named(scroll, "list")
 
+        self._apps_status = Adw.StatusPage(
+            icon_name="system-software-install-symbolic",
+            title=_("No Apps Found"),
+            description="",
+        )
+        self._apps_status_btn = Gtk.Button(
+            label=_("Retry"),
+            halign=Gtk.Align.CENTER,
+            visible=False,
+        )
+        self._apps_status_btn.add_css_class("pill")
+        self._apps_status_btn.connect("clicked", self._on_apps_status_action)
+        self._apps_status.set_child(self._apps_status_btn)
+        self._apps_stack.add_named(self._apps_status, "status")
+
         box.append(self._apps_stack)
         return box
+
+    def _on_app_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        self._app_search_query = entry.get_text().strip().lower()
+        self._render_apps_list()
+
+    def _on_files_status_action(self, *_args) -> None:
+        if self._search_query:
+            self._search_query = ""
+            self._search_entry.set_text("")
+        asyncio.create_task(self.refresh())
+
+    def _on_apps_status_action(self, *_args) -> None:
+        if self._app_search_query:
+            self._app_search_query = ""
+            self._app_search_entry.set_text("")
+            self._render_apps_list()
+            return
+        asyncio.create_task(self.refresh_apps())
+
+    def _show_files_status(
+        self, title: str, description: str = "", *, icon: str = "folder-symbolic", button: str = ""
+    ) -> None:
+        self._files_status.set_icon_name(icon)
+        self._files_status.set_title(title)
+        self._files_status.set_description(description)
+        if button:
+            self._files_status_btn.set_label(button)
+            self._files_status_btn.set_visible(True)
+        else:
+            self._files_status_btn.set_visible(False)
+        self._content_stack.set_visible_child_name("status")
+
+    def _show_apps_status(
+        self,
+        title: str,
+        description: str = "",
+        *,
+        icon: str = "system-software-install-symbolic",
+        button: str = "",
+    ) -> None:
+        self._apps_status.set_icon_name(icon)
+        self._apps_status.set_title(title)
+        self._apps_status.set_description(description)
+        if button:
+            self._apps_status_btn.set_label(button)
+            self._apps_status_btn.set_visible(True)
+        else:
+            self._apps_status_btn.set_visible(False)
+        self._apps_stack.set_visible_child_name("status")
 
     def _on_top_tab_changed(self, stack: Adw.ViewStack, _pspec) -> None:
         if stack.get_visible_child_name() == "apps":
@@ -450,16 +535,22 @@ class MediaManagerDialog(Adw.Dialog):
                 if gen != self._refresh_gen:
                     return
                 self._clear_list()
-                self._add_placeholder(_("Could not read host folder: {err}").format(err=exc))
-                self._content_stack.set_visible_child_name("list")
+                self._show_files_status(
+                    _("Could not read host folder"),
+                    str(exc),
+                    icon="dialog-error-symbolic",
+                    button=_("Retry"),
+                )
                 return
 
             if gen != self._refresh_gen:
                 return
             self._clear_list()
             if not entries:
-                self._add_placeholder(_("No files in the host shared folder yet."))
-                self._content_stack.set_visible_child_name("list")
+                self._show_files_status(
+                    _("Host Shared Folder is Empty"),
+                    _("Files placed in the host shared folder will appear here."),
+                )
                 return
             for local_path in entries:
                 try:
@@ -492,21 +583,30 @@ class MediaManagerDialog(Adw.Dialog):
             if gen != self._refresh_gen:
                 return
             self._clear_list()
-            self._add_placeholder(_("Could not read {dir}: {err}").format(dir=remote_dir, err=exc))
-            self._content_stack.set_visible_child_name("list")
+            self._show_files_status(
+                _("Could not read Android folder"),
+                f"{remote_dir}: {exc}",
+                icon="dialog-error-symbolic",
+                button=_("Retry"),
+            )
             return
 
         if gen != self._refresh_gen:
             return
         self._clear_list()
         if not all_entries:
-            msg = (
-                _("No matches for '{q}' in {dir}").format(q=self._search_query, dir=remote_dir)
-                if self._search_query
-                else _("Folder is empty: {dir}").format(dir=remote_dir)
-            )
-            self._add_placeholder(msg)
-            self._content_stack.set_visible_child_name("list")
+            if self._search_query:
+                self._show_files_status(
+                    _("No Matching Files"),
+                    _("No matches for '{q}' in {dir}").format(q=self._search_query, dir=remote_dir),
+                    icon="edit-find-symbolic",
+                    button=_("Clear Search"),
+                )
+            else:
+                self._show_files_status(
+                    _("Folder is Empty"),
+                    remote_dir,
+                )
             return
 
         sorted_entries = sorted(all_entries, key=lambda e: (not e.is_dir, e.name.lower()))
@@ -592,23 +692,46 @@ class MediaManagerDialog(Adw.Dialog):
         except Exception as exc:
             if gen != self._apps_gen:
                 return
+            self._cached_apps = []
             self._clear_apps_list()
-            row = Adw.ActionRow(
-                title=GLib.markup_escape_text(_("Could not load apps: {err}").format(err=exc))
+            self._show_apps_status(
+                _("Could not load apps"),
+                str(exc),
+                icon="dialog-error-symbolic",
+                button=_("Retry"),
             )
-            row.set_sensitive(False)
-            self.apps_list.append(row)
-            self._apps_stack.set_visible_child_name("list")
             return
 
         if gen != self._apps_gen:
             return
+        self._cached_apps = apps
+        self._render_apps_list()
+
+    def _render_apps_list(self) -> None:
         self._clear_apps_list()
+        query = self._app_search_query
+        if query:
+            apps = [
+                a
+                for a in self._cached_apps
+                if query in a.display_name.lower() or query in a.package.lower()
+            ]
+        else:
+            apps = list(self._cached_apps)
+
         if not apps:
-            row = Adw.ActionRow(title=_("No installed apps found."))
-            row.set_sensitive(False)
-            self.apps_list.append(row)
-            self._apps_stack.set_visible_child_name("list")
+            if query:
+                self._show_apps_status(
+                    _("No Matching Apps"),
+                    _("No installed apps match '{q}'.").format(q=query),
+                    icon="edit-find-symbolic",
+                    button=_("Clear Search"),
+                )
+            else:
+                self._show_apps_status(
+                    _("No Installed Apps Found"),
+                    _("Install an App Package or toggle Show System Apps."),
+                )
             return
 
         for app in apps:
@@ -616,6 +739,40 @@ class MediaManagerDialog(Adw.Dialog):
                 title=GLib.markup_escape_text(app.display_name),
                 subtitle=GLib.markup_escape_text(app.package),
             )
+
+            launch_btn = Gtk.Button(
+                icon_name="media-playback-start-symbolic",
+                tooltip_text=_("Launch App"),
+                valign=Gtk.Align.CENTER,
+            )
+            launch_btn.add_css_class("flat")
+            launch_btn.connect(
+                "clicked", lambda _b, a=app: asyncio.create_task(self._launch_app(a))
+            )
+            row.add_suffix(launch_btn)
+
+            stop_btn = Gtk.Button(
+                icon_name="process-stop-symbolic",
+                tooltip_text=_("Force Stop"),
+                valign=Gtk.Align.CENTER,
+            )
+            stop_btn.add_css_class("flat")
+            stop_btn.connect(
+                "clicked", lambda _b, a=app: asyncio.create_task(self._force_stop_app(a))
+            )
+            row.add_suffix(stop_btn)
+
+            cache_btn = Gtk.Button(
+                icon_name="edit-clear-symbolic",
+                tooltip_text=_("Clear Cache (preserves login & data)"),
+                valign=Gtk.Align.CENTER,
+            )
+            cache_btn.add_css_class("flat")
+            cache_btn.connect(
+                "clicked", lambda _b, a=app: asyncio.create_task(self._clear_app_cache(a))
+            )
+            row.add_suffix(cache_btn)
+
             shortcut_btn = Gtk.Button(
                 icon_name="emblem-symbolic-link-symbolic",
                 tooltip_text=_("Export Desktop Shortcut"),
@@ -644,6 +801,27 @@ class MediaManagerDialog(Adw.Dialog):
 
             self.apps_list.append(row)
         self._apps_stack.set_visible_child_name("list")
+
+    async def _launch_app(self, app: InstalledApp) -> None:
+        try:
+            await self.app_service.launch_app(app.package)
+            self._toast(_("Launched {name}").format(name=app.display_name))
+        except Exception as exc:
+            self._toast(_("Could not launch {name}: {err}").format(name=app.display_name, err=exc))
+
+    async def _force_stop_app(self, app: InstalledApp) -> None:
+        try:
+            await self.app_service.force_stop(app.package)
+            self._toast(_("Force stopped {name}").format(name=app.display_name))
+        except Exception as exc:
+            self._toast(_("Force stop failed: {err}").format(err=exc))
+
+    async def _clear_app_cache(self, app: InstalledApp) -> None:
+        try:
+            await self.app_service.clear_cache(app.package)
+            self._toast(_("Cleared cache for {name}").format(name=app.display_name))
+        except Exception as exc:
+            self._toast(_("Clear cache failed: {err}").format(err=exc))
 
     def _clear_list(self) -> None:
         while child := self.file_list.get_first_child():

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import configparser
+import errno
+import fcntl
 import io
 import json
 import os
 import re
 import shutil
+import stat
 import tarfile
 import tempfile
 import threading
@@ -21,12 +24,14 @@ from .atomic_fs import (
     atomic_copy_file,
     atomic_write_json,
     atomic_write_stream,
-    atomic_write_text,
     backup_corrupt_file,
     file_lock,
     fsync_dir,
+    locked_ini_update,
+    sibling_lock_path,
 )
 from .base_image_service import BaseImageService
+from .device_profiles import regenerate_device_identity_in_cfg
 
 
 class InstanceOperationCancelled(RuntimeError):
@@ -36,6 +41,124 @@ class InstanceOperationCancelled(RuntimeError):
 _BACKUP_ALLOWED_TOP_LEVEL = frozenset(
     {"backup-meta.json", "data", "overlay", "overlay_rw", "helper-config", "waydroid.cfg"}
 )
+_FICLONE = 0x40049409
+_FICLONE_UNSUPPORTED_ERRNOS = frozenset(
+    {
+        errno.EOPNOTSUPP,
+        errno.EXDEV,
+        errno.EINVAL,
+        errno.ENOSYS,
+        errno.EPERM,
+        errno.EACCES,
+        errno.EISDIR,
+        errno.EBADF,
+        errno.EROFS,
+    }
+)
+_CLONE_CHUNK_BYTES = 1024 * 1024
+_MAX_BACKUP_META_BYTES = 1024 * 1024
+_MAX_BACKUP_MEMBERS = 250_000
+_MAX_BACKUP_FILE_BYTES = 16 * 1024**3
+_MAX_BACKUP_TOTAL_BYTES = 64 * 1024**3
+_BACKUP_FREE_SPACE_MARGIN_BYTES = 256 * 1024**2
+
+
+def _copy_file_reflink_or_chunked(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    reflink_state: list[bool],
+    cancel_event: threading.Event | None = None,
+) -> int:
+    """Copy a regular file using Linux FICLONE reflink when supported, else cancellable chunks."""
+    st = os.lstat(src_path)
+    mode = stat.S_IMODE(st.st_mode)
+    copied = 0
+    with src_path.open("rb") as src_fh, dst_path.open("wb") as dst_fh:
+        if reflink_state[0]:
+            try:
+                fcntl.ioctl(dst_fh.fileno(), _FICLONE, src_fh.fileno())
+                copied = st.st_size
+            except OSError as exc:
+                if exc.errno in _FICLONE_UNSUPPORTED_ERRNOS:
+                    reflink_state[0] = False
+                else:
+                    raise
+        if not reflink_state[0]:
+            while True:
+                _check_cancelled(cancel_event, "Clone")
+                chunk = src_fh.read(_CLONE_CHUNK_BYTES)
+                if not chunk:
+                    break
+                dst_fh.write(chunk)
+                copied += len(chunk)
+    try:
+        os.chmod(dst_path, mode)
+    except OSError:
+        pass
+    try:
+        os.utime(dst_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    except OSError:
+        pass
+    return copied
+
+
+def _copy_tree_reflink(
+    src_root: Path,
+    dst_root: Path,
+    *,
+    reflink_state: list[bool],
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+    stats: list[int] | None = None,
+) -> None:
+    """Copy a directory tree with FICLONE reflinks and cancellable chunked fallback."""
+    dst_root.mkdir(parents=True, exist_ok=True)
+    counters = stats if stats is not None else [0, 0]  # [files_copied, bytes_copied]
+    last_emit = [time.monotonic()]
+
+    def _emit_throttled(force: bool = False) -> None:
+        if on_progress is None:
+            return
+        now = time.monotonic()
+        if force or (now - last_emit[0]) >= 0.1 or counters[0] % 100 == 0:
+            last_emit[0] = now
+            on_progress(counters[0], counters[1])
+
+    stack: list[tuple[Path, Path]] = [(src_root, dst_root)]
+    while stack:
+        _check_cancelled(cancel_event, "Clone")
+        cur_src, cur_dst = stack.pop()
+        cur_dst.mkdir(parents=True, exist_ok=True)
+        with os.scandir(cur_src) as it:
+            for entry in it:
+                _check_cancelled(cancel_event, "Clone")
+                src_p = Path(entry.path)
+                dst_p = cur_dst / entry.name
+                if entry.is_symlink():
+                    if dst_p.exists() or dst_p.is_symlink():
+                        dst_p.unlink()
+                    os.symlink(os.readlink(src_p), dst_p)
+                    counters[0] += 1
+                    _emit_throttled()
+                elif entry.is_dir(follow_symlinks=False):
+                    dst_p.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.chmod(dst_p, stat.S_IMODE(entry.stat(follow_symlinks=False).st_mode))
+                    except OSError:
+                        pass
+                    stack.append((src_p, dst_p))
+                elif entry.is_file(follow_symlinks=False):
+                    copied = _copy_file_reflink_or_chunked(
+                        src_p,
+                        dst_p,
+                        reflink_state=reflink_state,
+                        cancel_event=cancel_event,
+                    )
+                    counters[0] += 1
+                    counters[1] += copied
+                    _emit_throttled()
+    _emit_throttled(force=True)
 
 
 def _validate_dimensions(width: int, height: int, dpi: int) -> None:
@@ -92,6 +215,8 @@ class InstanceConfig:
     cpu_cores: int | None = None
     ram_limit_mb: int | None = None
     fps_limit: int | None = None
+    eco_fps_limit: int = 15
+    eco_cpu_quota: int = 25
     device_profile: str = "Waydroid"
     custom_brand: str = ""
     custom_model: str = ""
@@ -152,6 +277,8 @@ class InstanceConfig:
             cpu_cores=_opt_int(data.get("cpu_cores")),
             ram_limit_mb=_opt_int(data.get("ram_limit_mb")),
             fps_limit=_opt_int(data.get("fps_limit")),
+            eco_fps_limit=max(5, min(60, int(data.get("eco_fps_limit") or 15))),
+            eco_cpu_quota=max(5, min(100, int(data.get("eco_cpu_quota") or 25))),
             device_profile=str(data.get("device_profile") or "Waydroid"),
             custom_brand=str(data.get("custom_brand") or ""),
             custom_model=str(data.get("custom_model") or ""),
@@ -292,20 +419,17 @@ class InstanceStore:
     ) -> None:
         inst_dir = target_dir or cfg.instance_dir(self.aio_home)
         cfg_path = inst_dir / "waydroid.cfg"
-        parser = configparser.ConfigParser()
-        parser.optionxform = str  # type: ignore[assignment]
-        if cfg_path.is_file():
-            parser.read(cfg_path, encoding="utf-8")
-        if not parser.has_section("waydroid"):
-            parser.add_section("waydroid")
-        if not parser.has_section("properties"):
-            parser.add_section("properties")
-        parser.set("waydroid", "images_path", str(cfg.effective_images_path(self.aio_home)))
-        parser.set("waydroid", "work_dir", str(cfg.instance_dir(self.aio_home)))
-        parser.set("waydroid", "slot", str(cfg.slot))
-        buf = io.StringIO()
-        parser.write(buf)
-        atomic_write_text(cfg_path, buf.getvalue())
+
+        def _mutate(parser: configparser.ConfigParser) -> None:
+            if not parser.has_section("waydroid"):
+                parser.add_section("waydroid")
+            if not parser.has_section("properties"):
+                parser.add_section("properties")
+            parser.set("waydroid", "images_path", str(cfg.effective_images_path(self.aio_home)))
+            parser.set("waydroid", "work_dir", str(cfg.instance_dir(self.aio_home)))
+            parser.set("waydroid", "slot", str(cfg.slot))
+
+        locked_ini_update(cfg_path, _mutate)
 
     def create_instance(
         self,
@@ -404,19 +528,47 @@ class InstanceStore:
             for sub in ("lxc", "overlay", "overlay_rw", "data", "helper-config"):
                 (staging_dir / sub).mkdir(parents=True, exist_ok=True)
             folders = ("data", "overlay", "overlay_rw", "helper-config")
+            reflink_state = [True]
+            copy_stats = [0, 0]
             for idx, folder in enumerate(folders):
                 _check_cancelled(cancel_event, "Clone")
+                base_frac = 0.1 + 0.75 * (idx / len(folders))
+                next_frac = 0.1 + 0.75 * ((idx + 1) / len(folders))
                 if progress_cb:
-                    progress_cb(0.1 + 0.75 * (idx / len(folders)), f"Copying {folder}…")
+                    progress_cb(base_frac, f"Copying {folder}…")
                 src_sub = src_dir / folder
                 dst_sub = staging_dir / folder
                 if src_sub.is_dir():
-                    shutil.copytree(src_sub, dst_sub, dirs_exist_ok=True, symlinks=True)
+
+                    def _on_copy_progress(
+                        files_n: int,
+                        bytes_n: int,
+                        _folder: str = folder,
+                        _base: float = base_frac,
+                        _next: float = next_frac,
+                    ) -> None:
+                        if progress_cb:
+                            mb = bytes_n / (1024 * 1024)
+                            frac = min(_next - 0.01, _base + (_next - _base) * 0.5)
+                            progress_cb(
+                                frac,
+                                f"Copying {_folder}… ({files_n} files, {mb:.1f} MiB)",
+                            )
+
+                    _copy_tree_reflink(
+                        src_sub,
+                        dst_sub,
+                        reflink_state=reflink_state,
+                        cancel_event=cancel_event,
+                        on_progress=_on_copy_progress if progress_cb else None,
+                        stats=copy_stats,
+                    )
 
             _check_cancelled(cancel_event, "Clone")
             src_cfg = src_dir / "waydroid.cfg"
             if src_cfg.is_file():
                 atomic_copy_file(src_cfg, staging_dir / "waydroid.cfg")
+            regenerate_device_identity_in_cfg(staging_dir / "waydroid.cfg")
 
             if progress_cb:
                 progress_cb(0.92, "Committing cloned Android Instance…")
@@ -477,6 +629,8 @@ class InstanceStore:
         cpu_cores: object = ...,
         ram_limit_mb: object = ...,
         fps_limit: object = ...,
+        eco_fps_limit: object = ...,
+        eco_cpu_quota: object = ...,
         device_profile: str | None = None,
         custom_brand: str | None = None,
         custom_model: str | None = None,
@@ -509,6 +663,10 @@ class InstanceStore:
                 cfg.ram_limit_mb = int(str(ram_limit_mb)) if ram_limit_mb is not None else None
             if fps_limit is not ...:
                 cfg.fps_limit = int(str(fps_limit)) if fps_limit is not None else None
+            if eco_fps_limit is not ... and eco_fps_limit is not None:
+                cfg.eco_fps_limit = max(5, min(60, int(str(eco_fps_limit))))
+            if eco_cpu_quota is not ... and eco_cpu_quota is not None:
+                cfg.eco_cpu_quota = max(5, min(100, int(str(eco_cpu_quota))))
             if device_profile is not None:
                 cfg.device_profile = str(device_profile)
             if custom_brand is not None:
@@ -530,14 +688,23 @@ class InstanceStore:
             return
         if not os.access(inst_dir.parent, os.W_OK | os.X_OK):
             raise PermissionError(f"No write permission on {inst_dir.parent}")
-        for root, dirs, _files in os.walk(inst_dir, followlinks=False):
-            root_path = Path(root)
-            if not os.access(root_path, os.W_OK | os.X_OK):
-                raise PermissionError(f"No write permission on {root_path}")
-            for dname in dirs:
-                dpath = root_path / dname
-                if not dpath.is_symlink() and not os.access(dpath, os.R_OK | os.W_OK | os.X_OK):
-                    raise PermissionError(f"No write permission on {dpath}")
+        stack: list[Path] = [inst_dir]
+        while stack:
+            current = stack.pop()
+            if not os.access(current, os.R_OK | os.W_OK | os.X_OK):
+                raise PermissionError(f"No write permission on {current}")
+            try:
+                with os.scandir(current) as it:
+                    for entry in it:
+                        if not entry.is_symlink() and entry.is_dir(follow_symlinks=False):
+                            dpath = Path(entry.path)
+                            if not os.access(dpath, os.R_OK | os.W_OK | os.X_OK):
+                                raise PermissionError(f"No write permission on {dpath}")
+                            stack.append(dpath)
+            except PermissionError:
+                raise
+            except OSError as exc:
+                raise PermissionError(f"Cannot scan {current}: {exc}") from exc
 
     def delete_instance(self, instance_id: str, *, allow_default: bool = False) -> None:
         tombstone: Path | None = None
@@ -555,16 +722,18 @@ class InstanceStore:
                 )
             inst_dir = cfg.instance_dir(self.aio_home)
             if inst_dir.is_dir():
-                self._preflight_delete_permissions(inst_dir)
+                if not os.access(inst_dir.parent, os.W_OK | os.X_OK):
+                    raise PermissionError(f"No write permission on {inst_dir.parent}")
                 tombstone = (
                     inst_dir.parent / f".deleting-{instance_id}-{int(time.time())}-{os.getpid()}"
                 )
                 os.replace(inst_dir, tombstone)
                 fsync_dir(inst_dir.parent)
 
-        # Perform potentially slow recursive deletion outside self._rlock.
+        # Perform scandir preflight and potentially slow recursive deletion outside store locks.
         if tombstone is not None:
             try:
+                self._preflight_delete_permissions(tombstone)
                 shutil.rmtree(tombstone)
             except BaseException:
                 # Restore tombstone so privileged Host Bridge fallback can delete inst_dir cleanly.
@@ -679,7 +848,8 @@ class InstanceStore:
         cancel_event: threading.Event | None = None,
     ) -> Path:
         """Create a fast gzip-compressed (level 1) `.tar.gz` backup of a stopped Android Instance."""
-        with self._rlock:
+        with self._rlock, file_lock(self._lock_path):
+            self._reload_unlocked()
             cfg = self._instances.get(instance_id)
             if cfg is None:
                 raise KeyError(f"Instance not found: {instance_id}")
@@ -696,20 +866,35 @@ class InstanceStore:
 
         archive_path = archive_path.expanduser().resolve()
         _check_cancelled(cancel_event, "Backup export")
-        with atomic_write_stream(archive_path) as raw_fh:
-            with tarfile.open(fileobj=raw_fh, mode="w:gz", compresslevel=1) as tf:
-                meta_bytes = json.dumps(meta, indent=2).encode("utf-8")
-                info = tarfile.TarInfo("backup-meta.json")
-                info.size = len(meta_bytes)
-                tf.addfile(info, io.BytesIO(meta_bytes))
-                items = ("data", "overlay", "overlay_rw", "helper-config", "waydroid.cfg")
-                for idx, rel in enumerate(items):
-                    _check_cancelled(cancel_event, "Backup export")
-                    if progress_cb:
-                        progress_cb(0.1 + 0.85 * (idx / len(items)), f"Archiving {rel}…")
-                    src = inst_dir / rel
-                    if src.exists():
-                        tf.add(src, arcname=rel)
+
+        def _tar_filter(info: tarfile.TarInfo) -> tarfile.TarInfo | None:
+            _check_cancelled(cancel_event, "Backup export")
+            if info.isdev() or info.isfifo():
+                return None
+            base = os.path.basename(info.name)
+            if base.endswith(".lock") or base.endswith(".tmp"):
+                return None
+            return info
+
+        with file_lock(sibling_lock_path(inst_dir)):
+            if self.has_active_mounts(instance_id):
+                raise RuntimeError(
+                    f"Cannot back up '{cfg.name}' while it is running. Stop it first."
+                )
+            with atomic_write_stream(archive_path) as raw_fh:
+                with tarfile.open(fileobj=raw_fh, mode="w:gz", compresslevel=1) as tf:
+                    meta_bytes = json.dumps(meta, indent=2).encode("utf-8")
+                    info = tarfile.TarInfo("backup-meta.json")
+                    info.size = len(meta_bytes)
+                    tf.addfile(info, io.BytesIO(meta_bytes))
+                    items = ("data", "overlay", "overlay_rw", "helper-config", "waydroid.cfg")
+                    for idx, rel in enumerate(items):
+                        _check_cancelled(cancel_event, "Backup export")
+                        if progress_cb:
+                            progress_cb(0.1 + 0.85 * (idx / len(items)), f"Archiving {rel}…")
+                        src = inst_dir / rel
+                        if src.exists():
+                            tf.add(src, arcname=rel, filter=_tar_filter)
         if progress_cb:
             progress_cb(1.0, "Backup exported.")
         return archive_path
@@ -781,23 +966,61 @@ class InstanceStore:
 
             meta_inst: dict = {}
             extracted_count = 0
+            extracted_bytes = 0
+            initial_free_bytes = self.get_host_free_space()
             if progress_cb:
                 progress_cb(0.05, "Extracting backup archive…")
             with tarfile.open(archive_path, "r|*") as tf:
                 for m in tf:
                     _check_cancelled(cancel_event, "Backup restore")
                     norm = self._validate_backup_member(m)
+                    if m.size < 0:
+                        raise ValueError(f"Invalid negative file size in backup archive: {m.name}")
                     if norm == "backup-meta.json" and m.isfile():
+                        if m.size > _MAX_BACKUP_META_BYTES:
+                            raise ValueError(
+                                f"Backup metadata exceeds {_MAX_BACKUP_META_BYTES} byte limit."
+                            )
                         extracted = tf.extractfile(m)
                         if extracted is not None:
-                            parsed = json.loads(extracted.read().decode("utf-8"))
+                            raw_meta = extracted.read(_MAX_BACKUP_META_BYTES + 1)
+                            if len(raw_meta) > _MAX_BACKUP_META_BYTES:
+                                raise ValueError(
+                                    f"Backup metadata exceeds {_MAX_BACKUP_META_BYTES} byte limit."
+                                )
+                            parsed = json.loads(raw_meta.decode("utf-8"))
                             if isinstance(parsed, dict) and isinstance(
                                 parsed.get("instance"), dict
                             ):
                                 meta_inst = parsed["instance"]
                         continue
-                    tf.extract(m, path=staging_dir, filter="data")
                     extracted_count += 1
+                    if extracted_count > _MAX_BACKUP_MEMBERS:
+                        raise ValueError(
+                            f"Backup archive exceeds maximum member limit ({_MAX_BACKUP_MEMBERS})."
+                        )
+                    if m.isfile():
+                        if m.size > _MAX_BACKUP_FILE_BYTES:
+                            raise ValueError(
+                                f"Backup entry exceeds single-file size limit: {m.name}"
+                            )
+                        extracted_bytes += m.size
+                        if extracted_bytes > _MAX_BACKUP_TOTAL_BYTES:
+                            raise ValueError(
+                                "Backup archive exceeds maximum uncompressed size limit."
+                            )
+                        if (
+                            initial_free_bytes > 0
+                            and extracted_bytes + _BACKUP_FREE_SPACE_MARGIN_BYTES
+                            > initial_free_bytes
+                        ):
+                            cur_free = self.get_host_free_space()
+                            if cur_free > 0 and cur_free < _BACKUP_FREE_SPACE_MARGIN_BYTES:
+                                raise OSError(
+                                    errno.ENOSPC,
+                                    "Insufficient disk space to restore backup archive.",
+                                )
+                    tf.extract(m, path=staging_dir, filter="data")
                     if progress_cb and extracted_count % 50 == 0:
                         progress_cb(min(0.88, 0.1 + extracted_count / 2000.0), "Restoring files…")
 
@@ -913,7 +1136,7 @@ class InstanceStore:
             default_cfg_file = self.instances_root / "default" / "waydroid.cfg"
             if default_cfg_file.is_file():
                 try:
-                    parser = configparser.ConfigParser()
+                    parser = configparser.ConfigParser(interpolation=None)
                     parser.read(default_cfg_file, encoding="utf-8")
                     sys_ota = parser.get("waydroid", "system_ota", fallback="")
                     if "GAPPS" in sys_ota.upper():

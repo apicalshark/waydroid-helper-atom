@@ -160,6 +160,7 @@ class InputRecording:
         infinite: bool = False,
         interval_ms: int = 0,
         speed: float = 1.0,
+        max_duration_sec: float = 0.0,
     ):
         if self.player:
             self.player.cancel()
@@ -172,6 +173,8 @@ class InputRecording:
         safe_speed = max(0.25, min(4.0, float(speed)))
         safe_repeats = max(1, int(repeat_count))
         safe_interval = max(0, int(interval_ms)) / 1000.0
+        safe_max_dur = max(0.0, float(max_duration_sec))
+        deadline = (time.monotonic() + safe_max_dur) if safe_max_dur > 0.0 else None
         self.player = asyncio.current_task()
         self._notify_state()
         held = {}
@@ -179,11 +182,23 @@ class InputRecording:
         try:
             iteration = 0
             while infinite or iteration < safe_repeats:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
                 if iteration > 0 and safe_interval > 0:
-                    await asyncio.sleep(safe_interval)
+                    sleep_for = safe_interval
+                    if deadline is not None:
+                        sleep_for = min(sleep_for, max(0.0, deadline - time.monotonic()))
+                    if sleep_for > 0:
+                        await asyncio.sleep(sleep_for)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
                 if not self.window.server.connected_event.is_set():
                     break
-                async for msg in self._playback_messages(events, speed=safe_speed):
+                async for msg in self._playback_messages(
+                    events, speed=safe_speed, deadline=deadline
+                ):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
                     # Recorded IDs belong to the source workspace. Reserve fresh
                     # IDs so replay can overlap a live stick or a two-finger zoom.
                     if (
@@ -230,7 +245,9 @@ class InputRecording:
             self.player = None
             self._notify_state()
 
-    async def _playback_messages(self, events, *, speed: float = 1.0):
+    async def _playback_messages(
+        self, events, *, speed: float = 1.0, deadline: float | None = None
+    ):
         # Older recording files stored the cursor and relative scale together.
         # Expand that format at playback so it uses the current window bounds
         # and the same stock touch messages as a live gesture.
@@ -238,7 +255,16 @@ class InputRecording:
         started = time.monotonic()
         for timestamp, msg in events:
             target_t = timestamp / speed
-            await asyncio.sleep(max(0, started + target_t - time.monotonic()))
+            wait = max(0.0, started + target_t - time.monotonic())
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                if wait > remaining:
+                    await asyncio.sleep(remaining)
+                    break
+            if wait > 0:
+                await asyncio.sleep(wait)
             if not self.window.server.connected_event.is_set():
                 break
             if isinstance(msg, RecordedPinch):

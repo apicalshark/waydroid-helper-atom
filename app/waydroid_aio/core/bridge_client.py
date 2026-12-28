@@ -12,8 +12,9 @@ import stat
 import sys
 from pathlib import Path
 
-from .host import host_environment
+from .host import aio_home_runtime_dir, host_environment
 from .instance_store import InstanceConfig, resolve_aio_home
+from .streams import read_bounded_line
 from .subprocess_manager import SubprocessError
 
 
@@ -63,18 +64,8 @@ class BridgeClient:
 
     @staticmethod
     def default_socket_path(aio_home: Path | None = None) -> Path:
-        runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
-        if runtime_dir:
-            sock_dir = Path(runtime_dir) / "waydroid-aio"
-        else:
-            base = (aio_home or resolve_aio_home()).expanduser().resolve()
-            sock_dir = base / "run"
-        try:
-            sock_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(sock_dir, 0o700)
-        except OSError:
-            pass
-        return sock_dir / "bridge.sock"
+        base = (aio_home or resolve_aio_home()).expanduser().resolve()
+        return aio_home_runtime_dir(base) / "bridge.sock"
 
     @staticmethod
     def _resolve_default_appdir() -> Path:
@@ -265,6 +256,9 @@ class BridgeClient:
                     "1" if kwargs.get("eco", False) else "0",
                 ]
             )
+            if kwargs.get("eco_cpu_quota") is not None:
+                quota = max(5, min(100, int(kwargs["eco_cpu_quota"])))
+                argv.extend(["--eco-cpu-quota", str(quota)])
         else:
             raise ValueError(f"Unsupported waydroid-aio-bridge subcommand: {subcmd}")
         return argv
@@ -280,7 +274,10 @@ class BridgeClient:
             payload = json.dumps({"subcmd": subcmd, "args": args or []}) + "\n"
             writer.write(payload.encode("utf-8"))
             await writer.drain()
-            raw = await asyncio.wait_for(reader.readline(), timeout=timeout)
+            raw = await asyncio.wait_for(
+                read_bounded_line(reader, max_bytes=4 * 1024 * 1024),
+                timeout=timeout,
+            )
             if not raw:
                 raise ConnectionError("Bridge session closed connection")
             return json.loads(raw.decode("utf-8"))
@@ -296,7 +293,13 @@ class BridgeClient:
             return False
         try:
             resp = await self._rpc("ping", timeout=2.0)
-            return resp.get("rc") == 0
+            if resp.get("rc") != 0:
+                return False
+            resp_home = resp.get("aio_home")
+            if resp_home is not None:
+                if Path(str(resp_home)).expanduser().resolve() != self.aio_home.resolve():
+                    return False
+            return True
         except Exception:
             return False
 
@@ -605,6 +608,7 @@ class BridgeClient:
         cpu_cores: int | None = 0,
         ram_mb: int | None = 0,
         eco: bool = False,
+        eco_cpu_quota: int | None = None,
     ) -> str:
         return await self._run(
             self.build_argv(
@@ -613,5 +617,6 @@ class BridgeClient:
                 cpu_cores=int(cpu_cores or 0),
                 ram_mb=int(ram_mb or 0),
                 eco=eco,
+                eco_cpu_quota=eco_cpu_quota,
             )
         )

@@ -422,10 +422,6 @@ def build_install_execution_plan(
 
     plan.host_steps.append({"action": "extract_overlay", "archive": str(archive_path)})
 
-    syscalls = install_seccomp_syscalls(target_release, existing_installed, conflicting_installed)
-    if syscalls:
-        plan.host_steps.append(seccomp_update_step(syscalls, restore_seccomp))
-
     effective_remove = sorted(props_to_remove - set(props_to_set.keys()))
     if effective_remove or props_to_set:
         plan.host_steps.append(
@@ -437,6 +433,10 @@ def build_install_execution_plan(
         )
         plan.host_steps.append({"action": "upgrade_offline"})
         plan.props_changed = True
+
+    syscalls = install_seccomp_syscalls(target_release, existing_installed, conflicting_installed)
+    if syscalls:
+        plan.host_steps.append(seccomp_update_step(syscalls, restore_seccomp))
 
     plan.host_steps.extend(post_host)
     plan.post_runtime_steps.extend(post_rt)
@@ -462,9 +462,6 @@ def build_uninstall_execution_plan(
             {"action": "rm_overlay_manifest", "files": list(installed.installed_files)}
         )
 
-    if hooks.seccomp_allow:
-        plan.host_steps.append(seccomp_update_step(set(hooks.seccomp_allow), restore_seccomp))
-
     if installed.props:
         plan.host_steps.append(
             {
@@ -475,6 +472,9 @@ def build_uninstall_execution_plan(
         )
         plan.host_steps.append({"action": "upgrade_offline"})
         plan.props_changed = True
+
+    if hooks.seccomp_allow:
+        plan.host_steps.append(seccomp_update_step(set(hooks.seccomp_allow), restore_seccomp))
 
     plan.host_steps.extend(post_host)
     plan.post_runtime_steps.extend(post_rt)

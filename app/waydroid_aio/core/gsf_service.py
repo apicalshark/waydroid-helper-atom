@@ -9,6 +9,23 @@ from typing import Any
 from .instance_service import InstanceService, SessionState
 from .instance_store import InstanceConfig
 
+
+@dataclass(frozen=True, slots=True)
+class GsfTarget:
+    """Atomic pairing of an Android Instance's config, service handle, and display label."""
+
+    config: InstanceConfig
+    service: InstanceService
+    label: str
+
+    def __post_init__(self) -> None:
+        if self.config.id != self.service.instance_id or self.config.slot != self.service.slot:
+            raise ValueError(
+                f"GsfTarget mismatch: config=({self.config.id!r}, slot={self.config.slot}) "
+                f"!= service=({self.service.instance_id!r}, slot={self.service.slot})"
+            )
+
+
 GOOGLE_SERVICE_PACKAGES: list[str] = [
     "com.google.android.gms",
     "com.android.vending",
@@ -127,13 +144,25 @@ async def prepare_gsf_instance(
     *,
     bridge: Any | None = None,
     instance_cfg: InstanceConfig | None = None,
+    target: GsfTarget | None = None,
     boot_timeout: int = 60,
     on_status: Any | None = None,
 ) -> None:
     """Ensure Android Instance is running and booted before querying GSF.
 
     Only invokes `bridge.ensure_instance(cfg)` when the instance is currently stopped.
+    Enforces strict ID/slot consistency between `service` and `instance_cfg`.
     """
+    if target is not None:
+        service = target.service
+        instance_cfg = target.config
+    if instance_cfg is not None and (
+        instance_cfg.id != service.instance_id or instance_cfg.slot != service.slot
+    ):
+        raise ValueError(
+            f"GSF instance mismatch: config=({instance_cfg.id!r}, slot={instance_cfg.slot}) "
+            f"!= service=({service.instance_id!r}, slot={service.slot})"
+        )
 
     def _report(msg: str) -> None:
         if callable(on_status):

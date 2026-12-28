@@ -71,6 +71,8 @@ class PerfHudOverlay(Gtk.Box):
         self._fps: float = 0.0
         self._poll_id: int = 0
         self._sample_task: asyncio.Task[None] | None = None
+        self._paused: bool = False
+        self._mapped: bool = False
 
         inner = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
@@ -105,7 +107,29 @@ class PerfHudOverlay(Gtk.Box):
 
         self._mode: HudMode = initial_mode
         self.set_mode(initial_mode)
-        self.connect("map", lambda *_: self.refresh_graphics_state())
+        self.connect("map", self._on_map)
+        self.connect("unmap", self._on_unmap)
+
+    def _on_map(self, *_args) -> None:
+        self._mapped = True
+        self.refresh_graphics_state()
+        self._sync_timers_to_mode()
+
+    def _on_unmap(self, *_args) -> None:
+        self._mapped = False
+        self._stop_poll()
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    def set_paused(self, paused: bool) -> None:
+        """Pause or resume HUD polling (e.g. on focus loss, minimize, or Boss Key)."""
+        target = bool(paused)
+        if self._paused == target:
+            return
+        self._paused = target
+        self._sync_timers_to_mode()
 
     @staticmethod
     def _format_renderer_name(widget: Gtk.Widget | None) -> str | None:
@@ -136,6 +160,7 @@ class PerfHudOverlay(Gtk.Box):
     def _start_poll(self) -> None:
         if not self._poll_id:
             self._fps_tracker.reset()
+            self._collector.reset()
             self._poll_id = GLib.timeout_add(self.POLL_INTERVAL_MS, self._on_poll)
 
     def _stop_poll(self) -> None:
@@ -146,15 +171,21 @@ class PerfHudOverlay(Gtk.Box):
             self._sample_task.cancel()
         self._sample_task = None
         self._fps_tracker.reset()
+        self._collector.reset()
 
     def _sync_timers_to_mode(self) -> None:
-        if self._mode == HudMode.HIDDEN:
+        if (
+            self._mode == HudMode.HIDDEN
+            or self._paused
+            or (self.get_root() is not None and not self._mapped)
+        ):
             self._stop_poll()
         else:
             self._start_poll()
 
     def _on_poll(self) -> bool:
-        if self._mode == HudMode.HIDDEN:
+        if self._mode == HudMode.HIDDEN or self._paused:
+            self._poll_id = 0
             return GLib.SOURCE_REMOVE
         if self._sample_task is None or self._sample_task.done():
             self._sample_task = asyncio.create_task(self._sample_async())

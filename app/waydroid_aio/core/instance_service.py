@@ -337,7 +337,7 @@ class ConfigManager:
     def load_config(self, config_path: str | None = None) -> bool:
         path = config_path or self._default_config_path()
         self._config_path = path
-        parser = configparser.ConfigParser()
+        parser = configparser.ConfigParser(interpolation=None)
         parser.optionxform = str  # type: ignore[assignment]
         try:
             if os.path.exists(path):
@@ -354,7 +354,7 @@ class ConfigManager:
             return True
         except Exception as exc:
             logger.error("Failed to load config %s: %s", path, exc)
-            fallback = configparser.ConfigParser()
+            fallback = configparser.ConfigParser(interpolation=None)
             fallback.optionxform = str  # type: ignore[assignment]
             self._ensure_sections(fallback)
             fallback.set("waydroid", "images_path", self._default_images_path())
@@ -368,32 +368,34 @@ class ConfigManager:
                 return False
         assert self._config_cache is not None
         target = Path(config_path or self._config_path or self._default_config_path())
-        lock_path = target.with_name(f"{target.name}.lock")
         try:
-            import io
+            from .atomic_fs import locked_ini_update
 
-            from .atomic_fs import atomic_write_text, file_lock
+            cached = self._config_cache
+            dirty = dict(self._dirty)
 
-            with file_lock(lock_path):
-                parser = self._config_cache
-                if self._dirty and target.is_file():
-                    merged = configparser.ConfigParser(interpolation=None)
-                    merged.optionxform = str  # type: ignore[assignment]
-                    merged.read(target, encoding="utf-8")
-                    self._ensure_sections(merged)
-                    for (section, key), value in self._dirty.items():
-                        if not merged.has_section(section):
-                            merged.add_section(section)
+            def _apply(parser: configparser.ConfigParser) -> configparser.ConfigParser:
+                self._ensure_sections(parser)
+                if dirty and target.is_file():
+                    for (section, key), value in dirty.items():
+                        if not parser.has_section(section):
+                            parser.add_section(section)
                         if value == "":
-                            merged.remove_option(section, key)
+                            parser.remove_option(section, key)
                         else:
-                            merged.set(section, key, value)
-                    parser = merged
-                    self._config_cache = merged
-                buf = io.StringIO()
-                parser.write(buf)
-                atomic_write_text(target, buf.getvalue())
-                self._dirty.clear()
+                            parser.set(section, key, value)
+                else:
+                    for section in list(parser.sections()):
+                        parser.remove_section(section)
+                    for section in cached.sections():
+                        parser.add_section(section)
+                        for key, value in cached.items(section):
+                            parser.set(section, key, value)
+                    self._ensure_sections(parser)
+                return parser
+
+            self._config_cache = locked_ini_update(target, _apply)
+            self._dirty.clear()
             return True
         except OSError as exc:
             logger.error("Failed to save config to %s: %s", target, exc)

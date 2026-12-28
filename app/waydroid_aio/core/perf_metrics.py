@@ -138,6 +138,11 @@ class PerfMetricsCollector:
         self._cgroup_dir: Path | None = None
         self._gpu_driver: str | None = None
 
+    def reset(self) -> None:
+        """Reset CPU delta tracking so resuming after pause produces no spike."""
+        self._last_usage_usec = None
+        self._last_ts = None
+
     def _find_cgroup_dir(self) -> Path | None:
         if self._cgroup_dir is not None and self._cgroup_dir.is_dir():
             return self._cgroup_dir

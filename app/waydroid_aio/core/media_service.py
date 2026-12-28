@@ -90,7 +90,7 @@ class MediaService:
         script = (
             f"d={quoted}; "
             'if [ ! -d "$d" ]; then exit 1; fi; '
-            "find \"$d\" -mindepth 1 -maxdepth 1 -exec stat -L -c '%F\t%s\t%n' {} + 2>/dev/null"
+            "find -H \"$d\" -mindepth 1 -maxdepth 1 -exec stat -L -c '%F\t%s\t%n' {} + 2>/dev/null || true"
         )
         raw = await self._adb.device_command("shell", script, timeout=30)
         return _parse_list_dir_output(raw, target)
@@ -106,7 +106,7 @@ class MediaService:
         pattern = shlex.quote(f"*{escaped}*")
         quoted = shlex.quote(target)
         script = (
-            f"find {quoted} -mindepth 1 -maxdepth 4 -iname {pattern} "
+            f"find -H {quoted} -mindepth 1 -maxdepth 4 -iname {pattern} "
             "-exec stat -L -c '%F\t%s\t%n' {} + 2>/dev/null | head -n 200"
         )
         raw = await self._adb.device_command("shell", script, timeout=30)

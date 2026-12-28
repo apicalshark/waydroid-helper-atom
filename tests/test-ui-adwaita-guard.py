@@ -22,6 +22,15 @@ EXPECTED_MANAGER_FILES = (
     "base_image_dialog.py",
     "extension_view.py",
     "gsf_dialog.py",
+    "setup_wizard_dialog.py",
+)
+
+EXPECTED_ROOT_UI_FILES = (
+    "__init__.py",
+    "a11y.py",
+    "dialogs.py",
+    "diagnostics_dialog.py",
+    "shortcuts.py",
 )
 
 EXPECTED_EMULATOR_FILES = (
@@ -315,3 +324,55 @@ def test_accessibility_helper_and_ast_hig_guards():
     ep_text = ENTRYPOINT_FILE.read_text(encoding="utf-8")
     assert "GLib.set_application_name" in ep_text
     assert "GLib.set_prgname" in ep_text
+
+
+def test_root_ui_modules_markup_helpers_and_shortcut_contracts():
+    """Verify root UI modules, plain-text/lifecycle helpers in dialogs.py, and shortcut action contracts."""
+    for name in EXPECTED_ROOT_UI_FILES:
+        path = UI_DIR / name
+        assert path.is_file(), f"Missing expected root UI module: {path}"
+        py_compile.compile(str(path), doraise=True)
+
+    dialogs_tree = ast.parse((UI_DIR / "dialogs.py").read_text(encoding="utf-8"))
+    dialog_defs = {
+        n.name for n in dialogs_tree.body if isinstance(n, (ast.FunctionDef, ast.ClassDef))
+    }
+    for required in (
+        "escape_markup",
+        "show_plain_toast",
+        "set_banner_title",
+        "create_action_row",
+        "prompt_text",
+        "DialogTaskTracker",
+    ):
+        assert required in dialog_defs, f"Missing Slice 6 helper {required!r} in ui/dialogs.py"
+
+    # AST shortcut contract: every manager.<action> in MANAGER_SHORTCUTS must be registered in InstanceManagerWindow
+    shortcuts_text = (UI_DIR / "shortcuts.py").read_text(encoding="utf-8")
+    shortcuts_tree = ast.parse(shortcuts_text)
+    mgr_shortcut_actions: set[str] = set()
+    for node in ast.walk(shortcuts_tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value.startswith("manager."):
+                mgr_shortcut_actions.add(node.value.split(".", 1)[1])
+    mgr_text = (MANAGER_DIR / "instance_manager_window.py").read_text(encoding="utf-8")
+    for action_name in sorted(mgr_shortcut_actions):
+        assert f'"{action_name}"' in mgr_text, (
+            f"Manager shortcut action {action_name!r} in ui/shortcuts.py is not registered in InstanceManagerWindow"
+        )
+
+    # Core package must remain strictly headless (zero gi/GTK/GLib imports)
+    core_dir = PKG_DIR / "core"
+    for path in sorted(core_dir.rglob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name != "gi" and not alias.name.startswith("gi."), (
+                        f"Headless core module {path} must not import {alias.name!r}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                assert mod != "gi" and not mod.startswith("gi."), (
+                    f"Headless core module {path} must not import from {mod!r}"
+                )

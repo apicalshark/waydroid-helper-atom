@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import inspect
 import json
 import math
@@ -12,43 +11,24 @@ import random
 import socket
 import struct
 from collections.abc import Callable
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from .atomic_fs import async_file_lock
+from .host import aio_home_runtime_dir
 from .instance_store import resolve_aio_home
 from .log import logger
+from .streams import iter_bounded_lines
 
 _SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 _MAX_CLIENT_QUEUE = 256
 _MAX_PENDING_JITTER_TASKS = 64
 _RECONNECT_INITIAL_S = 0.25
 _RECONNECT_MAX_S = 5.0
-_ELECTION_LOCKS: dict[str, asyncio.Lock] = {}
-
-
-@asynccontextmanager
-async def _async_file_lock(lock_path: Path):
-    """Non-blocking cross-process flock serialized in-process by an asyncio.Lock."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    key = str(lock_path.resolve())
-    inproc = _ELECTION_LOCKS.setdefault(key, asyncio.Lock())
-    async with inproc:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    await asyncio.sleep(0.02)
-            yield
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
+_MAX_SYNC_FRAME_BYTES = 1024 * 1024
+_async_file_lock = async_file_lock
 
 
 def compute_window_layout(
@@ -58,40 +38,40 @@ def compute_window_layout(
     screen_height: int,
     *,
     margin: int = 24,
+    cols: int | None = None,
 ) -> list[tuple[int, int, int, int]]:
     """Compute (x, y, width, height) rects for grid or diagonal multi-window arrangement."""
     n = max(1, int(count))
     sw = max(320, int(screen_width))
     sh = max(240, int(screen_height))
+    gap = max(0, min(128, int(margin)))
     if mode == "diagonal":
         win_w = max(360, int(sw * 0.55))
         win_h = max(300, int(sh * 0.6))
-        step_x = 0 if n == 1 else min(72, max(24, (sw - win_w - margin * 2) // max(1, n - 1)))
-        step_y = 0 if n == 1 else min(56, max(24, (sh - win_h - margin * 2) // max(1, n - 1)))
-        return [(margin + idx * step_x, margin + idx * step_y, win_w, win_h) for idx in range(n)]
+        step_x = 0 if n == 1 else min(72, max(24, (sw - win_w - gap * 2) // max(1, n - 1)))
+        step_y = 0 if n == 1 else min(56, max(24, (sh - win_h - gap * 2) // max(1, n - 1)))
+        return [(gap + idx * step_x, gap + idx * step_y, win_w, win_h) for idx in range(n)]
 
-    cols = math.ceil(math.sqrt(n))
-    rows = math.ceil(n / cols)
-    cell_w = max(320, (sw - margin * (cols + 1)) // cols)
-    cell_h = max(240, (sh - margin * (rows + 1)) // rows)
+    eff_cols = (
+        max(1, min(n, int(cols)))
+        if (cols is not None and int(cols) > 0)
+        else math.ceil(math.sqrt(n))
+    )
+    rows = math.ceil(n / eff_cols)
+    cell_w = max(320, (sw - gap * (eff_cols + 1)) // eff_cols)
+    cell_h = max(240, (sh - gap * (rows + 1)) // rows)
     rects: list[tuple[int, int, int, int]] = []
     for idx in range(n):
-        r, c = divmod(idx, cols)
-        x = margin + c * (cell_w + margin)
-        y = margin + r * (cell_h + margin)
+        r, c = divmod(idx, eff_cols)
+        x = gap + c * (cell_w + gap)
+        y = gap + r * (cell_h + gap)
         rects.append((x, y, cell_w, cell_h))
     return rects
 
 
-def default_sync_socket_path() -> Path:
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime_dir:
-        base = Path(runtime_dir) / "waydroid-aio"
-    else:
-        base = resolve_aio_home() / "run"
-    base.mkdir(parents=True, exist_ok=True)
-    os.chmod(base, 0o700)
-    return base / "sync.sock"
+def default_sync_socket_path(aio_home: Path | None = None) -> Path:
+    base = (aio_home or resolve_aio_home()).expanduser().resolve()
+    return aio_home_runtime_dir(base) / "sync.sock"
 
 
 def normalize_point(x: int, y: int, width: int, height: int) -> tuple[float, float]:
@@ -119,6 +99,37 @@ def _peer_uid_matches(writer: asyncio.StreamWriter) -> bool:
         return False
 
 
+class SyncConnectionState(StrEnum):
+    """Typed transport lifecycle state for `SyncBus`."""
+
+    DISCONNECTED = "disconnected"
+    CONNECTING = "connecting"
+    CONNECTED = "connected"
+    RECONNECTING = "reconnecting"
+
+
+class SyncRoleState(StrEnum):
+    """Typed high-level sync status for an Emulator Window."""
+
+    IDLE = "idle"
+    MASTER = "master"
+    PAUSED = "paused"
+    FOLLOWER = "follower"
+    RECONNECTING = "reconnecting"
+
+
+@dataclass(frozen=True, slots=True)
+class SyncStatus:
+    """Snapshot of a SyncBridge's connection and sync role state."""
+
+    connection: SyncConnectionState
+    role: SyncRoleState
+    follower_count: int = 0
+    peer_count: int = 0
+    is_hub: bool = False
+    detail: str = ""
+
+
 @dataclass(frozen=True, slots=True)
 class SyncEvent:
     """Normalized input or control event broadcast across synced instances."""
@@ -134,6 +145,7 @@ class SyncPeer:
     instance_id: str
     name: str
     slot: int = 0
+    role: str = "emulator"
 
 
 class _ClientConn:
@@ -232,7 +244,9 @@ class _SyncHub:
         conn = _ClientConn(writer)
         self._clients[writer] = conn
         try:
-            while line := await reader.readline():
+            async for line in iter_bounded_lines(
+                reader, max_bytes=_MAX_SYNC_FRAME_BYTES, truncate=False
+            ):
                 try:
                     msg = json.loads(line.decode("utf-8"))
                 except Exception:
@@ -243,6 +257,7 @@ class _SyncHub:
                         instance_id=str(msg["instance_id"]),
                         name=str(msg.get("name") or msg["instance_id"]),
                         slot=int(msg.get("slot", 0)),
+                        role=str(msg.get("role") or "emulator"),
                     )
                     self._broadcast_peers()
                 elif mtype == "event":
@@ -274,7 +289,11 @@ class _SyncHub:
                         continue
                     action = str(msg.get("action") or "")
                     registered_clients = sorted(
-                        (c for c in self._clients.values() if c.peer is not None),
+                        (
+                            c
+                            for c in self._clients.values()
+                            if c.peer is not None and c.peer.role != "manager"
+                        ),
                         key=lambda c: (
                             c.peer.slot if c.peer else 0,
                             c.peer.instance_id if c.peer else "",
@@ -284,7 +303,17 @@ class _SyncHub:
                         mode = str(msg.get("mode") or "grid")
                         sw = int(msg.get("screen_width") or 1920)
                         sh = int(msg.get("screen_height") or 1080)
-                        rects = compute_window_layout(mode, len(registered_clients), sw, sh)
+                        cols_raw = msg.get("cols")
+                        cols_val = int(cols_raw) if cols_raw is not None else None
+                        spacing = int(msg.get("spacing") if msg.get("spacing") is not None else 24)
+                        rects = compute_window_layout(
+                            mode,
+                            len(registered_clients),
+                            sw,
+                            sh,
+                            margin=spacing,
+                            cols=cols_val,
+                        )
                         for idx, (client_conn, (x, y, w, h)) in enumerate(
                             zip(registered_clients, rects, strict=False)
                         ):
@@ -326,9 +355,14 @@ class _SyncHub:
         payload = {
             "type": "peers",
             "peers": [
-                {"instance_id": c.peer.instance_id, "name": c.peer.name, "slot": c.peer.slot}
+                {
+                    "instance_id": c.peer.instance_id,
+                    "name": c.peer.name,
+                    "slot": c.peer.slot,
+                    "role": c.peer.role,
+                }
                 for c in self._clients.values()
-                if c.peer is not None
+                if c.peer is not None and c.peer.role != "manager"
             ],
         }
         encoded = (json.dumps(payload) + "\n").encode("utf-8")
@@ -346,10 +380,12 @@ class SyncBus:
         socket_path: Path | None = None,
         *,
         instance_name: str | None = None,
+        role: str = "emulator",
     ):
         self.instance_id = instance_id
         self.instance_name = instance_name or instance_id
         self.slot = int(slot)
+        self.role = role
         self.socket_path = socket_path or default_sync_socket_path()
         self._lock_path = self.socket_path.with_suffix(".lock")
 
@@ -360,6 +396,8 @@ class SyncBus:
         self._event_callbacks: list[Callable[[SyncEvent], Any]] = []
         self._peer_callbacks: list[Callable[[list[SyncPeer]], Any]] = []
         self._error_callbacks: list[Callable[[str], Any]] = []
+        self._state_callbacks: list[Callable[[SyncConnectionState], Any]] = []
+        self._connection_state: SyncConnectionState = SyncConnectionState.DISCONNECTED
 
         self._hub: _SyncHub | None = None
         self._reader: asyncio.StreamReader | None = None
@@ -378,6 +416,27 @@ class SyncBus:
 
     def on_error(self, callback: Callable[[str], Any]) -> None:
         self._error_callbacks.append(callback)
+
+    def on_connection_state_changed(self, callback: Callable[[SyncConnectionState], Any]) -> None:
+        self._state_callbacks.append(callback)
+
+    @property
+    def connection_state(self) -> SyncConnectionState:
+        return self._connection_state
+
+    @property
+    def is_hub(self) -> bool:
+        return self._hub is not None
+
+    def _set_connection_state(self, state: SyncConnectionState) -> None:
+        if state == self._connection_state:
+            return
+        self._connection_state = state
+        for cb in list(self._state_callbacks):
+            try:
+                cb(state)
+            except Exception:
+                pass
 
     def _emit_error(self, message: str) -> None:
         for cb in list(self._error_callbacks):
@@ -411,7 +470,13 @@ class SyncBus:
         if self._writer is not None:
             return
         self._closing = False
-        await self._connect_or_elect()
+        self._set_connection_state(SyncConnectionState.CONNECTING)
+        try:
+            await self._connect_or_elect()
+        except Exception:
+            self._set_connection_state(SyncConnectionState.DISCONNECTED)
+            raise
+        self._set_connection_state(SyncConnectionState.CONNECTED)
         self._rx_task = asyncio.create_task(self._read_loop())
         self._tx_task = asyncio.create_task(self._tx_loop())
 
@@ -439,6 +504,7 @@ class SyncBus:
             "instance_id": self.instance_id,
             "name": self.instance_name,
             "slot": self.slot,
+            "role": self.role,
         }
         self._writer.write((json.dumps(reg) + "\n").encode("utf-8"))
         await self._writer.drain()
@@ -480,6 +546,7 @@ class SyncBus:
         if self._peers:
             self._peers = []
             self._emit_peers()
+        self._set_connection_state(SyncConnectionState.DISCONNECTED)
 
     def _encode_event(self, event: SyncEvent) -> bytes:
         packet = {
@@ -556,7 +623,9 @@ class SyncBus:
             reader = self._reader
             if reader is not None:
                 try:
-                    while line := await reader.readline():
+                    async for line in iter_bounded_lines(
+                        reader, max_bytes=_MAX_SYNC_FRAME_BYTES, truncate=False
+                    ):
                         backoff = _RECONNECT_INITIAL_S
                         try:
                             msg = json.loads(line.decode("utf-8"))
@@ -598,6 +667,7 @@ class SyncBus:
             if self._closing:
                 return
 
+            self._set_connection_state(SyncConnectionState.RECONNECTING)
             # Hub disconnected or reconnect failed: clear stale peers and retry with capped backoff.
             if self._writer is not None:
                 self._writer.close()
@@ -617,6 +687,7 @@ class SyncBus:
             try:
                 await self._connect_or_elect()
                 backoff = _RECONNECT_INITIAL_S
+                self._set_connection_state(SyncConnectionState.CONNECTED)
             except asyncio.CancelledError:
                 return
             except Exception as exc:

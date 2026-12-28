@@ -259,10 +259,12 @@ class ProfileWorkspace:
         self.edit = None
         self._undo_stack: list[tuple[str, dict]] = []
         self._redo_stack: list[tuple[str, dict]] = []
+        self._pending_tx: tuple[str, dict] | None = None
 
     def clear_history(self) -> None:
         self._undo_stack.clear()
         self._redo_stack.clear()
+        self._pending_tx = None
 
     def can_undo(self) -> bool:
         return self.edit is not None and bool(self._undo_stack)
@@ -270,9 +272,36 @@ class ProfileWorkspace:
     def can_redo(self) -> bool:
         return self.edit is not None and bool(self._redo_stack)
 
+    def begin_transaction(self) -> None:
+        """Start a multi-step undo transaction (drag, resize, settings popover, key capture)."""
+        if self.edit is None or self._pending_tx is not None:
+            return
+        self._pending_tx = (self.edit.name, deepcopy(self.capture()))
+
+    def commit_transaction(self) -> bool:
+        """Commit the active undo transaction only if the profile actually changed."""
+        pending = self._pending_tx
+        self._pending_tx = None
+        if self.edit is None or pending is None:
+            return False
+        current = (self.edit.name, self.capture())
+        if current == pending:
+            return False
+        if not self._undo_stack or self._undo_stack[-1] != pending:
+            self._undo_stack.append(pending)
+            if len(self._undo_stack) > self.MAX_UNDO_DEPTH:
+                self._undo_stack.pop(0)
+        self._redo_stack.clear()
+        return True
+
+    def cancel_transaction(self) -> None:
+        """Discard an in-flight undo transaction without recording a snapshot."""
+        self._pending_tx = None
+
     def push_undo_snapshot(self) -> None:
         if self.edit is None:
             return
+        self._pending_tx = None
         snap = (self.edit.name, deepcopy(self.capture()))
         if self._undo_stack and self._undo_stack[-1] == snap:
             return

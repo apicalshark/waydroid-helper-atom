@@ -84,6 +84,10 @@ class EditableDecorator(WidgetDecorator, EditableWidgetBehavior):
         if current:
             self.finish_editing()
         if region:
+            root = self._wrapped_widget.get_root()
+            begin_tx = getattr(root, "begin_undo_transaction", None)
+            if callable(begin_tx):
+                begin_tx()
             self.start_region_editing(region)
 
     def _hook_keyboard_events(self):
@@ -347,6 +351,27 @@ class EditableDecorator(WidgetDecorator, EditableWidgetBehavior):
         self._register_capture(result)
 
     def _register_capture(self, result):
+        from waydroid_aio.engine.core.handler.mapping.key_mapping_manager import (
+            is_reserved_shortcut,
+        )
+
+        root = self._wrapped_widget.get_root()
+        if result.region is not None:
+            new_keys = result.region["get_keys"]()
+            for combo in new_keys:
+                reason = is_reserved_shortcut(combo)
+                if reason:
+                    if result.original_keys is not None:
+                        result.region["set_keys"](set(result.original_keys))
+                    self._wrapped_widget.queue_draw()
+                    notify = getattr(root, "show_notification", None)
+                    if callable(notify):
+                        notify(f"{combo} is reserved for {reason}.")
+                    cancel_tx = getattr(root, "cancel_undo_transaction", None)
+                    if callable(cancel_tx):
+                        cancel_tx()
+                    return
+
         if result.region is not None and result.original_keys is not None:
             self._mapping_registrar.register_region_mappings(
                 result.region,
@@ -354,6 +379,10 @@ class EditableDecorator(WidgetDecorator, EditableWidgetBehavior):
             )
         elif result.register_widget_mappings:
             self._mapping_registrar.register_widget_mappings()
+
+        commit_tx = getattr(root, "commit_undo_transaction", None)
+        if callable(commit_tx):
+            commit_tx()
 
     def _is_toplevel_in_edit_mode(self) -> bool:
         if not self._wrapped_widget.runtime_context.is_edit_mode():

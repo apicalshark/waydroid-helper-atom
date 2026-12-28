@@ -230,6 +230,44 @@ def resolve_bwrap_binary(appdir: Path | None = None, *, verify_live: bool = True
     return binary
 
 
+_BWRAP_PROBE_CACHE: dict[tuple[str | None, bool], tuple[str | None, str]] = {}
+
+
+def clear_bwrap_probe_cache() -> None:
+    """Clear the session-cached async Bubblewrap probe results."""
+    _BWRAP_PROBE_CACHE.clear()
+
+
+async def probe_bwrap_binary_async(
+    appdir: Path | None = None,
+    *,
+    verify_live: bool = True,
+    force_refresh: bool = False,
+) -> tuple[str | None, str]:
+    """Session-cached async Bubblewrap preflight probe executed off the event loop."""
+    key = (str(appdir.expanduser().resolve()) if appdir is not None else None, bool(verify_live))
+    if not force_refresh and key in _BWRAP_PROBE_CACHE:
+        return _BWRAP_PROBE_CACHE[key]
+    result = await asyncio.to_thread(probe_bwrap_binary, appdir=appdir, verify_live=verify_live)
+    _BWRAP_PROBE_CACHE[key] = result
+    return result
+
+
+async def resolve_bwrap_binary_async(
+    appdir: Path | None = None,
+    *,
+    verify_live: bool = True,
+    force_refresh: bool = False,
+) -> str | None:
+    """Resolve a working `bwrap` binary asynchronously using the session cache."""
+    binary, _reason = await probe_bwrap_binary_async(
+        appdir=appdir,
+        verify_live=verify_live,
+        force_refresh=force_refresh,
+    )
+    return binary
+
+
 def build_sandbox_env(raw_env: dict[str, str]) -> dict[str, str]:
     """Filter environment variables to a strict allowlist for bwrap extension builds."""
     return {k: v for k, v in raw_env.items() if k in _SAFE_BUILD_ENV_KEYS}
@@ -260,68 +298,91 @@ def detect_host_arch() -> str:
     return target
 
 
-def _validate_jailed_rel_path(
-    base: Path,
+def _validate_jailed_rel_path_str(
+    root_str: str,
+    root_prefix: str,
     raw_path: str,
     context: str,
     *,
-    checked_ancestors: set[Path] | None = None,
-    base_resolved: Path | None = None,
-) -> Path:
-    """Reject empty, absolute, NUL-containing, `..`-traversing, or symlink-escaping paths."""
+    checked_ancestors: set[str] | None = None,
+) -> str:
+    """Fast os.path string implementation of jailed relative path validation."""
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise ValueError(f"{context}: path must be a non-empty string")
     if "\x00" in raw_path:
         raise ValueError(f"{context}: NUL byte in path: {raw_path!r}")
     if raw_path.startswith("/"):
         raise ValueError(f"{context}: absolute path not allowed: {raw_path!r}")
-
-    posix = PurePosixPath(raw_path)
-    if posix.is_absolute():
-        raise ValueError(f"{context}: absolute path not allowed: {raw_path!r}")
-    if ".." in posix.parts:
+    if ".." in raw_path.split("/"):
         raise ValueError(f"{context}: path traversal ('..') not allowed: {raw_path!r}")
 
-    root_resolved = base_resolved if base_resolved is not None else base.resolve()
-    normalized = Path(os.path.normpath(root_resolved / raw_path))
-    if normalized == root_resolved or not normalized.is_relative_to(root_resolved):
-        raise ValueError(f"{context}: path escapes {root_resolved}: {raw_path!r}")
+    normalized = os.path.normpath(root_prefix + raw_path)
+    if normalized == root_str or not normalized.startswith(root_prefix):
+        raise ValueError(f"{context}: path escapes {root_str}: {raw_path!r}")
 
-    # Check the deepest existing ancestor directory to block symlink escapes (cached per parent).
-    parent = normalized.parent
+    parent = os.path.dirname(normalized)
     if checked_ancestors is not None and parent in checked_ancestors:
         return normalized
     ancestor = parent
-    while ancestor != root_resolved and not ancestor.exists() and not ancestor.is_symlink():
-        if ancestor == ancestor.parent:
+    while ancestor != root_str and not os.path.exists(ancestor) and not os.path.islink(ancestor):
+        next_parent = os.path.dirname(ancestor)
+        if next_parent == ancestor:
             break
-        ancestor = ancestor.parent
-    if ancestor.exists() or ancestor.is_symlink():
-        resolved_ancestor = ancestor.resolve()
-        if not resolved_ancestor.is_relative_to(root_resolved):
-            raise ValueError(f"{context}: symlink ancestor escapes {root_resolved}: {raw_path!r}")
+        ancestor = next_parent
+    if os.path.exists(ancestor) or os.path.islink(ancestor):
+        resolved_ancestor = os.path.realpath(ancestor)
+        if resolved_ancestor != root_str and not resolved_ancestor.startswith(root_prefix):
+            raise ValueError(f"{context}: symlink ancestor escapes {root_str}: {raw_path!r}")
     if checked_ancestors is not None:
         checked_ancestors.add(parent)
     return normalized
 
 
+def _validate_jailed_rel_path(
+    base: Path,
+    raw_path: str,
+    context: str,
+    *,
+    checked_ancestors: set[str] | None = None,
+    base_resolved: Path | None = None,
+) -> Path:
+    """Reject empty, absolute, NUL-containing, `..`-traversing, or symlink-escaping paths."""
+    root_str = str(base_resolved) if base_resolved is not None else os.path.realpath(str(base))
+    root_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+    return Path(
+        _validate_jailed_rel_path_str(
+            root_str,
+            root_prefix,
+            raw_path,
+            context,
+            checked_ancestors=checked_ancestors,
+        )
+    )
+
+
 def _validate_tar_link_target(
     base: Path,
-    member_path: Path,
+    member_path: Path | str,
     linkname: str,
     context: str,
     *,
     base_resolved: Path | None = None,
+    root_str: str | None = None,
+    root_prefix: str | None = None,
 ) -> None:
     """Ensure a tar symlink or hardlink target cannot escape `base`."""
     if not linkname or "\x00" in linkname:
         raise ValueError(f"{context}: invalid link target {linkname!r}")
-    if linkname.startswith("/") or PurePosixPath(linkname).is_absolute():
+    if linkname.startswith("/"):
         raise ValueError(f"{context}: absolute link target rejected: {linkname!r}")
-    target = Path(os.path.normpath(member_path.parent / linkname))
-    root_resolved = base_resolved if base_resolved is not None else base.resolve()
-    if target != root_resolved and not target.is_relative_to(root_resolved):
-        raise ValueError(f"{context}: link target escapes {root_resolved}: {linkname!r}")
+    if root_str is None:
+        root_str = str(base_resolved) if base_resolved is not None else os.path.realpath(str(base))
+    if root_prefix is None:
+        root_prefix = root_str if root_str.endswith(os.sep) else root_str + os.sep
+    member_parent = os.path.dirname(str(member_path))
+    target = os.path.normpath(os.path.join(member_parent, linkname))
+    if target != root_str and not target.startswith(root_prefix):
+        raise ValueError(f"{context}: link target escapes {root_str}: {linkname!r}")
 
 
 def validate_tx_plan_paths(
@@ -342,25 +403,33 @@ def validate_tx_plan_paths(
     if not isinstance(steps, list):
         raise ValueError("Transaction plan must contain a 'steps' list")
 
-    inst_raw = Path(instance_dir)
-    if inst_raw.is_symlink():
+    inst_raw = str(instance_dir)
+    if os.path.islink(inst_raw):
         raise ValueError(f"Instance directory must not be a symlink: {inst_raw}")
-    inst_resolved = inst_raw.resolve()
-    overlay_dir = inst_resolved / "overlay"
-    overlay_rw_dir = inst_resolved / "overlay_rw"
-    data_dir = inst_resolved / "data"
-    for jail_name, jail_path in (
-        ("overlay", overlay_dir),
-        ("overlay_rw", overlay_rw_dir),
-        ("data", data_dir),
+    inst_resolved_str = os.path.realpath(inst_raw)
+    overlay_str = os.path.join(inst_resolved_str, "overlay")
+    overlay_rw_str = os.path.join(inst_resolved_str, "overlay_rw")
+    data_str = os.path.join(inst_resolved_str, "data")
+    for jail_name, jail_str in (
+        ("overlay", overlay_str),
+        ("overlay_rw", overlay_rw_str),
+        ("data", data_str),
     ):
-        if jail_path.is_symlink() or jail_path.resolve() != jail_path:
-            raise ValueError(f"Jail root {jail_name!r} must not be a symlink: {jail_path}")
+        if os.path.islink(jail_str) or os.path.realpath(jail_str) != jail_str:
+            raise ValueError(f"Jail root {jail_name!r} must not be a symlink: {jail_str}")
 
-    cache_resolved = cache_dir.expanduser().resolve() if cache_dir is not None else None
-    checked_overlay: set[Path] = set()
-    checked_overlay_rw: set[Path] = set()
-    checked_data: set[Path] = set()
+    overlay_prefix = overlay_str + os.sep
+    overlay_rw_prefix = overlay_rw_str + os.sep
+    data_prefix = data_str + os.sep
+    overlay_dir = Path(overlay_str)
+
+    cache_resolved_str = (
+        os.path.realpath(os.path.expanduser(str(cache_dir))) if cache_dir is not None else None
+    )
+    cache_prefix = (cache_resolved_str + os.sep) if cache_resolved_str is not None else None
+    checked_overlay: set[str] = set()
+    checked_overlay_rw: set[str] = set()
+    checked_data: set[str] = set()
 
     for idx, step in enumerate(steps):
         if not isinstance(step, dict):
@@ -373,13 +442,14 @@ def validate_tx_plan_paths(
             files = step.get("files")
             if not isinstance(files, list):
                 raise ValueError(f"Step {idx} ({action}): 'files' must be a list")
+            ctx = f"step {idx} ({action})"
             for rel in files:
-                _validate_jailed_rel_path(
-                    overlay_dir,
+                _validate_jailed_rel_path_str(
+                    overlay_str,
+                    overlay_prefix,
                     rel,
-                    f"step {idx} ({action})",
+                    ctx,
                     checked_ancestors=checked_overlay,
-                    base_resolved=overlay_dir,
                 )
 
         elif action == "extract_overlay":
@@ -388,14 +458,16 @@ def validate_tx_plan_paths(
                 raise ValueError(
                     f"Step {idx} (extract_overlay): 'archive' must be a non-empty string"
                 )
-            archive_path = Path(archive)
-            if archive_path.is_symlink():
+            if os.path.islink(archive):
                 raise ValueError(f"Step {idx} (extract_overlay): archive must not be a symlink")
-            if inspect_archives and archive_path.is_file():
-                with tarfile.open(archive_path, "r:*") as tf:
+            if inspect_archives and os.path.isfile(archive):
+                with tarfile.open(archive, "r:*") as tf:
                     members = tf.getmembers()
-                    symlink_paths: set[Path] = set()
-                    member_paths: list[Path] = []
+                    symlink_paths: set[str] = set()
+                    member_paths: list[str] = []
+                    ctx_member = f"step {idx} (extract_overlay member)"
+                    ctx_sym = f"step {idx} (extract_overlay symlink)"
+                    ctx_lnk = f"step {idx} (extract_overlay hardlink)"
                     for member in members:
                         if member.isdev() or member.isfifo():
                             raise ValueError(
@@ -404,12 +476,12 @@ def validate_tx_plan_paths(
                         name = member.name
                         if name in (".", "./"):
                             continue
-                        norm_member = _validate_jailed_rel_path(
-                            overlay_dir,
+                        norm_member = _validate_jailed_rel_path_str(
+                            overlay_str,
+                            overlay_prefix,
                             name,
-                            f"step {idx} (extract_overlay member)",
+                            ctx_member,
                             checked_ancestors=checked_overlay,
-                            base_resolved=overlay_dir,
                         )
                         member_paths.append(norm_member)
                         if member.issym():
@@ -417,52 +489,58 @@ def validate_tx_plan_paths(
                                 overlay_dir,
                                 norm_member,
                                 member.linkname,
-                                f"step {idx} (extract_overlay symlink)",
-                                base_resolved=overlay_dir,
+                                ctx_sym,
+                                root_str=overlay_str,
+                                root_prefix=overlay_prefix,
                             )
                             symlink_paths.add(norm_member)
                         if member.islnk() and member.linkname:
-                            _validate_jailed_rel_path(
-                                overlay_dir,
+                            _validate_jailed_rel_path_str(
+                                overlay_str,
+                                overlay_prefix,
                                 member.linkname,
-                                f"step {idx} (extract_overlay hardlink)",
+                                ctx_lnk,
                                 checked_ancestors=checked_overlay,
-                                base_resolved=overlay_dir,
                             )
                     if symlink_paths:
                         for norm_member in member_paths:
-                            for parent in norm_member.parents:
-                                if parent == overlay_dir:
-                                    break
+                            parent = os.path.dirname(norm_member)
+                            while parent != overlay_str and parent.startswith(overlay_prefix):
                                 if parent in symlink_paths:
                                     raise ValueError(
                                         f"step {idx} (extract_overlay): member traverses archive symlink {parent}"
                                     )
+                                next_parent = os.path.dirname(parent)
+                                if next_parent == parent:
+                                    break
+                                parent = next_parent
 
         elif action == "rm_overlay_rw":
             paths = step.get("paths")
             if not isinstance(paths, list):
                 raise ValueError(f"Step {idx} (rm_overlay_rw): 'paths' must be a list")
+            ctx = f"step {idx} (rm_overlay_rw)"
             for rel in paths:
-                _validate_jailed_rel_path(
-                    overlay_rw_dir,
+                _validate_jailed_rel_path_str(
+                    overlay_rw_str,
+                    overlay_rw_prefix,
                     rel,
-                    f"step {idx} (rm_overlay_rw)",
+                    ctx,
                     checked_ancestors=checked_overlay_rw,
-                    base_resolved=overlay_rw_dir,
                 )
 
         elif action == "rm_data":
             paths = step.get("paths")
             if not isinstance(paths, list):
                 raise ValueError(f"Step {idx} (rm_data): 'paths' must be a list")
+            ctx = f"step {idx} (rm_data)"
             for rel in paths:
-                _validate_jailed_rel_path(
-                    data_dir,
+                _validate_jailed_rel_path_str(
+                    data_str,
+                    data_prefix,
                     rel,
-                    f"step {idx} (rm_data)",
+                    ctx,
                     checked_ancestors=checked_data,
-                    base_resolved=data_dir,
                 )
 
         elif action == "cp_to_data":
@@ -472,25 +550,28 @@ def validate_tx_plan_paths(
                 raise ValueError(f"Step {idx} (cp_to_data): 'src' must be a non-empty string")
             if not isinstance(dest, str) or not dest.strip():
                 raise ValueError(f"Step {idx} (cp_to_data): 'dest' must be a non-empty string")
-            src_path = Path(src)
-            if src_path.is_symlink():
+            if os.path.islink(src):
                 raise ValueError(f"Step {idx} (cp_to_data): source must not be a symlink: {src!r}")
-            if cache_resolved is not None:
-                src_resolved = src_path.resolve()
-                if not src_resolved.is_relative_to(cache_resolved):
+            if cache_resolved_str is not None and cache_prefix is not None:
+                src_resolved = os.path.realpath(src)
+                if src_resolved != cache_resolved_str and not src_resolved.startswith(cache_prefix):
                     raise ValueError(
-                        f"Step {idx} (cp_to_data): source {src!r} escapes staging cache {cache_resolved}"
+                        f"Step {idx} (cp_to_data): source {src!r} escapes staging cache {cache_resolved_str}"
                     )
-                if src_resolved.exists():
-                    st = src_resolved.lstat()
+                if os.path.exists(src_resolved):
+                    st = os.lstat(src_resolved)
                     if st.st_uid != os.getuid():
                         raise ValueError(
                             f"Step {idx} (cp_to_data): source {src!r} is not owned by current user"
                         )
-            dest_path = _validate_jailed_rel_path(
-                data_dir, dest, f"step {idx} (cp_to_data)", checked_ancestors=checked_data
+            dest_str = _validate_jailed_rel_path_str(
+                data_str,
+                data_prefix,
+                dest,
+                f"step {idx} (cp_to_data)",
+                checked_ancestors=checked_data,
             )
-            if dest_path.is_symlink():
+            if os.path.islink(dest_str):
                 raise ValueError(f"Step {idx} (cp_to_data): destination is a symlink: {dest!r}")
 
         elif action == "update_seccomp":
@@ -1113,8 +1194,12 @@ class ExtensionManager:
             self._active_build_proc = proc
 
             async def _drain_and_wait(_proc: asyncio.subprocess.Process = proc) -> int:
+                from ..streams import iter_bounded_lines
+
                 assert _proc.stdout is not None
-                async for raw_line in _proc.stdout:
+                async for raw_line in iter_bounded_lines(
+                    _proc.stdout, max_bytes=256 * 1024, truncate=True
+                ):
                     self._emit_log(
                         extension_id,
                         raw_line.decode("utf-8", errors="replace").rstrip("\r\n"),
@@ -1201,7 +1286,7 @@ class ExtensionManager:
                                     ti.gid = 0
                                     ti.uname = "root"
                                     ti.gname = "root"
-                                    ti.mode = stat.S_IMODE(st.st_mode)
+                                    ti.mode = stat.S_IMODE(st.st_mode) & 0o0777
                                     ti.mtime = int(st.st_mtime)
                                     tf.addfile(ti)
                                     files.append(rel)
@@ -1212,7 +1297,7 @@ class ExtensionManager:
                                     ti.gid = 0
                                     ti.uname = "root"
                                     ti.gname = "root"
-                                    ti.mode = stat.S_IMODE(st.st_mode)
+                                    ti.mode = stat.S_IMODE(st.st_mode) & 0o0777
                                     ti.mtime = int(st.st_mtime)
                                     tf.addfile(ti)
                                 else:
@@ -1236,7 +1321,7 @@ class ExtensionManager:
                                     ti.gid = 0
                                     ti.uname = "root"
                                     ti.gname = "root"
-                                    ti.mode = stat.S_IMODE(st.st_mode)
+                                    ti.mode = stat.S_IMODE(st.st_mode) & 0o0777
                                     ti.mtime = int(st.st_mtime)
                                     tf.addfile(ti)
                                     files.append(rel)
@@ -1263,7 +1348,7 @@ class ExtensionManager:
                                         ti.gid = 0
                                         ti.uname = "root"
                                         ti.gname = "root"
-                                        ti.mode = stat.S_IMODE(fst.st_mode)
+                                        ti.mode = stat.S_IMODE(fst.st_mode) & 0o0777
                                         ti.mtime = int(fst.st_mtime)
                                         tf.addfile(ti, src_fh)
                                     files.append(rel)
@@ -1332,10 +1417,10 @@ class ExtensionManager:
             inspect_archives=True,
         )
 
-        with self.repository.installed_transaction(new, removed) as commit_records:
+        async with self.repository.async_installed_transaction(new, removed) as commit_records:
             if steps:
                 tx_dir = self.cache_dir / "extensions_v2" / "tx"
-                tx_dir.mkdir(parents=True, exist_ok=True)
+                await asyncio.to_thread(tx_dir.mkdir, parents=True, exist_ok=True)
                 plan_path = tx_dir / f"plan-{uuid.uuid4().hex}.json"
                 try:
                     await asyncio.to_thread(atomic_write_json, plan_path, plan_payload)
@@ -1364,7 +1449,7 @@ class ExtensionManager:
                             )
                         except (ValueError, IndexError):
                             pass
-            commit_records()
+            await commit_records()
 
         for pkg in removed:
             self.installed.pop(pkg.extension_id, None)
@@ -1548,7 +1633,7 @@ class ExtensionManager:
                 self._op_state = None
                 self._cancel_requested = False
                 if work_dir is not None:
-                    work_dir.cleanup()
+                    await asyncio.to_thread(work_dir.cleanup)
 
     async def uninstall_extension(
         self, extension_id: str, *, restore_seccomp: tuple[str, ...] = ()

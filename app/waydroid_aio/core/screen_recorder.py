@@ -1,0 +1,396 @@
+"""Headless host-side screen recording controller (zero GTK/GLib).
+
+Captures H.264 video from the Android Instance via ADB and muxes it on the host
+with ``ffmpeg`` (with optional PipeWire / PulseAudio game + microphone audio
+mixing, pause/resume support, live elapsed timer, and no 3-minute recording cap).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import signal
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .host import adb_environment
+from .log import logger
+
+AUDIO_MODES = ("none", "game", "mic", "both")
+DEFAULT_FPS = 30
+DEFAULT_BITRATE_KBPS = 8000
+
+
+@dataclass(frozen=True)
+class RecordingConfig:
+    """Host screen recording configuration."""
+
+    audio_mode: str = "game"
+    fps: int = DEFAULT_FPS
+    bitrate_kbps: int = DEFAULT_BITRATE_KBPS
+    mic_device: str = ""
+
+    def normalized(self) -> RecordingConfig:
+        mode = self.audio_mode if self.audio_mode in AUDIO_MODES else "game"
+        fps = max(15, min(60, int(self.fps)))
+        bitrate = max(1000, min(50000, int(self.bitrate_kbps)))
+        return RecordingConfig(
+            audio_mode=mode,
+            fps=fps,
+            bitrate_kbps=bitrate,
+            mic_device=(self.mic_device or "").strip(),
+        )
+
+
+def is_ffmpeg_available() -> bool:
+    """Return True when host ``ffmpeg`` binary is available in PATH."""
+    return shutil.which("ffmpeg") is not None
+
+
+async def detect_pulse_sources() -> tuple[str | None, str | None]:
+    """Detect default PipeWire/PulseAudio monitor (game) and microphone sources.
+
+    Returns ``(monitor_source, mic_source)``.
+    """
+    pactl = shutil.which("pactl")
+    if not pactl:
+        return None, None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            pactl,
+            "info",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=3.0)
+        text = stdout.decode(errors="replace")
+        default_sink: str | None = None
+        default_source: str | None = None
+        for line in text.splitlines():
+            if line.startswith("Default Sink:"):
+                val = line.split(":", 1)[1].strip()
+                if val:
+                    default_sink = val
+            elif line.startswith("Default Source:"):
+                val = line.split(":", 1)[1].strip()
+                if val and not val.endswith(".monitor"):
+                    default_source = val
+        monitor = f"{default_sink}.monitor" if default_sink else None
+        return monitor, default_source
+    except Exception as exc:
+        logger.debug("Could not query PipeWire/PulseAudio sources: %s", exc)
+        return None, None
+
+
+def build_ffmpeg_command(
+    output_path: Path,
+    config: RecordingConfig,
+    *,
+    monitor_source: str | None = None,
+    mic_source: str | None = None,
+    ffmpeg_bin: str = "ffmpeg",
+) -> list[str]:
+    """Build the host ``ffmpeg`` argv for muxing raw H.264 stdin + optional audio."""
+    cfg = config.normalized()
+    cmd: list[str] = [
+        ffmpeg_bin,
+        "-y",
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-f",
+        "h264",
+        "-framerate",
+        str(cfg.fps),
+        "-i",
+        "pipe:0",
+    ]
+
+    audio_inputs: list[str] = []
+    if cfg.audio_mode in ("game", "both") and monitor_source:
+        audio_inputs.append(monitor_source)
+    if cfg.audio_mode in ("mic", "both"):
+        chosen_mic = cfg.mic_device or mic_source
+        if chosen_mic:
+            audio_inputs.append(chosen_mic)
+
+    for src in audio_inputs:
+        cmd.extend(["-f", "pulse", "-i", src])
+
+    if len(audio_inputs) == 2:
+        cmd.extend(
+            [
+                "-filter_complex",
+                "[1:a][2:a]amix=inputs=2:duration=longest:dropout_transition=2[aout]",
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+            ]
+        )
+    elif len(audio_inputs) == 1:
+        cmd.extend(
+            [
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+            ]
+        )
+    else:
+        cmd.extend(["-map", "0:v:0", "-c:v", "copy", "-an"])
+
+    cmd.extend(["-movflags", "+faststart", str(output_path)])
+    return cmd
+
+
+class HostScreenRecorder:
+    """Host-side screen recorder with pause/resume, audio mixing, and unlimited duration."""
+
+    def __init__(
+        self,
+        serial: str,
+        *,
+        on_state_changed: Callable[[str], Any] | None = None,
+    ) -> None:
+        self.serial = serial
+        self.on_state_changed = on_state_changed
+        self._state: str = "idle"  # idle | recording | paused | stopping
+        self._output_path: Path | None = None
+        self._ffmpeg_proc: asyncio.subprocess.Process | None = None
+        self._adb_proc: asyncio.subprocess.Process | None = None
+        self._pump_task: asyncio.Task[Any] | None = None
+        self._stop_requested = False
+        self._start_mono: float = 0.0
+        self._accumulated_sec: float = 0.0
+        self._pause_event = asyncio.Event()
+        self._pause_event.set()
+
+    @property
+    def state(self) -> str:
+        return self._state
+
+    @property
+    def is_recording(self) -> bool:
+        return self._state in ("recording", "paused")
+
+    @property
+    def is_paused(self) -> bool:
+        return self._state == "paused"
+
+    @property
+    def output_path(self) -> Path | None:
+        return self._output_path
+
+    @property
+    def elapsed_seconds(self) -> float:
+        if self._state == "recording":
+            return self._accumulated_sec + max(0.0, time.monotonic() - self._start_mono)
+        if self._state == "paused":
+            return self._accumulated_sec
+        return 0.0
+
+    def _set_state(self, new_state: str) -> None:
+        if self._state == new_state:
+            return
+        self._state = new_state
+        if callable(self.on_state_changed):
+            try:
+                self.on_state_changed(new_state)
+            except Exception:
+                pass
+
+    async def start(self, output_path: Path, config: RecordingConfig | None = None) -> None:
+        """Start host-side recording into ``output_path``."""
+        if self.is_recording:
+            return
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            raise RuntimeError("ffmpeg is not installed on the host.")
+
+        cfg = (config or RecordingConfig()).normalized()
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        monitor_src, mic_src = (
+            await detect_pulse_sources() if cfg.audio_mode != "none" else (None, None)
+        )
+        cmd = build_ffmpeg_command(
+            output_path,
+            cfg,
+            monitor_source=monitor_src,
+            mic_source=mic_src,
+            ffmpeg_bin=ffmpeg_bin,
+        )
+
+        self._stop_requested = False
+        self._output_path = output_path
+        self._accumulated_sec = 0.0
+        self._pause_event.set()
+
+        self._ffmpeg_proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        self._start_mono = time.monotonic()
+        self._set_state("recording")
+        self._pump_task = asyncio.create_task(self._pump_video_loop(cfg))
+
+    async def _pump_video_loop(self, cfg: RecordingConfig) -> None:
+        """Continuously pipe raw H.264 from Android ``screenrecord`` into ``ffmpeg``.
+
+        Android ``screenrecord`` caps a single invocation at 180 seconds; looping
+        restarts the stream seamlessly so host recording has no 3-minute cap.
+        """
+        bitrate_bps = str(cfg.bitrate_kbps * 1000)
+        adb_bin = shutil.which("adb") or "adb"
+        try:
+            while not self._stop_requested:
+                await self._pause_event.wait()
+                if self._stop_requested:
+                    break
+                proc = await asyncio.create_subprocess_exec(
+                    adb_bin,
+                    "-s",
+                    self.serial,
+                    "exec-out",
+                    "screenrecord",
+                    "--output-format=h264",
+                    "--bit-rate",
+                    bitrate_bps,
+                    "-",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env=adb_environment(),
+                )
+                self._adb_proc = proc
+                assert proc.stdout is not None
+                ffmpeg = self._ffmpeg_proc
+                if ffmpeg is None or ffmpeg.stdin is None:
+                    break
+                while not self._stop_requested:
+                    chunk = await proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    await self._pause_event.wait()
+                    if self._stop_requested:
+                        break
+                    try:
+                        ffmpeg.stdin.write(chunk)
+                        await ffmpeg.stdin.drain()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        self._stop_requested = True
+                        break
+                if proc.returncode is None:
+                    try:
+                        proc.terminate()
+                        await asyncio.wait_for(proc.wait(), timeout=2.0)
+                    except Exception:
+                        proc.kill()
+                        await proc.wait()
+                self._adb_proc = None
+                if self._stop_requested:
+                    break
+                # Brief pause before seamlessly restarting the next 180s segment
+                await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.warning("Host screen recording stream ended with error: %s", exc)
+        finally:
+            if self._adb_proc is not None and self._adb_proc.returncode is None:
+                try:
+                    self._adb_proc.kill()
+                    await self._adb_proc.wait()
+                except Exception:
+                    pass
+                self._adb_proc = None
+
+    def pause(self) -> None:
+        """Pause active recording."""
+        if self._state != "recording":
+            return
+        self._accumulated_sec += max(0.0, time.monotonic() - self._start_mono)
+        self._pause_event.clear()
+        for proc in (self._ffmpeg_proc, self._adb_proc):
+            if proc is not None and proc.returncode is None:
+                try:
+                    os.kill(proc.pid, signal.SIGSTOP)
+                except OSError:
+                    pass
+        self._set_state("paused")
+
+    def resume(self) -> None:
+        """Resume a paused recording."""
+        if self._state != "paused":
+            return
+        for proc in (self._ffmpeg_proc, self._adb_proc):
+            if proc is not None and proc.returncode is None:
+                try:
+                    os.kill(proc.pid, signal.SIGCONT)
+                except OSError:
+                    pass
+        self._start_mono = time.monotonic()
+        self._pause_event.set()
+        self._set_state("recording")
+
+    async def stop(self) -> Path | None:
+        """Stop recording cleanly and finalize the MP4 container."""
+        if self._state == "idle":
+            return None
+        if self._state == "paused":
+            self.resume()
+        self._stop_requested = True
+        self._set_state("stopping")
+        self._pause_event.set()
+
+        if self._adb_proc is not None and self._adb_proc.returncode is None:
+            try:
+                self._adb_proc.terminate()
+            except OSError:
+                pass
+
+        if self._pump_task is not None:
+            self._pump_task.cancel()
+            try:
+                await asyncio.wait_for(self._pump_task, timeout=3.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+            self._pump_task = None
+
+        out = self._output_path
+        ffmpeg = self._ffmpeg_proc
+        self._ffmpeg_proc = None
+        if ffmpeg is not None:
+            try:
+                if ffmpeg.stdin is not None and not ffmpeg.stdin.is_closing():
+                    ffmpeg.stdin.close()
+                if ffmpeg.returncode is None:
+                    ffmpeg.send_signal(signal.SIGINT)
+                await asyncio.wait_for(ffmpeg.wait(), timeout=10.0)
+            except asyncio.TimeoutError:
+                ffmpeg.kill()
+                await ffmpeg.wait()
+            except Exception as exc:
+                logger.debug("Error finalizing ffmpeg recording: %s", exc)
+
+        self._output_path = None
+        self._accumulated_sec = 0.0
+        self._set_state("idle")
+        return out
