@@ -258,7 +258,7 @@ class MappingWindowBase(Adw.ApplicationWindow):
         self.event_handler_chain.add_handler(self.key_mapping_handler)
         self.event_handler_chain.add_handler(self.default_handler)
 
-        self.server = Server("127.0.0.1", 0, self.event_bus)
+        self.server = Server(event_bus=self.event_bus)
         self.scrcpy_lifecycle = ScrcpyLifecycle(
             self.server,
             adb_transport,
@@ -421,7 +421,13 @@ class MappingWindowBase(Adw.ApplicationWindow):
     def restore_all_widgets_opacity(self) -> bool:
         return self.widget_transparency_controller.restore_normal()
 
+    def _record_undo_checkpoint(self) -> None:
+        profiles = getattr(self, "profiles", None)
+        if profiles is not None and getattr(profiles, "edit", None) is not None:
+            profiles.push_undo_snapshot()
+
     def create_widget_at_position(self, widget: "BaseWidget", x: float, y: float) -> None:
+        self._record_undo_checkpoint()
         self.attach_widget_at_position(widget, x, y)
         self.show_notification(widget.PLACED_HINT or widget.WIDGET_DESCRIPTION, duration_ms=4000)
 
@@ -445,6 +451,7 @@ class MappingWindowBase(Adw.ApplicationWindow):
         self.workspace_manager.clear_interaction_state()
 
     def delete_selected_widgets(self) -> None:
+        self._record_undo_checkpoint()
         self.workspace_manager.delete_selected_widgets()
 
     def show_notification(self, text: str, *, duration_ms: int = 1500) -> None:

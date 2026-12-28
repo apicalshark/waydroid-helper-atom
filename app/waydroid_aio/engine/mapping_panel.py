@@ -52,10 +52,28 @@ class MappingPanel:
         root.append(self.pages)
         self.empty = Adw.StatusPage(icon_name="document-new-symbolic")
         self.empty.add_css_class("compact")
+        empty_actions = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=6,
+            halign=Gtk.Align.CENTER,
+        )
         create = Gtk.Button(label=_("New profile"), halign=Gtk.Align.CENTER)
         create.add_css_class("suggested-action")
         create.connect("clicked", lambda *_: self.act(lambda: window.edit_profile(new=True)))
-        self.empty.set_child(create)
+        empty_actions.append(create)
+
+        empty_secondary = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL, spacing=6, halign=Gtk.Align.CENTER
+        )
+        import_btn = Gtk.Button(label=_("Import layout…"))
+        import_btn.connect("clicked", lambda *_: self.act(self._open_import))
+        empty_secondary.append(import_btn)
+        manage_btn = Gtk.Button(label=_("Manage profiles"))
+        manage_btn.connect("clicked", lambda *_: self.act(window.open_profiles))
+        empty_secondary.append(manage_btn)
+        empty_actions.append(empty_secondary)
+
+        self.empty.set_child(empty_actions)
         self.pages.add_named(self.empty, "empty")
 
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -102,6 +120,12 @@ class MappingPanel:
                 self.window.show_notification(str(error))
                 self.refresh()
 
+    def _open_import(self):
+        self.window.open_profiles()
+        dialog = getattr(self.window, "profile_dialog", None)
+        if dialog is not None and hasattr(dialog, "import_layout"):
+            dialog.import_layout()
+
     def refresh(self):
         workspace = self.window.profiles
         kind = workspace.kind
@@ -111,9 +135,25 @@ class MappingPanel:
             self.tabs.set_active_name(kind)
         library = workspace.library()
         self.entries = library.entries()
-        self.empty.set_title(
-            _("No gamepad profiles") if kind == "gamepad" else _("No keyboard and mouse profiles")
-        )
+        if kind == "gamepad":
+            self.empty.set_title(_("No gamepad profiles"))
+            gamepad = getattr(self.window, "gamepad", None)
+            if gamepad is None or getattr(gamepad, "monitor", None) is None:
+                self.empty.set_description(
+                    _("Gamepad support unavailable (libmanette 0.2 required).")
+                )
+            elif gamepad.devices:
+                names = ", ".join(p.name for p in gamepad.devices.values())
+                self.empty.set_description(_("Connected: {names}").format(names=names))
+            else:
+                self.empty.set_description(
+                    _("No gamepad connected. Plug in a controller to map inputs.")
+                )
+        else:
+            self.empty.set_title(_("No keyboard and mouse profiles"))
+            self.empty.set_description(
+                _("Create a new Input Profile or import an existing layout.")
+            )
         self.pages.set_visible_child_name("profiles" if self.entries else "empty")
         with self.choices.handler_block(self.choice_handler):
             self.choices.set_model(Gtk.StringList.new([name for _, name, _ in self.entries]))
@@ -211,8 +251,26 @@ class MappingEditorBar:
         ask_profile_text(self.window, _("Rename profile"), edit.name, update)
 
     def clear(self):
-        self.window.on_clear_widgets(None)
-        self.sync()
+        if not list(self.window.workspace_manager.iter_widgets()):
+            return
+        dialog = Adw.AlertDialog(
+            heading=_("Clear All Controls?"),
+            body=_("Remove all placed controls from this Input Profile? You can undo this action."),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("clear", _("Clear All"))
+        dialog.set_response_appearance("clear", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def _on_resp(_d, resp: str) -> None:
+            if resp == "clear":
+                self.window.profiles.push_undo_snapshot()
+                self.window.on_clear_widgets(None)
+                self.sync()
+
+        dialog.connect("response", _on_resp)
+        dialog.present(self.window)
 
     def tutorial(self):
         from waydroid_aio.engine.emulator_preferences import (

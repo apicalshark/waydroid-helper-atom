@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import dataclass
 from gettext import gettext as _
@@ -14,6 +15,9 @@ from uuid import uuid4
 from waydroid_aio.build_features import GAMEPAD
 from waydroid_aio.core.atomic_fs import atomic_write_json, backup_corrupt_file
 from waydroid_aio.core.log import logger
+
+_PROFILE_CACHE: dict[Path, tuple[tuple[int, int], dict]] = {}
+_SELECTION_WRITER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="profile-select")
 
 
 class ProfileLibrary:
@@ -33,13 +37,41 @@ class ProfileLibrary:
     def write(path, data):
         atomic_write_json(path, data, indent=2, ensure_ascii=False, allow_nan=False)
 
+    @classmethod
+    def clear_cache(cls) -> None:
+        _PROFILE_CACHE.clear()
+
     def path(self, ident):
         if not re.fullmatch("[a-f0-9]{32}", ident):
             raise ValueError("Invalid profile identifier")
         return self.folder / (ident + ".json")
 
     def read(self, ident):
-        return self.validate(json.loads(self.path(ident).read_text(encoding="utf-8")))
+        profile_path = self.path(ident)
+        st = profile_path.stat()
+        key = (st.st_mtime_ns, st.st_size)
+        cached = _PROFILE_CACHE.get(profile_path)
+        if cached is not None and cached[0] == key:
+            return deepcopy(cached[1])
+        data = self.validate(json.loads(profile_path.read_text(encoding="utf-8")))
+        _PROFILE_CACHE[profile_path] = (key, deepcopy(data))
+        return data
+
+    def read_metadata(self, ident) -> tuple[str, bool]:
+        """Return (name, pinned) from the (mtime_ns, size)-cached profile without deep copying."""
+        profile_path = self.path(ident)
+        st = profile_path.stat()
+        key = (st.st_mtime_ns, st.st_size)
+        cached = _PROFILE_CACHE.get(profile_path)
+        if cached is not None and cached[0] == key:
+            data = cached[1]
+        else:
+            data = self.validate(json.loads(profile_path.read_text(encoding="utf-8")))
+            _PROFILE_CACHE[profile_path] = (key, data)
+        info = data["profile"]
+        if not isinstance(info["name"], str):
+            raise ValueError("Invalid profile name")
+        return info["name"], bool(info.get("pinned"))
 
     @staticmethod
     def validate(data):
@@ -79,11 +111,8 @@ class ProfileLibrary:
         entries = []
         for path in self.folder.glob("*.json"):
             try:
-                data = self.read(path.stem)
-                info = data["profile"]
-                if not isinstance(info["name"], str):
-                    raise ValueError("Invalid profile name")
-                entries.append((path.stem, info["name"], bool(info.get("pinned"))))
+                name, pinned = self.read_metadata(path.stem)
+                entries.append((path.stem, name, pinned))
             except (KeyError, ValueError, TypeError, OSError):
                 logger.warning("Unreadable mapping profile %s", path, exc_info=True)
         return sorted(entries, key=lambda p: (not p[2], p[1].casefold(), p[0]))
@@ -100,13 +129,23 @@ class ProfileLibrary:
             input=self.kind,
         )
         data = dict(layout, profile=info)
-        self.write(self.path(ident), data)
+        target = self.path(ident)
+        self.write(target, data)
+        try:
+            st = target.stat()
+            _PROFILE_CACHE[target] = ((st.st_mtime_ns, st.st_size), deepcopy(data))
+        except OSError:
+            _PROFILE_CACHE.pop(target, None)
         return ident
 
-    def select(self, ident):
+    def select(self, ident, *, async_write: bool = False):
         if ident is not None:
             self.read(ident)
-        self.write(self.folder / "active", ident)
+        active_path = self.folder / "active"
+        if async_write:
+            _SELECTION_WRITER.submit(self.write, active_path, ident)
+        else:
+            self.write(active_path, ident)
 
     def active(self):
         active_path = self.folder / "active"
@@ -325,7 +364,7 @@ class ProfileWorkspace:
 
     def apply(self, ident):
         if self.edit:
-            return
+            return None
         lib = self.library()
         data = layout_for_input(lib.read(ident), self.kind)
         previous = self.capture()
@@ -333,7 +372,8 @@ class ProfileWorkspace:
         try:
             if self.restore(data) != len(data["widgets"]):
                 raise ValueError(_("Could not load every control in this profile"))
-            lib.select(ident)
+            lib.select(ident, async_write=True)
+            return str(data.get("profile", {}).get("name") or "")
         except Exception:
             self.restore(previous)
             raise

@@ -10,6 +10,7 @@ from typing import Any
 
 from gi.repository import GLib, Gtk
 
+from waydroid_aio.core.log import logger
 from waydroid_aio.core.perf_metrics import (
     GuestFpsTracker,
     PerfMetricsCollector,
@@ -162,7 +163,12 @@ class PerfHudOverlay(Gtk.Box):
         if self._get_adb_client is None:
             return None
         adb = self._get_adb_client()
-        if adb is None or not getattr(adb, "serial", None):
+        if adb is None:
+            return None
+        # Defensively unwrap ScrcpyAdbTransport or similar wrappers exposing .client
+        if not hasattr(adb, "device_command") and hasattr(adb, "client"):
+            adb = adb.client
+        if adb is None or not getattr(adb, "serial", None) or not hasattr(adb, "device_command"):
             return None
         try:
             raw = await adb.device_command(
@@ -173,7 +179,10 @@ class PerfHudOverlay(Gtk.Box):
             )
             if flips is not None:
                 return self._fps_tracker.update(flips)
-        except Exception:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Guest FPS poll failed: %s", exc)
             return None
         return None
 
