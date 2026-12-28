@@ -1,8 +1,8 @@
 diff --git a/tools/actions/container_manager.py b/tools/actions/container_manager.py
-index 6e088bb..c276e10 100644
+index 6e088bb..ecd98da 100644
 --- a/tools/actions/container_manager.py
 +++ b/tools/actions/container_manager.py
-@@ -22,9 +22,249 @@ class DbusContainerManager(dbus.service.Object):
+@@ -22,9 +22,278 @@ class DbusContainerManager(dbus.service.Object):
          self.looper = looper
          dbus.service.Object.__init__(self, bus, object_path)
  
@@ -49,6 +49,7 @@ index 6e088bb..c276e10 100644
 +            "user_id",
 +            "group_id",
 +            "host_user",
++            "pid",
 +            "xdg_data_home",
 +            "xdg_runtime_dir",
 +            "wayland_display",
@@ -85,11 +86,16 @@ index 6e088bb..c276e10 100644
 +                )
 +            clean[k] = v
 +        for num_key in ("user_id", "group_id"):
-+            if not clean.get(num_key, "").isdigit():
++            if not re.fullmatch(r"[0-9]+", clean.get(num_key, "")):
 +                raise dbus.exceptions.DBusException(
 +                    "id.waydro.ContainerManager.InvalidArgs",
 +                    f"Invalid numeric session field: {num_key}",
 +                )
++        if not re.fullmatch(r"[1-9][0-9]*", clean.get("pid", "")):
++            raise dbus.exceptions.DBusException(
++                "id.waydro.ContainerManager.InvalidArgs",
++                "Invalid numeric session field: pid",
++            )
 +        target_uid = int(clean["user_id"])
 +        target_gid = int(clean["group_id"])
 +        if target_uid == 0 or (caller_uid != 0 and target_uid != caller_uid) or target_uid != owner_uid:
@@ -110,11 +116,34 @@ index 6e088bb..c276e10 100644
 +                "id.waydro.ContainerManager.InvalidArgs",
 +                f"Session group_id {target_gid} is not a valid group for UID {target_uid}",
 +            )
-+        if clean.get("lcd_density") and not clean["lcd_density"].isdigit():
++        if clean.get("user_name") and clean["user_name"] != pw.pw_name:
++            raise dbus.exceptions.DBusException(
++                "id.waydro.ContainerManager.InvalidArgs",
++                f"Session user_name {clean['user_name']!r} does not match UID {target_uid}",
++            )
++        clean["user_name"] = pw.pw_name
++        if clean.get("lcd_density") and not re.fullmatch(r"[0-9]+", clean["lcd_density"]):
 +            raise dbus.exceptions.DBusException(
 +                "id.waydro.ContainerManager.InvalidArgs",
 +                "Invalid lcd_density",
 +            )
++        if clean.get("background_start") and clean["background_start"] not in ("true", "false"):
++            raise dbus.exceptions.DBusException(
++                "id.waydro.ContainerManager.InvalidArgs",
++                "Invalid background_start",
++            )
++        if clean.get("state") and clean["state"] not in ("STOPPED", "RUNNING", "FROZEN"):
++            raise dbus.exceptions.DBusException(
++                "id.waydro.ContainerManager.InvalidArgs",
++                "Invalid session state",
++            )
++        for user_path_key in ("host_user", "xdg_data_home"):
++            upval = clean.get(user_path_key, "")
++            if upval and (not upval.startswith("/") or ".." in upval.split("/")):
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"Invalid path for {user_path_key}",
++                )
 +        wd = clean.get("wayland_display", "")
 +        wd_parts = []
 +        if wd:
@@ -252,7 +281,9 @@ index 6e088bb..c276e10 100644
          dbus_info = dbus.Interface(conn.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus/Bus", False), "org.freedesktop.DBus")
          uid = dbus_info.GetConnectionUnixUser(sender)
          if str(uid) not in ["0", session["user_id"]]:
-@@ -35,27 +251,32 @@ class DbusContainerManager(dbus.service.Object):
+@@ -33,29 +302,34 @@ class DbusContainerManager(dbus.service.Object):
+         if str(uid) != "0" and str(pid) != session["pid"]:
+             raise RuntimeError("Invalid session pid")
          do_start(self.args, session)
 +        self._restrict_binderfs_mountpoint(session)
  
@@ -293,7 +324,7 @@ index 6e088bb..c276e10 100644
          if not actions.initializer.is_initialized(self.args):
              raise RuntimeError("Waydroid is not initialized")
          try:
-@@ -119,7 +340,7 @@ def start(args):
+@@ -119,7 +393,7 @@ def start(args):
      _container_manager = DbusContainerManager(mainloop, dbus.SystemBus(), '/ContainerManager', args)
  
      try:
@@ -302,7 +333,7 @@ index 6e088bb..c276e10 100644
      except dbus.exceptions.NameExistsException:
          logging.error("Container service is already running")
          return
-@@ -204,7 +425,7 @@ def do_start(args, session):
+@@ -204,7 +478,7 @@ def do_start(args, session):
      # Create session-specific LXC config file
      helpers.lxc.generate_session_lxc_config(args, session)
      # Backwards compatibility
@@ -381,7 +412,7 @@ index d5f42c0..edbbbce 100644
 -    return dbus.Interface(dbus.SessionBus().get_object("id.waydro.Session", object_path), intf)
 +    return dbus.Interface(dbus.SessionBus().get_object(session_bus_name(), object_path), intf)
 diff --git a/tools/helpers/lxc.py b/tools/helpers/lxc.py
-index c4340d5..c412af1 100644
+index 3eca0d4..afff8cc 100644
 --- a/tools/helpers/lxc.py
 +++ b/tools/helpers/lxc.py
 @@ -16,6 +16,18 @@ import tools.helpers.run
@@ -415,7 +446,7 @@ index c4340d5..c412af1 100644
      lxc_ver = get_lxc_version(args)
      if lxc_ver == 0:
          raise OSError("LXC is not installed")
-@@ -162,15 +178,19 @@ def set_lxc_config(args):
+@@ -162,15 +177,19 @@ def set_lxc_config(args):
      tools.helpers.run.user(args, command)
      command = ["sh", "-c", "cat {} > \"{}\"".format(' '.join('"{0}"'.format(w) for w in config_snippets), lxc_path + "/config")]
      tools.helpers.run.user(args, command)
@@ -442,16 +473,13 @@ index c4340d5..c412af1 100644
      command = ["sed", "-i", "s/LXCARCH/{}/".format(platform.machine()), lxc_path + "/config"]
      tools.helpers.run.user(args, command)
      command = ["cp", "-fpr", seccomp_profile, lxc_path + "/waydroid.seccomp"]
-@@ -218,11 +238,16 @@ def generate_session_lxc_config(args, session):
+@@ -218,12 +237,17 @@ def generate_session_lxc_config(args, session):
      if not make_entry(session["waydroid_data"], "data", options="rbind 0 0"):
          raise OSError("Failed to bind userdata")
  
 -    lxc_path = tools.config.defaults["lxc"] + "/waydroid"
 -    config_nodes_tmp_path = args.work + "/config_session"
 -    with open(config_nodes_tmp_path, "w") as f:
--        f.writelines(node + "\n" for node in nodes)
--    command = ["mv", config_nodes_tmp_path, lxc_path]
--    tools.helpers.run.user(args, command)
 +    for key in ("waydroid_data", "xdg_runtime_dir", "wayland_display", "pulse_runtime_path"):
 +        if session.get(key):
 +            _assert_safe_lxc_path(session[key], key)
@@ -460,12 +488,15 @@ index c4340d5..c412af1 100644
 +    config_nodes_tmp_path = lxc_path + "/config_session"
 +    tmp_session_cfg = config_nodes_tmp_path + ".tmp"
 +    with open(tmp_session_cfg, "w") as f:
-+        f.writelines(node + "\n" for node in nodes)
+         f.writelines(node + "\n" for node in nodes)
+-    command = ["mv", config_nodes_tmp_path, lxc_path]
+-    tools.helpers.run.user(args, command)
 +        f.flush()
 +    os.replace(tmp_session_cfg, config_nodes_tmp_path)
  
  def make_base_props(args):
-@@ -384,7 +394,7 @@ def setup_host_perms(args):
+     def find_hal(hardware):
+@@ -387,7 +411,7 @@ def setup_host_perms(args):
          shutil.copy(filename, tools.config.defaults["host_perms"])
  
  def status(args):
@@ -474,7 +505,7 @@ index c4340d5..c412af1 100644
      try:
          return tools.helpers.run.user(args, command, output_return=True).strip()
      except Exception:
-@@ -408,7 +418,7 @@ def start(args):
+@@ -411,7 +435,7 @@ def start(args):
      os.makedirs(lxc_mount, exist_ok=True)
      command = ["lxc-start", "-P", tools.config.defaults["lxc"],
                 "-s", "lxc.rootfs.mount=" + lxc_mount,
@@ -483,7 +514,7 @@ index c4340d5..c412af1 100644
      tools.helpers.run.user(args, command, output="background")
      wait_for_running(args)
      # Workaround lxc-start changing stdout/stderr permissions to 700
-@@ -417,16 +427,16 @@ def start(args):
+@@ -420,16 +444,16 @@ def start(args):
  
  def stop(args):
      command = ["lxc-stop", "-P",
@@ -503,7 +534,7 @@ index c4340d5..c412af1 100644
      tools.helpers.run.user(args, command)
  
  ANDROID_ENV = {
-@@ -445,7 +455,7 @@ def android_env_attach_options(args):
+@@ -448,7 +472,7 @@ def android_env_attach_options(args):
      local_env = ANDROID_ENV.copy()
      # Include CLASSPATH env that was generated by Android
      command = ["lxc-attach", "-P", tools.config.defaults["lxc"],
@@ -512,7 +543,7 @@ index c4340d5..c412af1 100644
                 "/system/bin/cat" ,"/data/system/environ/classpath"]
      allowed = ["CLASSPATH", "SYSTEMSERVER"]
      with suppress(Exception):
-@@ -467,7 +477,7 @@ def shell(args):
+@@ -470,7 +494,7 @@ def shell(args):
          logging.error("WayDroid container is {}".format(state))
          return
      command = ["lxc-attach", "-P", tools.config.defaults["lxc"],

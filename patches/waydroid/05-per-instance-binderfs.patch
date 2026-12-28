@@ -1,8 +1,8 @@
 diff --git a/tools/actions/container_manager.py b/tools/actions/container_manager.py
-index c276e10..958992a 100644
+index ecd98da..233da07 100644
 --- a/tools/actions/container_manager.py
 +++ b/tools/actions/container_manager.py
-@@ -144,9 +144,9 @@ def prepare_drivers_once(args):
+@@ -418,9 +418,9 @@ def prepare_drivers_once(args):
          helpers.drivers.probeAshmemDriver(args)
      helpers.drivers.loadBinderNodes(args)
      set_permissions(args, [
@@ -15,7 +15,7 @@ index c276e10..958992a 100644
      ], "666")
      prepared_drivers = True
  
-@@ -169,7 +169,7 @@ def do_start(args, session):
+@@ -443,7 +443,7 @@ def do_start(args, session):
      # Sensors
      if which("waydroid-sensord"):
          tools.helpers.run.user(
@@ -25,7 +25,7 @@ index c276e10..958992a 100644
      # Cgroup hacks
      if which("start"):
 diff --git a/tools/helpers/drivers.py b/tools/helpers/drivers.py
-index 3045ee5..d5718a5 100644
+index 3045ee5..e161f3e 100644
 --- a/tools/helpers/drivers.py
 +++ b/tools/helpers/drivers.py
 @@ -31,6 +31,25 @@ HWBINDER_DRIVERS = [
@@ -63,7 +63,7 @@ index 3045ee5..d5718a5 100644
      NRBITS = 8
      TYPEBITS = 8
      SIZEBITS = 14
-@@ -58,29 +74,35 @@ def allocBinderNodes(args, binder_dev_nodes):
+@@ -58,29 +77,35 @@ def allocBinderNodes(args, binder_dev_nodes):
          return IOC(READ|WRITE, _type, nr, size)
  
      BINDER_CTL_ADD = IOWR(98, 1, 264)
@@ -103,7 +103,7 @@ index 3045ee5..d5718a5 100644
              has_hwbinder = True
      if not has_hwbinder:
          binder_dev_nodes.append(HWBINDER_DRIVERS[0])
-@@ -96,15 +118,17 @@ def probeBinderDriver(args):
+@@ -96,15 +121,17 @@ def probeBinderDriver(args):
                  logging.error(output.strip())
  
          if isBinderfsLoaded(args):
@@ -129,7 +129,7 @@ index 3045ee5..d5718a5 100644
  
      return 0
  
-@@ -122,26 +146,28 @@ def setupBinderNodes(args):
+@@ -122,26 +149,28 @@ def setupBinderNodes(args):
      has_binder = False
      has_vndbinder = False
      has_hwbinder = False
@@ -165,10 +165,10 @@ index 3045ee5..d5718a5 100644
              raise OSError('Binder node "hwbinder" for waydroid not found')
      else:
 diff --git a/tools/helpers/lxc.py b/tools/helpers/lxc.py
-index c412af1..0a26539 100644
+index afff8cc..299ad2b 100644
 --- a/tools/helpers/lxc.py
 +++ b/tools/helpers/lxc.py
-@@ -78,9 +78,9 @@ def generate_nodes_lxc_config(args):
+@@ -84,9 +84,9 @@ def generate_nodes_lxc_config(args):
          make_entry(n)
  
      # Binder dev nodes

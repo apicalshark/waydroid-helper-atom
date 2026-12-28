@@ -1,8 +1,8 @@
 diff --git a/tools/helpers/lxc.py b/tools/helpers/lxc.py
-index ff0a2b7..c4340d5 100644
+index 3182c55..3eca0d4 100644
 --- a/tools/helpers/lxc.py
 +++ b/tools/helpers/lxc.py
-@@ -404,7 +404,10 @@ def wait_for_running(args):
+@@ -407,7 +407,10 @@ def wait_for_running(args):
          raise OSError("container failed to start")
  
  def start(args):

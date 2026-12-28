@@ -1469,3 +1469,188 @@ def test_pyc_bytecode_excluded_from_manifest_and_staged_appdir(
     assert tampered.returncode != 0
     assert "Staged --appdir failed SHA-256 manifest verification" in tampered.stderr
     assert "bin/tools/actions/container_manager.py: FAILED" in tampered.stderr
+
+
+def test_dbus_validate_session_accepts_all_session_manager_fields_and_rejects_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Execute _validate_session from patch 04 against all 14 upstream session fields and attack vectors."""
+    import os
+    import pwd
+    import socket
+    import textwrap
+    import types
+
+    p4_lines = (
+        (REPO_ROOT / "patches" / "waydroid" / "04-multi-instance-dbus-lxc.patch")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    method_lines: list[str] = []
+    capturing = False
+    for line in p4_lines:
+        if line.startswith("+    def _validate_session("):
+            capturing = True
+        elif capturing and line.startswith("+    def "):
+            break
+        if capturing and line.startswith("+"):
+            method_lines.append(line[1:])
+    assert method_lines, "Failed to extract _validate_session from 04-multi-instance-dbus-lxc.patch"
+
+    class FakeDBusException(Exception):
+        def __init__(self, name: str, message: str) -> None:
+            super().__init__(f"{name}: {message}")
+            self.dbus_name = name
+            self.dbus_message = message
+
+    fake_dbus = types.SimpleNamespace(
+        exceptions=types.SimpleNamespace(DBusException=FakeDBusException)
+    )
+    fake_tools = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            defaults={
+                "work": "/var/lib/waydroid-aio/instances/default",
+                "data": "/var/lib/waydroid-aio/instances/default/data",
+            }
+        )
+    )
+    ns: dict[str, object] = {"os": os, "dbus": fake_dbus, "tools": fake_tools}
+    exec(textwrap.dedent("\n".join(method_lines)), ns)
+    validate_session = ns["_validate_session"]
+    assert callable(validate_session)
+
+    # Create a real directory + Unix sockets under tmp_path and map /run/user/1000 -> fake_run_user.
+    fake_uid = 1000
+    fake_gid = 1000
+    fake_run_user = tmp_path / "run_user_1000"
+    wl_subdir = fake_run_user / "aio-kgxkatbr"
+    pulse_dir = fake_run_user / "pulse"
+    wl_subdir.mkdir(parents=True)
+    pulse_dir.mkdir(parents=True)
+
+    wl_sock_path = wl_subdir / "wayland-0"
+    pa_sock_path = pulse_dir / "native"
+    wl_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    pa_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        wl_sock.bind(str(wl_sock_path))
+        pa_sock.bind(str(pa_sock_path))
+
+        real_lstat = os.lstat
+        real_realpath = os.path.realpath
+        real_islink = os.path.islink
+
+        def _map_path(path: str) -> str:
+            prefix = f"/run/user/{fake_uid}"
+            if path == prefix:
+                return str(fake_run_user)
+            if path.startswith(prefix + "/"):
+                return str(fake_run_user) + path[len(prefix) :]
+            return path
+
+        def _fake_lstat(path: str) -> os.stat_result:
+            st = real_lstat(_map_path(str(path)))
+            # Rewrite st_uid to fake_uid so ownership checks pass regardless of sandbox UID.
+            vals = list(st)
+            vals[4] = fake_uid
+            return os.stat_result(vals)
+
+        def _fake_realpath(path: str) -> str:
+            p = str(path)
+            mapped = _map_path(p)
+            if mapped != p:
+                resolved = real_realpath(mapped)
+                base = str(fake_run_user)
+                if resolved == base:
+                    return f"/run/user/{fake_uid}"
+                if resolved.startswith(base + "/"):
+                    return f"/run/user/{fake_uid}" + resolved[len(base) :]
+            return real_realpath(p)
+
+        def _fake_islink(path: str) -> bool:
+            p = str(path)
+            mapped = _map_path(p)
+            if mapped != p:
+                return real_islink(mapped)
+            return real_islink(p)
+
+        monkeypatch.setattr(os, "lstat", _fake_lstat)
+        monkeypatch.setattr(os.path, "realpath", _fake_realpath)
+        monkeypatch.setattr(os.path, "islink", _fake_islink)
+        monkeypatch.setattr(
+            pwd,
+            "getpwuid",
+            lambda uid: pwd.struct_passwd(
+                ("alice", "x", fake_uid, fake_gid, "Alice", "/home/alice", "/bin/bash")
+            ),
+        )
+        monkeypatch.setattr(os, "getgrouplist", lambda user, gid: [fake_gid, 1001])
+
+        # Exact 14-key payload produced by upstream tools/config/__init__.py + session_manager.py
+        base_session: dict[str, str] = {
+            "user_name": "alice",
+            "user_id": str(fake_uid),
+            "group_id": str(fake_gid),
+            "host_user": "/home/alice",
+            "pid": "73398",
+            "xdg_data_home": "/home/alice/.local/share",
+            "xdg_runtime_dir": f"/run/user/{fake_uid}",
+            "wayland_display": "aio-kgxkatbr/wayland-0",
+            "pulse_runtime_path": f"/run/user/{fake_uid}/pulse",
+            "state": "STOPPED",
+            "lcd_density": "240",
+            "background_start": "true",
+            "waydroid_user_state": "/attacker/injected/state",
+            "waydroid_data": "/attacker/injected/data",
+        }
+
+        cleaned = validate_session(None, base_session, fake_uid, fake_uid)
+        assert cleaned["pid"] == "73398"
+        assert cleaned["user_name"] == "alice"
+        assert cleaned["wayland_display"] == "aio-kgxkatbr/wayland-0"
+        assert cleaned["xdg_runtime_dir"] == f"/run/user/{fake_uid}"
+        assert cleaned["pulse_runtime_path"] == f"/run/user/{fake_uid}/pulse"
+        assert cleaned["waydroid_user_state"] == "/var/lib/waydroid-aio/instances/default"
+        assert cleaned["waydroid_data"] == "/var/lib/waydroid-aio/instances/default/data"
+
+        # Invalid/malicious session payloads must be rejected with InvalidArgs
+        bad_cases: list[tuple[dict[str, str], str]] = [
+            ({**base_session, "evil_field": "1"}, "Disallowed session field"),
+            (
+                {k: v for k, v in base_session.items() if k != "pid"},
+                "Invalid numeric session field: pid",
+            ),
+            ({**base_session, "pid": ""}, "Invalid numeric session field: pid"),
+            ({**base_session, "pid": "0"}, "Invalid numeric session field: pid"),
+            ({**base_session, "pid": "-1"}, "Invalid numeric session field: pid"),
+            ({**base_session, "pid": "0123"}, "Invalid numeric session field: pid"),
+            ({**base_session, "pid": "abc"}, "Invalid numeric session field: pid"),
+            ({**base_session, "pid": "\u00b2"}, "Invalid numeric session field: pid"),
+            ({**base_session, "user_name": "root"}, "does not match UID"),
+            ({**base_session, "background_start": "yes"}, "Invalid background_start"),
+            ({**base_session, "state": "HACKED"}, "Invalid session state"),
+            ({**base_session, "lcd_density": "-10"}, "Invalid lcd_density"),
+            ({**base_session, "lcd_density": "\u00b2"}, "Invalid lcd_density"),
+            ({**base_session, "host_user": "relative/home"}, "Invalid path for host_user"),
+            ({**base_session, "host_user": "/home/../etc"}, "Invalid path for host_user"),
+            ({**base_session, "xdg_data_home": "relative/share"}, "Invalid path for xdg_data_home"),
+            (
+                {**base_session, "xdg_data_home": "/home/alice/../etc"},
+                "Invalid path for xdg_data_home",
+            ),
+            ({**base_session, "user_id": "0"}, "not permitted"),
+            ({**base_session, "group_id": "9999"}, "not a valid group"),
+            ({**base_session, "wayland_display": "../wayland-0"}, "Invalid wayland_display"),
+            ({**base_session, "wayland_display": "/tmp/wayland-0"}, "Invalid wayland_display"),
+            ({**base_session, "wayland_display": "wayland-0\nfoo"}, "forbidden control characters"),
+        ]
+        for payload, expected_msg in bad_cases:
+            with pytest.raises(FakeDBusException) as exc_info:
+                validate_session(None, payload, fake_uid, fake_uid)
+            assert exc_info.value.dbus_name == "id.waydro.ContainerManager.InvalidArgs"
+            assert expected_msg in exc_info.value.dbus_message, (
+                f"Expected {expected_msg!r} in {exc_info.value.dbus_message!r} for {payload!r}"
+            )
+    finally:
+        wl_sock.close()
+        pa_sock.close()
