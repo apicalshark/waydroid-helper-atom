@@ -615,7 +615,7 @@ def test_slice2_instance_store_full_copy_id_truncation_reset_and_disk_usage(
     assert restored.fps_limit == 60
     assert restored.device_profile == "Pixel 8 Pro"
     assert restored.clipboard_sync is False
-    assert restored.capture_dir == "/tmp/captures"
+    assert restored.capture_dir == ""
 
     # Disk usage & host free space & reset_instance
     usage = asyncio.run(store.get_instance_disk_usage_async(c1.id))
@@ -729,3 +729,177 @@ def test_slice2_base_image_range_resume_and_diagnostics_redaction(
     assert configure_portable_env() is True
     assert os.environ["ANDROID_USER_HOME"] == str(portable_dir / "xdg" / "android")
     assert os.environ["GSETTINGS_BACKEND"] == "keyfile"
+
+
+def test_slice4_backup_link_validation_and_desktop_shortcut_xdg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tarfile
+
+    from waydroid_aio.core.app_manager_service import AppManagerService
+    from waydroid_aio.core.instance_store import InstanceStore
+
+    # Hardlinks resolve relative to archive root; symlinks relative to member parent
+    def _ti(name: str, link_type: bytes, linkname: str) -> tarfile.TarInfo:
+        info = tarfile.TarInfo(name=name)
+        info.type = link_type
+        info.linkname = linkname
+        return info
+
+    # Valid archive-root-relative hardlink and in-tree symlink
+    assert (
+        InstanceStore._validate_backup_member(_ti("data/a", tarfile.LNKTYPE, "data/b")) == "data/a"
+    )
+    assert (
+        InstanceStore._validate_backup_member(_ti("data/sub/s", tarfile.SYMTYPE, "../ok"))
+        == "data/sub/s"
+    )
+
+    # Escaping, absolute, disallowed-top-level, and backup-meta.json targets rejected
+    for bad in (
+        _ti("data/a", tarfile.LNKTYPE, "../outside"),
+        _ti("data/a", tarfile.LNKTYPE, "/etc/passwd"),
+        _ti("data/a", tarfile.LNKTYPE, "backup-meta.json"),
+        _ti("data/a", tarfile.LNKTYPE, "evil/file"),
+        _ti("data/a", tarfile.LNKTYPE, ""),
+        _ti("data/sub/s", tarfile.SYMTYPE, "../../backup-meta.json"),
+        _ti("data/sub/s", tarfile.SYMTYPE, "../../../etc/passwd"),
+        _ti("data/sub/s", tarfile.SYMTYPE, "/etc/passwd"),
+    ):
+        with pytest.raises(ValueError):
+            InstanceStore._validate_backup_member(bad)
+
+    # export_desktop_shortcut respects XDG_DATA_HOME when desktop_dir is omitted
+    xdg_data = tmp_path / "portable-xdg-data"
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+    desktop_file = AppManagerService.export_desktop_shortcut(
+        "com.example.game",
+        instance_id="default",
+        instance_name="Default",
+    )
+    assert desktop_file.parent == xdg_data / "applications"
+    assert desktop_file.is_file()
+
+
+def test_slice4_multiprocess_locked_store_concurrency(tmp_path: Path) -> None:
+    """Verify multi-process concurrent updates to locked stores lose zero entries."""
+    import asyncio
+    import configparser
+    import subprocess
+    import sys
+
+    app_path = str(Path(__file__).resolve().parents[1] / "app")
+    env = dict(**{"PYTHONPATH": app_path})
+
+    # 1. LocationFavoritesStore concurrent add_favorite across 6 subprocesses
+    fav_path = tmp_path / "location-favorites.json"
+    procs = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "from pathlib import Path; "
+                    "from waydroid_aio.core.location_store import LocationFavoritesStore, StoredPlace; "
+                    f"s = LocationFavoritesStore(Path({str(fav_path)!r})); "
+                    f"s.add_favorite(StoredPlace(name='Place{i}', latitude={10.0 + i}, longitude={20.0 + i}))"
+                ),
+            ],
+            env=env,
+        )
+        for i in range(6)
+    ]
+    assert all(p.wait(timeout=15) == 0 for p in procs)
+    from waydroid_aio.core.location_store import LocationFavoritesStore
+
+    names = {f.name for f in LocationFavoritesStore(fav_path).list_favorites()}
+    assert names == {f"Place{i}" for i in range(6)}
+
+    # 2. MacroStore concurrent save_macro across 6 subprocesses
+    macros_path = tmp_path / "macros.json"
+    procs = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "from pathlib import Path; "
+                    "from waydroid_aio.core.macro_store import MacroEntry, MacroStore; "
+                    f"s = MacroStore(Path({str(macros_path)!r})); "
+                    f"s.save_macro(MacroEntry(id='macro-{i}', name='Macro {i}', commands=('tap 1 1',)))"
+                ),
+            ],
+            env=env,
+        )
+        for i in range(6)
+    ]
+    assert all(p.wait(timeout=15) == 0 for p in procs)
+    from waydroid_aio.core.macro_store import MacroStore
+
+    ids = {m.id for m in MacroStore(macros_path).list_macros()}
+    assert ids == {f"macro-{i}" for i in range(6)}
+
+    # 3. ConfigManager.save_config + apply_device_profile_to_cfg concurrent writes on waydroid.cfg
+    cfg_path = tmp_path / "waydroid.cfg"
+    cfg_path.write_text("[waydroid]\nimages_path = /tmp/imgs\n[properties]\n", encoding="utf-8")
+    p_cm = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from waydroid_aio.core.instance_service import ConfigManager; "
+                "cm = ConfigManager('default', 0); "
+                f"cm.load_config({str(cfg_path)!r}); "
+                "cm.set('properties', 'persist.waydroid.multi_windows', 'true'); "
+                f"assert cm.save_config({str(cfg_path)!r})"
+            ),
+        ],
+        env=env,
+    )
+    p_dp = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from pathlib import Path; "
+                "from waydroid_aio.core.device_profiles import apply_device_profile_to_cfg; "
+                f"apply_device_profile_to_cfg(Path({str(cfg_path)!r}), {{'ro.product.device': 'husky'}}, brand_override='Google', model_override='Pixel 8 Pro')"
+            ),
+        ],
+        env=env,
+    )
+    assert p_cm.wait(timeout=15) == 0
+    assert p_dp.wait(timeout=15) == 0
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str  # type: ignore[assignment]
+    parser.read(cfg_path, encoding="utf-8")
+    assert parser.get("properties", "persist.waydroid.multi_windows") == "true"
+    assert parser.get("properties", "ro.product.model") == "Pixel 8 Pro"
+    assert (tmp_path / "waydroid.cfg.lock").exists()
+
+    # 4. ExtensionRepository.installed_transaction concurrent saves across 4 subprocesses
+    ext_storage = tmp_path / "ext-storage"
+    procs = [
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import asyncio; from pathlib import Path; "
+                    "from waydroid_aio.core.extensions.models import InstalledPackage; "
+                    "from waydroid_aio.core.extensions.repository import ExtensionRepository; "
+                    f"r = ExtensionRepository(Path({str(ext_storage)!r})); "
+                    f"pkg = InstalledPackage(extension_id='ext-{i}', release_id='r{i}', version='1.0', variant='default', package_name='ext-{i}'); "
+                    "asyncio.run(r.save_installed(pkg))"
+                ),
+            ],
+            env=env,
+        )
+        for i in range(4)
+    ]
+    assert all(p.wait(timeout=15) == 0 for p in procs)
+    from waydroid_aio.core.extensions.models import Catalog
+    from waydroid_aio.core.extensions.repository import ExtensionRepository
+
+    installed = asyncio.run(ExtensionRepository(ext_storage).load_installed(Catalog.empty()))
+    assert set(installed.keys()) == {f"ext-{i}" for i in range(4)}

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import re
 import tempfile
 import urllib.error
 import urllib.request
@@ -19,7 +21,7 @@ try:
 except ImportError:  # pragma: no cover - stdlib fallback when httpx is absent
     httpx = None  # type: ignore[assignment]
 
-from ..atomic_fs import atomic_write_json, backup_corrupt_file
+from ..atomic_fs import atomic_write_json, backup_corrupt_file, file_lock, fsync_dir
 from ..http_transport import create_https_async_client, open_https_url, validate_https_url
 from ..instance_store import resolve_aio_home
 from ..log import logger
@@ -28,6 +30,7 @@ from .models import Catalog, HooksSpec, InstalledPackage, Release, validate_safe
 DEFAULT_REMOTE_BASE = "https://raw.githubusercontent.com/waydroid-helper/extension-catalog/main/"
 HOOKS_FILENAME = "hooks.yaml"
 NO_CACHE_HEADERS = {"Cache-Control": "no-cache", "Pragma": "no-cache"}
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _parse_yaml(contents: str) -> Any:
@@ -39,13 +42,18 @@ def _parse_yaml(contents: str) -> Any:
 
 
 def _urllib_get_text(url: str, timeout: float) -> tuple[int, str]:
+    status, body = _urllib_get_bytes(url, timeout)
+    return status, body.decode("utf-8", errors="replace")
+
+
+def _urllib_get_bytes(url: str, timeout: float) -> tuple[int, bytes]:
     validate_https_url(url)
     req = urllib.request.Request(url, headers=NO_CACHE_HEADERS)
     try:
         with open_https_url(req, timeout=timeout) as resp:
-            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+            return int(resp.status), resp.read()
     except urllib.error.HTTPError as exc:
-        return int(exc.code), exc.read().decode("utf-8", errors="replace")
+        return int(exc.code), exc.read()
 
 
 class ExtensionRepository:
@@ -153,30 +161,58 @@ class ExtensionRepository:
     async def fetch_release_hooks(self, release: Release, timeout: float = 30.0) -> HooksSpec:
         url = self.resolve_remote_url(f"{release.path}/{HOOKS_FILENAME}")
         parsed = urlparse(url)
+        expected_hash = release.file_hashes.get(HOOKS_FILENAME)
         if parsed.scheme == "file":
             local_file = self.resolve_local_catalog_file(url)
             try:
-                contents = await asyncio.to_thread(local_file.read_text, encoding="utf-8")
+                raw_bytes = await asyncio.to_thread(local_file.read_bytes)
             except FileNotFoundError:
-                if HOOKS_FILENAME in release.files:
+                if HOOKS_FILENAME in release.files or expected_hash:
                     raise
                 return HooksSpec()
+            if expected_hash is not None:
+                expected_clean = expected_hash.strip().lower()
+                if not _SHA256_RE.fullmatch(expected_clean):
+                    raise ValueError(
+                        f"Invalid SHA-256 digest for {HOOKS_FILENAME} in release {release.id}: {expected_hash!r}"
+                    )
+                actual = hashlib.sha256(raw_bytes).hexdigest().lower()
+                if actual != expected_clean:
+                    raise ValueError(
+                        f"SHA-256 mismatch for {url}: expected {expected_clean}, got {actual}"
+                    )
+            contents = raw_bytes.decode("utf-8", errors="replace")
         elif parsed.scheme != "https":
             raise ValueError(f"Refusing non-HTTPS hooks URL: {url!r}")
-        elif httpx is not None:
-            async with create_https_async_client(timeout=timeout) as client:
-                response = await client.get(url, headers=NO_CACHE_HEADERS)
-                if response.status_code == 404 and HOOKS_FILENAME not in release.files:
-                    return HooksSpec()
-                response.raise_for_status()
-                contents = response.text
         else:
-            status, body = await asyncio.to_thread(_urllib_get_text, url, timeout)
-            if status == 404 and HOOKS_FILENAME not in release.files:
-                return HooksSpec()
-            if status >= 400:
-                raise RuntimeError(f"HTTP {status} fetching {url}")
-            contents = body
+            if httpx is not None:
+                async with create_https_async_client(timeout=timeout) as client:
+                    response = await client.get(url, headers=NO_CACHE_HEADERS)
+                    if (
+                        response.status_code == 404
+                        and HOOKS_FILENAME not in release.files
+                        and not expected_hash
+                    ):
+                        return HooksSpec()
+                    response.raise_for_status()
+                    raw_bytes = response.content
+            else:
+                status, raw_bytes = await asyncio.to_thread(_urllib_get_bytes, url, timeout)
+                if status == 404 and HOOKS_FILENAME not in release.files and not expected_hash:
+                    return HooksSpec()
+                if status >= 400:
+                    raise RuntimeError(f"HTTP {status} fetching {url}")
+            if not expected_hash or not _SHA256_RE.fullmatch(expected_hash.strip().lower()):
+                raise ValueError(
+                    f"Remote {HOOKS_FILENAME} for release {release.id} requires a valid SHA-256 digest in file_hashes"
+                )
+            expected_clean = expected_hash.strip().lower()
+            actual = hashlib.sha256(raw_bytes).hexdigest().lower()
+            if actual != expected_clean:
+                raise ValueError(
+                    f"SHA-256 mismatch for {url}: expected {expected_clean}, got {actual}"
+                )
+            contents = raw_bytes.decode("utf-8", errors="replace")
 
         hooks = _parse_yaml(contents)
         if hooks is not None and not isinstance(hooks, dict):
@@ -258,54 +294,64 @@ class ExtensionRepository:
     ) -> Iterator[Callable[[], None]]:
         """Keep previous records until both the bridge transaction and local write succeed."""
         self.storage_dir.mkdir(parents=True, exist_ok=True)
-        self.local_v2_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=self.storage_dir, prefix=".ext-records-") as tmp:
-            staging = Path(tmp)
-            old_dirs: dict[Path, Path] = {}
-            records = [*removed, new] if new else removed
-            for record in records:
-                paths = [
-                    self._jailed_record_dir(self.local_v2_dir, record.extension_id, "extension_id")
-                ]
-                if record.legacy_dir_name:
-                    paths.append(
+        with file_lock(self.storage_dir / ".installed.lock"):
+            self.local_v2_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=self.storage_dir, prefix=".ext-records-") as tmp:
+                staging = Path(tmp)
+                old_dirs: dict[Path, Path] = {}
+                records = [*removed, new] if new else removed
+                for record in records:
+                    paths = [
                         self._jailed_record_dir(
-                            self.legacy_local_dir, record.legacy_dir_name, "legacy_dir_name"
+                            self.local_v2_dir, record.extension_id, "extension_id"
                         )
+                    ]
+                    if record.legacy_dir_name:
+                        paths.append(
+                            self._jailed_record_dir(
+                                self.legacy_local_dir, record.legacy_dir_name, "legacy_dir_name"
+                            )
+                        )
+                    for path in paths:
+                        if path.is_dir() and path not in old_dirs:
+                            old_dirs[path] = staging / str(len(old_dirs))
+
+                pending = staging / "new"
+                if new:
+                    pending.mkdir()
+                    atomic_write_json(pending / "record.json", new.to_dict())
+                    dest_new = self._jailed_record_dir(
+                        self.local_v2_dir, new.extension_id, "extension_id"
                     )
-                for path in paths:
-                    if path.is_dir() and path not in old_dirs:
-                        old_dirs[path] = staging / str(len(old_dirs))
+                else:
+                    dest_new = None
 
-            pending = staging / "new"
-            if new:
-                pending.mkdir()
-                atomic_write_json(pending / "record.json", new.to_dict())
-                dest_new = self._jailed_record_dir(
-                    self.local_v2_dir, new.extension_id, "extension_id"
-                )
-            else:
-                dest_new = None
+                published: Path | None = None
 
-            published: Path | None = None
+                def _fsync_record_dirs() -> None:
+                    fsync_dir(self.local_v2_dir)
+                    if self.legacy_local_dir.is_dir():
+                        fsync_dir(self.legacy_local_dir)
 
-            def commit() -> None:
-                nonlocal published
-                for old, backup in old_dirs.items():
-                    old.rename(backup)
-                if new and dest_new is not None:
-                    pending.rename(dest_new)
-                    published = dest_new
+                def commit() -> None:
+                    nonlocal published
+                    for old, backup in old_dirs.items():
+                        old.rename(backup)
+                    if new and dest_new is not None:
+                        pending.rename(dest_new)
+                        published = dest_new
+                    _fsync_record_dirs()
 
-            try:
-                yield commit
-            except BaseException:
-                if published is not None:
-                    published.rename(pending)
-                for old, backup in reversed(old_dirs.items()):
-                    if backup.exists():
-                        backup.rename(old)
-                raise
+                try:
+                    yield commit
+                except BaseException:
+                    if published is not None:
+                        published.rename(pending)
+                    for old, backup in reversed(old_dirs.items()):
+                        if backup.exists():
+                            backup.rename(old)
+                    _fsync_record_dirs()
+                    raise
 
     async def save_installed(self, record: InstalledPackage) -> None:
         with self.installed_transaction(record, []) as commit:

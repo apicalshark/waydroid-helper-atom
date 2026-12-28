@@ -562,7 +562,8 @@ cp -a --remove-destination "$WAYDROID_STAGE/." "$APPDIR/bin/"
 # invocations from AppRun / waydroid-aio-bridge also execute valid Python.
 sed -i '1s|^#!.*python.*|#!/usr/bin/env python3|' "$APPDIR/bin/waydroid.py"
 chmod +x "$APPDIR/bin/waydroid.py"
-ln -snf waydroid.py "$APPDIR/bin/waydroid"
+rm -f "$APPDIR/bin/waydroid"
+install -Dm755 "$APPDIR/bin/waydroid.py" "$APPDIR/bin/waydroid"
 
 install -Dm755 "$RUNTIME_DIR/waydroid-aio-bridge" "$APPDIR/bin/waydroid-aio-bridge"
 install -Dm755 "$RUNTIME_DIR/waydroid-aio-xapk"   "$APPDIR/bin/waydroid-aio-xapk"
@@ -598,6 +599,75 @@ if ! grep -Fxq 'unset APPIMAGE_EXTRACT_AND_RUN' "$env_tmp"; then
 fi
 install -Dm644 "$env_tmp" "$APPDIR/.env"
 rm -f "$env_tmp"
+
+# Generate and self-verify deterministic SHA-256 manifest for root-staged Host Bridge execution.
+printf '%s\n' "==> Generating deterministic runtime manifest (share/waydroid-aio/runtime-manifest.sha256)..."
+manifest_rel="share/waydroid-aio/runtime-manifest.sha256"
+manifest_path="$APPDIR/$manifest_rel"
+mkdir -p "${manifest_path%/*}"
+rm -f "$manifest_path"
+manifest_list="$WORK_DIR/runtime-manifest.files"
+: > "$manifest_list"
+appdir_real=$(realpath -- "$APPDIR")
+(
+	cd "$appdir_real"
+	for tree in bin lib lib64 shared; do
+		if [ -d "$tree" ] && [ ! -L "$tree" ]; then
+			find "$tree" \
+				-path 'bin/fakeroot-tools' -prune -o \
+				\( -type f -o -type l \) -print | while IFS= read -r cand; do
+				[ -n "$cand" ] || continue
+				if [ -L "$cand" ]; then
+					[ "$cand" != "bin/waydroid-aio-bridge" ] || continue
+					target_real=$(realpath -- "$cand" 2>/dev/null || :)
+					case "$target_real" in
+						"${appdir_real}/"*)
+							if [ -f "$target_real" ] && [ ! -L "$target_real" ]; then
+								printf '%s\n' "$cand"
+							fi
+							;;
+					esac
+				elif [ -f "$cand" ]; then
+					printf '%s\n' "$cand"
+				fi
+			done
+		fi
+	done
+	for single in \
+		sharun \
+		.env \
+		share/dbus-1/system.d/id.waydro.Container.conf \
+		share/polkit-1/actions/io.github.waydroid_aio.Desktop.bridge.policy
+	do
+		if [ -f "$single" ] && [ ! -L "$single" ]; then
+			printf '%s\n' "$single"
+		fi
+	done
+) | LC_ALL=C sort -u > "$manifest_list"
+
+if [ ! -s "$manifest_list" ]; then
+	printf '%s\n' "ERROR: runtime manifest file list is empty" >&2
+	rm -f "$manifest_list"
+	exit 1
+fi
+(
+	cd "$APPDIR"
+	while IFS= read -r rel_file; do
+		[ -n "$rel_file" ] || continue
+		sha256sum -- "$rel_file"
+	done < "$manifest_list"
+) > "$manifest_path"
+rm -f "$manifest_list"
+chmod 0644 "$manifest_path"
+
+if [ ! -s "$manifest_path" ] || ! grep -Fq '  bin/waydroid-aio-bridge' "$manifest_path"; then
+	printf '%s\n' "ERROR: runtime manifest is missing or incomplete: $manifest_path" >&2
+	exit 1
+fi
+if ! (cd "$APPDIR" && sha256sum -c "$manifest_rel" >/dev/null); then
+	printf '%s\n' "ERROR: runtime manifest self-verification failed: $manifest_path" >&2
+	exit 1
+fi
 
 # ---------------------------------------------------------------------------
 # 4. Build uruntime AppImage with APPIMAGE_EXTRACT_AND_RUN=1

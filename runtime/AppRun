@@ -198,6 +198,46 @@ _elevate_bridge() {
     fi
 }
 
+_is_verified_root_file() {
+    _path="$1"
+    _need_exec="${2:-0}"
+    [ -f "$_path" ] && [ ! -L "$_path" ] || return 1
+    _uid=$(stat -c '%u' -- "$_path" 2>/dev/null || printf '')
+    [ "$_uid" = "0" ] || return 1
+    _mode=$(stat -c '%a' -- "$_path" 2>/dev/null || printf '777')
+    case "$_mode" in
+        *[2367]?|*[2367]) return 1 ;;
+    esac
+    if [ "$_need_exec" = "1" ] && [ ! -x "$_path" ]; then
+        return 1
+    fi
+    return 0
+}
+
+# Resolve the Host Bridge binary matching BridgeClient.resolve_bridge_bin:
+# select /usr/local/libexec/waydroid-aio-bridge only when the bridge, Polkit policy,
+# and root-pinned manifest are verified root-owned regular files and the installed
+# bridge SHA-256 equals $APPDIR/bin/waydroid-aio-bridge.
+resolve_bridge_bin() {
+    _polkit_bridge="/usr/local/libexec/waydroid-aio-bridge"
+    _polkit_policy="/usr/share/polkit-1/actions/io.github.waydroid_aio.Desktop.bridge.policy"
+    _polkit_manifest="/usr/local/libexec/waydroid-aio-runtime.sha256"
+    _bundled_bridge="$APPDIR/bin/waydroid-aio-bridge"
+
+    if _is_verified_root_file "$_polkit_bridge" 1 \
+        && _is_verified_root_file "$_polkit_policy" 0 \
+        && _is_verified_root_file "$_polkit_manifest" 0 \
+        && [ -f "$_bundled_bridge" ] && [ ! -L "$_bundled_bridge" ]; then
+        _polkit_hash=$(sha256sum -- "$_polkit_bridge" 2>/dev/null | awk '{print $1}')
+        _bundled_hash=$(sha256sum -- "$_bundled_bridge" 2>/dev/null | awk '{print $1}')
+        if [ -n "$_polkit_hash" ] && [ "$_polkit_hash" = "$_bundled_hash" ]; then
+            printf '%s\n' "$_polkit_bridge"
+            return 0
+        fi
+    fi
+    printf '%s\n' "$_bundled_bridge"
+}
+
 # Isolate XDG directories and GSettings keyfile backend when running in portable mode.
 configure_portable_xdg() {
     aio_home="$1"
@@ -346,7 +386,8 @@ elif [ ! -f "$WAYDROID_AIO_RUNTIME_DIR/container.appdir" ] \
 fi
 
 if [ "$needs_bridge" = "1" ]; then
-    _elevate_bridge "$APPDIR/bin/waydroid-aio-bridge" ensure-instance \
+    BRIDGE_BIN=$(resolve_bridge_bin)
+    _elevate_bridge "$BRIDGE_BIN" ensure-instance \
         --appdir "$APPDIR" \
         --aio-home "$AIO_HOME" \
         --instance "$INSTANCE_ID" \

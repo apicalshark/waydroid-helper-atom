@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 import sys
@@ -106,11 +107,14 @@ class AppManagerService:
         """Create a standard XDG `.desktop` launcher for an Android app in this instance."""
         pkg = validate_package_name(package)
         safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", instance_id.strip() or "default")
-        target_dir = (
-            desktop_dir
-            if desktop_dir is not None
-            else Path.home() / ".local" / "share" / "applications"
-        )
+        if desktop_dir is not None:
+            target_dir = desktop_dir
+        else:
+            xdg_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
+            if xdg_data_home:
+                target_dir = Path(xdg_data_home) / "applications"
+            else:
+                target_dir = Path.home() / ".local" / "share" / "applications"
         target_dir.mkdir(parents=True, exist_ok=True)
         launcher_bin = bundled_tool_path("waydroid-aio")
         if launcher_bin:

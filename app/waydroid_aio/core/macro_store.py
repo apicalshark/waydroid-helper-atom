@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .atomic_fs import atomic_write_json, backup_corrupt_file
+from .atomic_fs import atomic_write_json, backup_corrupt_file, locked_update
 
 _SAFE_MACRO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -117,18 +117,20 @@ class MacroStore:
     def save_macro(self, entry: MacroEntry) -> MacroEntry:
         if not _SAFE_MACRO_ID_RE.fullmatch(entry.id):
             raise ValueError(f"Invalid macro id: {entry.id!r}")
-        macros = [m for m in self.list_macros() if m.id != entry.id]
-        macros.append(entry)
-        self._write(macros)
-        return entry
+        with locked_update(self.macros_path):
+            macros = [m for m in self.list_macros() if m.id != entry.id]
+            macros.append(entry)
+            self._write(macros)
+            return entry
 
     def delete_macro(self, macro_id: str) -> bool:
-        existing = self.list_macros()
-        kept = [m for m in existing if m.id != macro_id]
-        if len(kept) == len(existing):
-            return False
-        self._write(kept)
-        return True
+        with locked_update(self.macros_path):
+            existing = self.list_macros()
+            kept = [m for m in existing if m.id != macro_id]
+            if len(kept) == len(existing):
+                return False
+            self._write(kept)
+            return True
 
     def _write(self, macros: list[MacroEntry]) -> None:
         atomic_write_json(self.macros_path, {"macros": [m.to_dict() for m in macros]})

@@ -152,3 +152,34 @@ def test_perf_hud_graphics_label_reflects_live_offload_and_present_mode(monkeypa
     monkeypatch.setenv("GSK_RENDERER", "gl")
     label_fifo = format_graphics_label(gpu_driver, viewport=fake_viewport)
     assert label_fifo == "AMD RADV (renderD128) · OpenGL · VSync · Composited"
+
+
+def test_configure_portable_env_overwrites_preset_host_xdg_vars(tmp_path, monkeypatch):
+    import os
+
+    from waydroid_aio.entrypoint import configure_portable_env
+
+    host_cfg = tmp_path / "host-config"
+    host_cache = tmp_path / "host-cache"
+    host_state = tmp_path / "host-state"
+    host_data = tmp_path / "host-data"
+    host_android = tmp_path / "host-android"
+    portable_home = tmp_path / "portable-aio"
+
+    monkeypatch.setenv("WAYDROID_AIO_HOME", str(portable_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(host_cfg))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(host_cache))
+    monkeypatch.setenv("XDG_STATE_HOME", str(host_state))
+    monkeypatch.setenv("XDG_DATA_HOME", str(host_data))
+    monkeypatch.setenv("ANDROID_USER_HOME", str(host_android))
+    monkeypatch.setenv("GSETTINGS_BACKEND", "dconf")
+
+    assert configure_portable_env() is True
+    assert os.environ["XDG_CONFIG_HOME"] == str(portable_home / "xdg" / "config")
+    assert os.environ["XDG_CACHE_HOME"] == str(portable_home / "xdg" / "cache")
+    assert os.environ["XDG_STATE_HOME"] == str(portable_home / "xdg" / "state")
+    assert os.environ["XDG_DATA_HOME"] == str(portable_home / "xdg" / "data")
+    assert os.environ["ANDROID_USER_HOME"] == str(portable_home / "xdg" / "android")
+    assert os.environ["GSETTINGS_BACKEND"] == "keyfile"
+    assert (portable_home / "xdg" / "config" / "glib-2.0" / "settings").is_dir()
+    assert not (host_cfg / "glib-2.0" / "settings").exists()

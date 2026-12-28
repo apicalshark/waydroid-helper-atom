@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import tarfile
 import tempfile
@@ -83,6 +84,24 @@ ALLOWED_TX_ACTIONS: frozenset[str] = frozenset(
 )
 
 _SYSCALL_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
+SAFE_SECCOMP_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "add_key",
+        "keyctl",
+        "request_key",
+        "personality",
+        "userfaultfd",
+        "sched_setattr",
+        "sched_getattr",
+        "ioprio_set",
+        "statx",
+        "clone3",
+        "close_range",
+        "landlock_create_ruleset",
+        "landlock_add_rule",
+        "landlock_restrict_self",
+    }
+)
 _PACKAGE_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 EventCallback = Callable[..., Any]
 
@@ -132,6 +151,8 @@ def _probe_bwrap_live(binary: str) -> tuple[bool, str]:
         return True, ""
     cmd = [
         binary,
+        "--unshare-user",
+        "--unshare-cgroup-try",
         "--unshare-net",
         "--unshare-pid",
         "--unshare-ipc",
@@ -480,6 +501,11 @@ def validate_tx_plan_paths(
                 ):
                     raise ValueError(
                         f"Step {idx} (update_seccomp): invalid syscall list in {field_name!r}"
+                    )
+                disallowed = [n for n in names if n not in SAFE_SECCOMP_ALLOWLIST]
+                if disallowed:
+                    raise ValueError(
+                        f"Step {idx} (update_seccomp): disallowed syscall(s) in {field_name!r}: {disallowed!r}"
                     )
 
         elif action in ("rm_apk", "clear_apk_data"):
@@ -966,11 +992,23 @@ class ExtensionManager:
             "    prepare\n"
             "fi\n"
             "package\n"
-            'tar -cpf "$archive" -C "$pkgdir" .\n'
         )
 
         sandbox_home = startdir / ".sandbox-home"
         sandbox_home.mkdir(parents=True, exist_ok=True)
+        sandbox_etc = startdir / ".sandbox-etc"
+        sandbox_etc.mkdir(parents=True, exist_ok=True)
+        uid = os.getuid()
+        gid = os.getgid()
+        passwd_lines = ["root:x:0:0:root:/root:/bin/sh"]
+        if uid != 0:
+            passwd_lines.append(f"builder:x:{uid}:{gid}:builder:{sandbox_home}:/bin/sh")
+        (sandbox_etc / "passwd").write_text("\n".join(passwd_lines) + "\n", encoding="utf-8")
+        group_lines = ["root:x:0:"]
+        if gid != 0:
+            group_lines.append(f"builder:x:{gid}:")
+        (sandbox_etc / "group").write_text("\n".join(group_lines) + "\n", encoding="utf-8")
+
         base_env = bundled_environment(
             {
                 "CARCH": self.arch,
@@ -1010,6 +1048,8 @@ class ExtensionManager:
         def _wrap_bwrap(cmd: list[str]) -> list[str]:
             bwrap_cmd = [
                 bwrap_bin,
+                "--unshare-user",
+                "--unshare-cgroup-try",
                 "--unshare-net",
                 "--unshare-pid",
                 "--unshare-ipc",
@@ -1024,10 +1064,25 @@ class ExtensionManager:
                 "/dev",
                 "--tmpfs",
                 "/tmp",
+                "--tmpfs",
+                "/etc",
             ]
-            for ro_dir in ("/usr", "/bin", "/lib", "/lib64", "/etc"):
+            for ro_dir in ("/usr", "/bin", "/lib", "/lib64"):
                 if Path(ro_dir).exists():
                     bwrap_cmd.extend(["--ro-bind", ro_dir, ro_dir])
+            bwrap_cmd.extend(
+                [
+                    "--ro-bind",
+                    str(sandbox_etc / "passwd"),
+                    "/etc/passwd",
+                    "--ro-bind",
+                    str(sandbox_etc / "group"),
+                    "/etc/group",
+                ]
+            )
+            for etc_entry in ("/etc/ld.so.cache", "/etc/alternatives"):
+                if Path(etc_entry).exists():
+                    bwrap_cmd.extend(["--ro-bind", etc_entry, etc_entry])
             for app_mount in _verified_appdir_ro_mounts():
                 bwrap_cmd.extend(["--ro-bind", str(app_mount), str(app_mount)])
             bwrap_cmd.extend(["--bind", str(startdir), str(startdir)])
@@ -1094,55 +1149,152 @@ class ExtensionManager:
 
         if last_rc != 0:
             raise RuntimeError(_("Package build failed with exit code {0}").format(last_rc))
-        if not archive_path.is_file() or archive_path.is_symlink():
-            raise FileNotFoundError(f"Built package archive missing: {archive_path}")
 
-        def _write_manifest() -> list[str]:
-            # Validate pkgdir against symlinks and escaping symlink targets before accepting output.
+        def _pack_and_write_manifest() -> list[str]:
+            # Validate and pack pkgdir in trusted host Python in a single pass.
             if pkgdir.is_symlink() or not pkgdir.is_dir():
                 raise ValueError(f"Invalid pkgdir after build: {pkgdir}")
             pkg_resolved = pkgdir.resolve()
             files: list[str] = []
-            for root_dir, _dirnames, filenames in os.walk(pkgdir, followlinks=False):
-                root_path = Path(root_dir)
-                for fname in filenames:
-                    entry_path = root_path / fname
-                    if entry_path.is_symlink():
-                        link_target = os.readlink(entry_path)
-                        resolved_target = (
-                            (entry_path.parent / link_target).resolve()
-                            if not os.path.isabs(link_target)
-                            else Path(link_target).resolve()
-                        )
-                        if os.path.isabs(link_target) or not resolved_target.is_relative_to(
-                            pkg_resolved
+            symlink_paths: set[Path] = set()
+            all_member_paths: list[Path] = []
+            tmp_archive = startdir / f".{archive_name}.{uuid.uuid4().hex}.tmp"
+
+            def _validate_pkg_symlink(entry_path: Path, link_target: str) -> None:
+                if not link_target or "\x00" in link_target:
+                    raise ValueError(f"Invalid symlink target in pkgdir: {entry_path}")
+                if os.path.isabs(link_target) or PurePosixPath(link_target).is_absolute():
+                    raise ValueError(
+                        f"Symlink in pkgdir escapes package root: {entry_path} -> {link_target}"
+                    )
+                resolved_target = Path(os.path.normpath(entry_path.parent / link_target))
+                if resolved_target != pkg_resolved and not resolved_target.is_relative_to(
+                    pkg_resolved
+                ):
+                    raise ValueError(
+                        f"Symlink in pkgdir escapes package root: {entry_path} -> {link_target}"
+                    )
+
+            try:
+                with tmp_archive.open("wb") as raw_fh:
+                    with tarfile.open(fileobj=raw_fh, mode="w") as tf:
+                        for root_dir, dirnames, filenames in os.walk(
+                            pkg_resolved, followlinks=False
                         ):
-                            raise ValueError(
-                                f"Symlink in pkgdir escapes package root: {entry_path} -> {link_target}"
-                            )
-                    rel = entry_path.relative_to(pkgdir).as_posix()
-                    files.append(rel)
-                for dname in _dirnames:
-                    candidate = root_path / dname
-                    if candidate.is_symlink():
-                        link_target = os.readlink(candidate)
-                        resolved_target = (
-                            (candidate.parent / link_target).resolve()
-                            if not os.path.isabs(link_target)
-                            else Path(link_target).resolve()
-                        )
-                        if os.path.isabs(link_target) or not resolved_target.is_relative_to(
-                            pkg_resolved
-                        ):
-                            raise ValueError(
-                                f"Directory symlink in pkgdir escapes package root: {candidate} -> {link_target}"
-                            )
-                        files.append(candidate.relative_to(pkgdir).as_posix())
+                            dirnames.sort()
+                            filenames.sort()
+                            root_path = Path(root_dir)
+
+                            for dname in dirnames:
+                                candidate = root_path / dname
+                                st = os.lstat(candidate)
+                                rel = candidate.relative_to(pkg_resolved).as_posix()
+                                all_member_paths.append(candidate)
+                                if stat.S_ISLNK(st.st_mode):
+                                    link_target = os.readlink(candidate)
+                                    _validate_pkg_symlink(candidate, link_target)
+                                    symlink_paths.add(candidate)
+                                    ti = tarfile.TarInfo(name=rel)
+                                    ti.type = tarfile.SYMTYPE
+                                    ti.linkname = link_target
+                                    ti.uid = 0
+                                    ti.gid = 0
+                                    ti.uname = "root"
+                                    ti.gname = "root"
+                                    ti.mode = stat.S_IMODE(st.st_mode)
+                                    ti.mtime = int(st.st_mtime)
+                                    tf.addfile(ti)
+                                    files.append(rel)
+                                elif stat.S_ISDIR(st.st_mode):
+                                    ti = tarfile.TarInfo(name=rel)
+                                    ti.type = tarfile.DIRTYPE
+                                    ti.uid = 0
+                                    ti.gid = 0
+                                    ti.uname = "root"
+                                    ti.gname = "root"
+                                    ti.mode = stat.S_IMODE(st.st_mode)
+                                    ti.mtime = int(st.st_mtime)
+                                    tf.addfile(ti)
+                                else:
+                                    raise ValueError(
+                                        f"Special file rejected in pkgdir: {candidate}"
+                                    )
+
+                            for fname in filenames:
+                                entry_path = root_path / fname
+                                st = os.lstat(entry_path)
+                                rel = entry_path.relative_to(pkg_resolved).as_posix()
+                                all_member_paths.append(entry_path)
+                                if stat.S_ISLNK(st.st_mode):
+                                    link_target = os.readlink(entry_path)
+                                    _validate_pkg_symlink(entry_path, link_target)
+                                    symlink_paths.add(entry_path)
+                                    ti = tarfile.TarInfo(name=rel)
+                                    ti.type = tarfile.SYMTYPE
+                                    ti.linkname = link_target
+                                    ti.uid = 0
+                                    ti.gid = 0
+                                    ti.uname = "root"
+                                    ti.gname = "root"
+                                    ti.mode = stat.S_IMODE(st.st_mode)
+                                    ti.mtime = int(st.st_mtime)
+                                    tf.addfile(ti)
+                                    files.append(rel)
+                                elif stat.S_ISREG(st.st_mode):
+                                    if st.st_nlink > 1:
+                                        raise ValueError(
+                                            f"Hardlinked file rejected in pkgdir: {entry_path}"
+                                        )
+                                    fd = os.open(entry_path, os.O_RDONLY | os.O_NOFOLLOW)
+                                    with os.fdopen(fd, "rb") as src_fh:
+                                        fst = os.fstat(src_fh.fileno())
+                                        if not stat.S_ISREG(fst.st_mode):
+                                            raise ValueError(
+                                                f"Non-regular file rejected in pkgdir: {entry_path}"
+                                            )
+                                        if fst.st_nlink > 1:
+                                            raise ValueError(
+                                                f"Hardlinked file rejected in pkgdir: {entry_path}"
+                                            )
+                                        ti = tarfile.TarInfo(name=rel)
+                                        ti.type = tarfile.REGTYPE
+                                        ti.size = fst.st_size
+                                        ti.uid = 0
+                                        ti.gid = 0
+                                        ti.uname = "root"
+                                        ti.gname = "root"
+                                        ti.mode = stat.S_IMODE(fst.st_mode)
+                                        ti.mtime = int(fst.st_mtime)
+                                        tf.addfile(ti, src_fh)
+                                    files.append(rel)
+                                else:
+                                    raise ValueError(
+                                        f"Special file rejected in pkgdir: {entry_path}"
+                                    )
+
+                    if symlink_paths:
+                        for member_path in all_member_paths:
+                            for parent in member_path.parents:
+                                if parent == pkg_resolved:
+                                    break
+                                if parent in symlink_paths:
+                                    raise ValueError(
+                                        f"Member traverses symlink in pkgdir: {member_path}"
+                                    )
+
+                    raw_fh.flush()
+                    os.fsync(raw_fh.fileno())
+
+                os.replace(tmp_archive, archive_path)
+            except BaseException:
+                tmp_archive.unlink(missing_ok=True)
+                raise
+
             files.sort()
             atomic_write_json(manifest_path, {"files": files})
             return files
 
-        installed_files = await asyncio.to_thread(_write_manifest)
+        installed_files = await asyncio.to_thread(_pack_and_write_manifest)
         return archive_path, installed_files
 
     async def _execute_plan_transactions(
@@ -1177,7 +1329,7 @@ class ExtensionManager:
             plan_payload,
             self.instance_dir,
             cache_dir=self.cache_dir,
-            inspect_archives=False,
+            inspect_archives=True,
         )
 
         with self.repository.installed_transaction(new, removed) as commit_records:

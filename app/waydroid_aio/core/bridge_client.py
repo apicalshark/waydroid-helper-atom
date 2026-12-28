@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -90,6 +91,7 @@ class BridgeClient:
     _POLKIT_POLICY_FILE = Path(
         "/usr/share/polkit-1/actions/io.github.waydroid_aio.Desktop.bridge.policy"
     )
+    _POLKIT_MANIFEST_FILE = Path("/usr/local/libexec/waydroid-aio-runtime.sha256")
 
     @classmethod
     def _is_verified_root_file(cls, path: Path, *, executable: bool = False) -> bool:
@@ -107,12 +109,39 @@ class BridgeClient:
             return False
         return True
 
+    @staticmethod
+    def _sha256_regular_file(path: Path) -> str | None:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(path), flags)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(fd)
+                return None
+            hasher = hashlib.sha256()
+            with os.fdopen(fd, "rb") as fh:
+                for chunk in iter(lambda: fh.read(65536), b""):
+                    hasher.update(chunk)
+            return hasher.hexdigest()
+        except OSError:
+            return None
+
     def resolve_bridge_bin(self) -> str:
-        if self._is_verified_root_file(
-            self._POLKIT_BRIDGE_BIN, executable=True
-        ) and self._is_verified_root_file(self._POLKIT_POLICY_FILE):
-            return str(self._POLKIT_BRIDGE_BIN)
         candidate = self.appdir / "bin" / "waydroid-aio-bridge"
+        if (
+            self._is_verified_root_file(self._POLKIT_BRIDGE_BIN, executable=True)
+            and self._is_verified_root_file(self._POLKIT_POLICY_FILE)
+            and self._is_verified_root_file(self._POLKIT_MANIFEST_FILE)
+            and candidate.is_file()
+            and not candidate.is_symlink()
+        ):
+            polkit_digest = self._sha256_regular_file(self._POLKIT_BRIDGE_BIN)
+            bundled_digest = self._sha256_regular_file(candidate)
+            if polkit_digest and bundled_digest and polkit_digest == bundled_digest:
+                return str(self._POLKIT_BRIDGE_BIN)
         if candidate.is_file():
             return str(candidate)
         return shutil.which("waydroid-aio-bridge") or "waydroid-aio-bridge"
