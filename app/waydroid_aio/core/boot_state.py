@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -36,7 +37,7 @@ _DEFAULT_PHASE_COPY: dict[BootPhase, tuple[str, str, bool]] = {
     BootPhase.IDLE: ("Preparing Android Instance", "Initializing emulator session…", True),
     BootPhase.STARTING_BRIDGE: (
         "Starting Host Bridge",
-        "Requesting container startup from the Host Bridge…",
+        "Requesting Android Instance startup from the Host Bridge…",
         True,
     ),
     BootPhase.WAITING_ANDROID: (
@@ -56,6 +57,87 @@ _DEFAULT_PHASE_COPY: dict[BootPhase, tuple[str, str, bool]] = {
         False,
     ),
 }
+
+
+def map_boot_error(exc: Exception, *, operation: str = "start") -> tuple[str, str, str]:
+    """Translate BridgeError, SubprocessError, or generic boot/stop exceptions into user-facing copy.
+
+    Returns `(title, description, error_detail)` without importing GTK/GLib.
+    """
+    default_titles = {
+        "start": "Could Not Start Android Instance",
+        "restart": "Could Not Restart Android Instance",
+        "stop": "Could Not Stop Android Instance",
+    }
+    title = default_titles.get(operation, default_titles["start"])
+
+    # Duck-type BridgeError to avoid circular imports while keeping core headless.
+    if type(exc).__name__ == "BridgeError" or (
+        hasattr(exc, "summary") and hasattr(exc, "details") and hasattr(exc, "cancelled")
+    ):
+        cancelled = bool(getattr(exc, "cancelled", False))
+        summary = str(getattr(exc, "summary", "") or str(exc)).strip()
+        details = str(getattr(exc, "details", "") or "").strip()
+        if cancelled:
+            return (
+                "Authorization Cancelled",
+                summary or "Administrator authorization was cancelled.",
+                details if details != summary else "",
+            )
+        return (
+            title,
+            summary or "The Host Bridge could not complete the requested operation.",
+            details if details != summary else "",
+        )
+
+    if isinstance(exc, subprocess.CalledProcessError):
+        raw_err = ""
+        if isinstance(exc.stderr, bytes):
+            raw_err = exc.stderr.decode("utf-8", errors="replace").strip()
+        elif isinstance(exc.stderr, str):
+            raw_err = exc.stderr.strip()
+        if not raw_err:
+            if isinstance(exc.output, bytes):
+                raw_err = exc.output.decode("utf-8", errors="replace").strip()
+            elif isinstance(exc.output, str):
+                raw_err = exc.output.strip()
+        detail = raw_err or f"Command exited with status {exc.returncode}."
+        return (
+            title,
+            f"A system helper command failed (exit code {exc.returncode}).",
+            detail,
+        )
+
+    if isinstance(exc, subprocess.SubprocessError):
+        detail = str(exc).strip()
+        return (
+            title,
+            "A background system helper command failed or timed out.",
+            detail,
+        )
+
+    if isinstance(exc, TimeoutError):
+        detail = str(exc).strip()
+        return (
+            "Android Instance Timed Out",
+            detail or "Timed out waiting for the Android Instance to respond.",
+            detail,
+        )
+
+    if isinstance(exc, ConnectionError):
+        detail = str(exc).strip()
+        return (
+            "Android Instance Disconnected",
+            detail or "Lost connection to the Android Instance display or input service.",
+            detail,
+        )
+
+    detail = str(exc).strip()
+    return (
+        title,
+        detail or "An unexpected error occurred while managing this Android Instance.",
+        detail,
+    )
 
 
 class BootStateMachine:
@@ -92,9 +174,16 @@ class BootStateMachine:
             cb(self._state)
         return self._state
 
-    def fail(self, description: str, *, error_detail: str = "") -> BootState:
+    def fail(
+        self,
+        description: str,
+        *,
+        title: str | None = None,
+        error_detail: str = "",
+    ) -> BootState:
         return self.transition(
             BootPhase.ERROR,
+            title=title,
             description=description,
             error_detail=error_detail,
             recovery_actions=(

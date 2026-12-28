@@ -163,3 +163,131 @@ def test_diagnostics_fast_checks_filter_and_async_logs(tmp_path: Path):
 
     logs = asyncio.run(collect_instance_logs_async(tmp_path, serial=None))
     assert set(logs.keys()) == {"app", "waydroid", "android"}
+
+
+def test_detect_binder_support_shared_across_diagnostics_wizard_and_manager():
+    from waydroid_aio.core.diagnostics_service import detect_binder_support
+
+    detected, detail = detect_binder_support()
+    assert isinstance(detected, bool)
+    assert isinstance(detail, str) and detail
+
+    root = Path(__file__).resolve().parent.parent
+    wizard_src = (root / "app/waydroid_aio/ui/manager/setup_wizard_dialog.py").read_text(
+        encoding="utf-8"
+    )
+    manager_src = (root / "app/waydroid_aio/ui/manager/instance_manager_window.py").read_text(
+        encoding="utf-8"
+    )
+    assert "detect_binder_support" in wizard_src
+    assert "detect_binder_support" in manager_src
+    assert "_refresh_binder_banner" in manager_src
+
+
+def test_extension_manager_cancel_emits_operation_cancelled_and_serializes_preflight(
+    tmp_path: Path,
+):
+    from waydroid_aio.core.extensions.manager import ExtensionManager
+    from waydroid_aio.core.extensions.models import (
+        Catalog,
+        Extension,
+        ExtensionCancelledError,
+        Release,
+    )
+
+    cfg = InstanceConfig(id="ext-test", name="ExtTest", slot=1)
+
+    class _FakeBridge:
+        appdir = tmp_path
+
+    class _FakeRepo:
+        def __init__(self) -> None:
+            self.fetch_started = asyncio.Event()
+            self.release_fetch = asyncio.Event()
+            self.fetch_calls = 0
+
+        async def fetch_remote_index(self) -> Catalog:
+            self.fetch_calls += 1
+            self.fetch_started.set()
+            await self.release_fetch.wait()
+            rel = Release(
+                id="r1",
+                version="1.0",
+                variant="default",
+                package_name="demo",
+                path="demo/1.0",
+                arch=("x86_64",),
+                android_versions=("11",),
+            )
+            ext = Extension(id="demo", name="Demo", category="tools", releases=(rel,))
+            return Catalog(
+                schema_version=2,
+                generated_at="2026-01-01T00:00:00Z",
+                categories=(),
+                extensions=(ext,),
+            )
+
+        async def fetch_release_hooks(self, _rel: Release):
+            return None
+
+    async def _run() -> None:
+        repo = _FakeRepo()
+        mgr = ExtensionManager(cfg, tmp_path, _FakeBridge())  # type: ignore[arg-type]
+        mgr.repository = repo  # type: ignore[assignment]
+
+        cancelled_events: list[tuple[str, str, str]] = []
+        failed_events: list[tuple[str, str, str]] = []
+        stages: list[str] = []
+
+        mgr.on(
+            "operation-cancelled", lambda eid, rid, msg: cancelled_events.append((eid, rid, msg))
+        )
+        mgr.on("operation-failed", lambda eid, rid, msg: failed_events.append((eid, rid, msg)))
+        mgr.on("operation-progress", lambda _e, _r, stage, _m, _f: stages.append(stage))
+
+        task = asyncio.create_task(mgr.install_release("demo", "r1"))
+        await repo.fetch_started.wait()
+        assert mgr.is_busy()
+        assert "preparing" in stages
+        assert mgr.request_cancel() is True
+        repo.release_fetch.set()
+
+        with pytest.raises(ExtensionCancelledError):
+            await task
+
+        assert len(cancelled_events) == 1
+        assert failed_events == []
+        assert not mgr.is_busy()
+
+    asyncio.run(_run())
+
+
+def test_slice5_ui_invariants_diagnostics_base_images_extensions_and_manager():
+    root = Path(__file__).resolve().parent.parent
+
+    diag_src = (root / "app/waydroid_aio/ui/diagnostics_dialog.py").read_text(encoding="utf-8")
+    assert 'check.fix_action == "open_images" and not callable(self._on_open_images)' in diag_src
+    assert "No logs available to copy" in diag_src
+
+    base_img_src = (root / "app/waydroid_aio/ui/manager/base_image_dialog.py").read_text(
+        encoding="utf-8"
+    )
+    assert "_start_local_import" in base_img_src
+    assert 'self._transfer_controller.start(\n            "import"' in base_img_src
+    assert "_can_start_transfer" in base_img_src
+    assert "transfer_gen: int | None = None" in base_img_src
+
+    ext_view_src = (root / "app/waydroid_aio/ui/manager/extension_view.py").read_text(
+        encoding="utf-8"
+    )
+    assert '"operation-cancelled"' in ext_view_src
+    assert "except ExtensionCancelledError:" in ext_view_src
+    assert "_ext_requires_bwrap" in ext_view_src
+
+    mgr_src = (root / "app/waydroid_aio/ui/manager/instance_manager_window.py").read_text(
+        encoding="utf-8"
+    )
+    assert "if row.get_visible()" in mgr_src
+    assert "has_stopped_sel" in mgr_src
+    assert "refresh_extensions=True" in mgr_src
+    assert "set_runtime_mode" in mgr_src

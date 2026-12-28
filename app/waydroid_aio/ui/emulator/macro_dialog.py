@@ -111,7 +111,11 @@ class MacroSaveDialog(Adw.Dialog):
 
         save_btn = Gtk.Button(label=_("Save"))
         save_btn.add_css_class("suggested-action")
+        save_btn.set_sensitive(bool(default_name.strip()))
         save_btn.connect("clicked", self._submit)
+        self.name_row.connect(
+            "changed", lambda row: save_btn.set_sensitive(bool(row.get_text().strip()))
+        )
         btn_box.append(save_btn)
         group.add(btn_box)
 
@@ -434,16 +438,17 @@ class MacroLibraryDialog(Adw.Dialog):
 
         for macro in macros:
             loop_label = _("∞ loop") if macro.infinite_loop else f"{macro.repeat_count}x"
+            speed_str = f"{macro.speed:.2f}".rstrip("0").rstrip(".")
             interval_part = f" · {macro.interval_ms}ms" if macro.interval_ms > 0 else ""
             dur_part = f" · max {macro.max_duration_sec}s" if macro.max_duration_sec > 0 else ""
             boot_part = _(" · auto-start") if macro.auto_start else ""
             hotkey_part = f" · [{macro.hotkey}]" if macro.hotkey else ""
             row = Adw.ActionRow(
                 title=GLib.markup_escape_text(macro.name),
-                subtitle=_("{n} events · {loop} · {s:.1f}x{interval}{dur}{boot}{hotkey}").format(
+                subtitle=_("{n} events · {loop} · {s}x{interval}{dur}{boot}{hotkey}").format(
                     n=macro.step_count,
                     loop=loop_label,
-                    s=macro.speed,
+                    s=speed_str,
                     interval=interval_part,
                     dur=dur_part,
                     boot=boot_part,
@@ -577,7 +582,7 @@ class MacroLibraryDialog(Adw.Dialog):
             if gfile is None or not gfile.get_path():
                 return
             try:
-                payload = macro.recording if isinstance(macro.recording, dict) else macro.to_dict()
+                payload = macro.to_dict()
                 Path(gfile.get_path()).write_text(
                     json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
                     encoding="utf-8",
@@ -597,6 +602,7 @@ class MacroLibraryDialog(Adw.Dialog):
         if len(recorded) < 2:
             return
         dlg = Adw.Dialog(title=_("Merge Macros"), content_width=400, content_height=380)
+        merge_toasts = Adw.ToastOverlay()
         tv = Adw.ToolbarView()
         hb = Adw.HeaderBar()
         tv.add_top_bar(hb)
@@ -611,9 +617,18 @@ class MacroLibraryDialog(Adw.Dialog):
         name_row.set_text(_("Merged Macro"))
         group.add(name_row)
 
+        merge_btn = Gtk.Button(label=_("Merge"), sensitive=False)
+        merge_btn.add_css_class("suggested-action")
+
         checks: list[tuple[Gtk.CheckButton, MacroEntry]] = []
+
+        def _sync_merge_btn(*_args) -> None:
+            selected_count = sum(1 for chk, _entry in checks if chk.get_active())
+            merge_btn.set_sensitive(selected_count >= 2)
+
         for entry in recorded:
             chk = Gtk.CheckButton(label=f"{entry.name} ({entry.step_count} events)")
+            chk.connect("toggled", _sync_merge_btn)
             checks.append((chk, entry))
             group.add(chk)
         page.add(group)
@@ -629,8 +644,6 @@ class MacroLibraryDialog(Adw.Dialog):
         )
         cancel_btn = Gtk.Button(label=_("Cancel"))
         cancel_btn.connect("clicked", lambda *_: dlg.close())
-        merge_btn = Gtk.Button(label=_("Merge"))
-        merge_btn.add_css_class("suggested-action")
 
         def _do_merge(*_args) -> None:
             selected = [entry for chk, entry in checks if chk.get_active()]
@@ -651,14 +664,15 @@ class MacroLibraryDialog(Adw.Dialog):
                 )
                 dlg.close()
             except ValueError as exc:
-                self._toast_overlay.add_toast(Adw.Toast.new(str(exc)))
+                merge_toasts.add_toast(Adw.Toast.new(str(exc)))
 
         merge_btn.connect("clicked", _do_merge)
         btn_box.append(cancel_btn)
         btn_box.append(merge_btn)
         tv.set_content(page)
         tv.add_bottom_bar(btn_box)
-        dlg.set_child(tv)
+        merge_toasts.set_child(tv)
+        dlg.set_child(merge_toasts)
         dlg.present(self)
 
     def _edit_macro(self, macro: MacroEntry) -> None:

@@ -21,7 +21,8 @@ MappingReleaseCallback = Callable[[KeyCombination, InputEvent | None], bool]
 
 # Shared registry of Emulator Window shortcuts that cannot be captured by mapping controls.
 RESERVED_SHORTCUTS: dict[str, str] = {
-    "F1": "Key Mapping / Input Profile Edit Mode",
+    "F1": "Key Mapping",
+    "Shift+F1": "Toggle Input Profile Edit Mode",
     "F2": "Toggle Keymap Hint Overlay",
     "F3": "Toggle Performance HUD",
     "F9": "Take Screenshot",
@@ -42,6 +43,33 @@ RESERVED_SHORTCUTS: dict[str, str] = {
     "Ctrl+?": "Keyboard Shortcuts",
 }
 
+_MODIFIER_ALIASES: dict[str, str] = {
+    "control": "ctrl",
+    "ctrl": "ctrl",
+    "shift": "shift",
+    "alt": "alt",
+    "super": "super",
+    "meta": "meta",
+}
+
+
+def _normalize_shortcut_tokens(tokens: list[str]) -> frozenset[str]:
+    normalized: set[str] = set()
+    for raw in tokens:
+        tok = raw.strip()
+        if not tok:
+            continue
+        if len(tok) > 2 and tok[-2:] in ("_L", "_R", "_l", "_r"):
+            tok = tok[:-2]
+        lowered = tok.casefold()
+        normalized.add(_MODIFIER_ALIASES.get(lowered, lowered))
+    return frozenset(normalized)
+
+
+_NORMALIZED_RESERVED_SHORTCUTS: dict[frozenset[str], str] = {
+    _normalize_shortcut_tokens(key.split("+")): reason for key, reason in RESERVED_SHORTCUTS.items()
+}
+
 
 def is_reserved_shortcut(combo: KeyCombination | str) -> str | None:
     """Return the human-readable reason if `combo` collides with a reserved Emulator Window shortcut."""
@@ -49,9 +77,17 @@ def is_reserved_shortcut(combo: KeyCombination | str) -> str | None:
     if label in RESERVED_SHORTCUTS:
         return RESERVED_SHORTCUTS[label]
     if isinstance(combo, KeyCombination):
-        names = "+".join(k.name for k in combo.keys)
+        tokens = [k.name for k in combo.keys]
+        norm = _normalize_shortcut_tokens(tokens)
+        if norm in _NORMALIZED_RESERVED_SHORTCUTS:
+            return _NORMALIZED_RESERVED_SHORTCUTS[norm]
+        names = "+".join(tokens)
         if names in RESERVED_SHORTCUTS:
             return RESERVED_SHORTCUTS[names]
+    if label:
+        norm_label = _normalize_shortcut_tokens(label.split("+"))
+        if norm_label in _NORMALIZED_RESERVED_SHORTCUTS:
+            return _NORMALIZED_RESERVED_SHORTCUTS[norm_label]
     return None
 
 

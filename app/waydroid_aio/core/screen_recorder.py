@@ -12,6 +12,7 @@ import os
 import shutil
 import signal
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +24,8 @@ from .log import logger
 AUDIO_MODES = ("none", "game", "mic", "both")
 DEFAULT_FPS = 30
 DEFAULT_BITRATE_KBPS = 8000
+_MAX_CONSECUTIVE_ADB_FAILURES = 5
+_KILL_WAIT_TIMEOUT_S = 2.0
 
 
 @dataclass(frozen=True)
@@ -168,15 +171,21 @@ class HostScreenRecorder:
         serial: str,
         *,
         on_state_changed: Callable[[str], Any] | None = None,
+        on_ended: Callable[[str | None], Any] | None = None,
     ) -> None:
         self.serial = serial
         self.on_state_changed = on_state_changed
+        self.on_ended = on_ended
         self._state: str = "idle"  # idle | recording | paused | stopping
         self._output_path: Path | None = None
         self._ffmpeg_proc: asyncio.subprocess.Process | None = None
         self._adb_proc: asyncio.subprocess.Process | None = None
         self._pump_task: asyncio.Task[Any] | None = None
+        self._stderr_task: asyncio.Task[Any] | None = None
+        self._stderr_lines: deque[str] = deque(maxlen=64)
+        self._last_error: str | None = None
         self._stop_requested = False
+        self._stopping_explicitly = False
         self._start_mono: float = 0.0
         self._accumulated_sec: float = 0.0
         self._pause_event = asyncio.Event()
@@ -199,6 +208,18 @@ class HostScreenRecorder:
         return self._output_path
 
     @property
+    def last_error(self) -> str | None:
+        if self._last_error:
+            return self._last_error
+        if self._stderr_lines:
+            return self._stderr_lines[-1]
+        return None
+
+    @property
+    def stderr_tail(self) -> tuple[str, ...]:
+        return tuple(self._stderr_lines)
+
+    @property
     def elapsed_seconds(self) -> float:
         if self._state == "recording":
             return self._accumulated_sec + max(0.0, time.monotonic() - self._start_mono)
@@ -216,9 +237,41 @@ class HostScreenRecorder:
             except Exception:
                 pass
 
+    async def _drain_ffmpeg_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        """Continuously drain ffmpeg stderr into a bounded ring buffer to prevent pipe deadlock."""
+        if proc.stderr is None:
+            return
+        try:
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    break
+                text = line.decode(errors="replace").strip()
+                if text:
+                    self._stderr_lines.append(text)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    @staticmethod
+    async def _kill_and_wait(proc: asyncio.subprocess.Process) -> None:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=_KILL_WAIT_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            logger.warning("Timed out waiting for killed subprocess pid=%s", proc.pid)
+        except Exception:
+            pass
+
     async def start(self, output_path: Path, config: RecordingConfig | None = None) -> None:
         """Start host-side recording into ``output_path``."""
-        if self.is_recording:
+        if self._state != "idle":
             return
         ffmpeg_bin = shutil.which("ffmpeg")
         if not ffmpeg_bin:
@@ -238,6 +291,9 @@ class HostScreenRecorder:
         )
 
         self._stop_requested = False
+        self._stopping_explicitly = False
+        self._last_error = None
+        self._stderr_lines.clear()
         self._output_path = output_path
         self._accumulated_sec = 0.0
         self._pause_event.set()
@@ -250,7 +306,17 @@ class HostScreenRecorder:
         )
         self._start_mono = time.monotonic()
         self._set_state("recording")
+        self._stderr_task = asyncio.create_task(self._drain_ffmpeg_stderr(self._ffmpeg_proc))
         self._pump_task = asyncio.create_task(self._pump_video_loop(cfg))
+
+    def _notify_early_exit(self, reason: str | None) -> None:
+        if self._stopping_explicitly:
+            return
+        if callable(self.on_ended):
+            try:
+                self.on_ended(reason)
+            except Exception:
+                pass
 
     async def _pump_video_loop(self, cfg: RecordingConfig) -> None:
         """Continuously pipe raw H.264 from Android ``screenrecord`` into ``ffmpeg``.
@@ -260,34 +326,49 @@ class HostScreenRecorder:
         """
         bitrate_bps = str(cfg.bitrate_kbps * 1000)
         adb_bin = shutil.which("adb") or "adb"
+        consecutive_failures = 0
+        early_reason: str | None = None
         try:
             while not self._stop_requested:
                 await self._pause_event.wait()
                 if self._stop_requested:
                     break
-                proc = await asyncio.create_subprocess_exec(
-                    adb_bin,
-                    "-s",
-                    self.serial,
-                    "exec-out",
-                    "screenrecord",
-                    "--output-format=h264",
-                    "--bit-rate",
-                    bitrate_bps,
-                    "-",
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    env=adb_environment(),
-                )
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        adb_bin,
+                        "-s",
+                        self.serial,
+                        "exec-out",
+                        "screenrecord",
+                        "--output-format=h264",
+                        "--bit-rate",
+                        bitrate_bps,
+                        "-",
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.DEVNULL,
+                        env=adb_environment(),
+                    )
+                except OSError as exc:
+                    consecutive_failures += 1
+                    early_reason = f"Could not launch adb screenrecord: {exc}"
+                    if consecutive_failures >= _MAX_CONSECUTIVE_ADB_FAILURES:
+                        self._last_error = early_reason
+                        self._stop_requested = True
+                        break
+                    await asyncio.sleep(min(2.0, 0.25 * (2 ** (consecutive_failures - 1))))
+                    continue
+
                 self._adb_proc = proc
                 assert proc.stdout is not None
                 ffmpeg = self._ffmpeg_proc
                 if ffmpeg is None or ffmpeg.stdin is None:
                     break
+                got_bytes = False
                 while not self._stop_requested:
                     chunk = await proc.stdout.read(65536)
                     if not chunk:
                         break
+                    got_bytes = True
                     await self._pause_event.wait()
                     if self._stop_requested:
                         break
@@ -295,6 +376,8 @@ class HostScreenRecorder:
                         ffmpeg.stdin.write(chunk)
                         await ffmpeg.stdin.drain()
                     except (BrokenPipeError, ConnectionResetError, OSError):
+                        early_reason = self.last_error or "ffmpeg exited unexpectedly."
+                        self._last_error = early_reason
                         self._stop_requested = True
                         break
                 if proc.returncode is None:
@@ -302,25 +385,44 @@ class HostScreenRecorder:
                         proc.terminate()
                         await asyncio.wait_for(proc.wait(), timeout=2.0)
                     except Exception:
-                        proc.kill()
-                        await proc.wait()
+                        await self._kill_and_wait(proc)
+                else:
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    except Exception:
+                        pass
+                rc = proc.returncode
                 self._adb_proc = None
                 if self._stop_requested:
                     break
-                # Brief pause before seamlessly restarting the next 180s segment
-                await asyncio.sleep(0.05)
+                if got_bytes:
+                    consecutive_failures = 0
+                    # Brief pause before seamlessly restarting the next 180s segment
+                    await asyncio.sleep(0.05)
+                else:
+                    consecutive_failures += 1
+                    if consecutive_failures >= _MAX_CONSECUTIVE_ADB_FAILURES:
+                        early_reason = (
+                            f"ADB screenrecord failed {consecutive_failures} times in a row "
+                            f"(last exit code: {rc})."
+                        )
+                        self._last_error = early_reason
+                        self._stop_requested = True
+                        break
+                    backoff = min(2.0, 0.25 * (2 ** (consecutive_failures - 1)))
+                    await asyncio.sleep(backoff)
         except asyncio.CancelledError:
-            pass
+            raise
         except Exception as exc:
+            early_reason = str(exc)
+            self._last_error = early_reason
             logger.warning("Host screen recording stream ended with error: %s", exc)
         finally:
             if self._adb_proc is not None and self._adb_proc.returncode is None:
-                try:
-                    self._adb_proc.kill()
-                    await self._adb_proc.wait()
-                except Exception:
-                    pass
+                await self._kill_and_wait(self._adb_proc)
                 self._adb_proc = None
+            if not self._stopping_explicitly:
+                self._notify_early_exit(early_reason or self.last_error)
 
     def pause(self) -> None:
         """Pause active recording."""
@@ -356,6 +458,7 @@ class HostScreenRecorder:
             return None
         if self._state == "paused":
             self.resume()
+        self._stopping_explicitly = True
         self._stop_requested = True
         self._set_state("stopping")
         self._pause_event.set()
@@ -385,10 +488,18 @@ class HostScreenRecorder:
                     ffmpeg.send_signal(signal.SIGINT)
                 await asyncio.wait_for(ffmpeg.wait(), timeout=10.0)
             except asyncio.TimeoutError:
-                ffmpeg.kill()
-                await ffmpeg.wait()
+                await self._kill_and_wait(ffmpeg)
             except Exception as exc:
                 logger.debug("Error finalizing ffmpeg recording: %s", exc)
+
+        if self._stderr_task is not None:
+            if not self._stderr_task.done():
+                self._stderr_task.cancel()
+            try:
+                await asyncio.wait_for(self._stderr_task, timeout=1.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+            self._stderr_task = None
 
         self._output_path = None
         self._accumulated_sec = 0.0

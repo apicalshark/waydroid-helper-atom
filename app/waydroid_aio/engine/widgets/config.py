@@ -17,6 +17,7 @@ gi.require_version("Gtk", "4.0")
 from gi.repository import GObject, Gtk
 
 from waydroid_aio.core.log import logger
+from waydroid_aio.ui.a11y import set_accessible_description, set_labelled_by
 
 
 class ConfigType(Enum):
@@ -112,6 +113,8 @@ class SliderConfig(ConfigItem):
         scale.set_value_pos(Gtk.PositionType.RIGHT)
         scale.set_digits(0 if self.step >= 1 else 1)
         scale.set_hexpand(True)
+        set_labelled_by(scale, label)
+        set_accessible_description(scale, self.description)
 
         # 连接信号并存储信号ID
         signal_id = scale.connect(
@@ -215,6 +218,8 @@ class DropdownConfig(ConfigItem):
         dropdown._config_signal_id = signal_id
 
         dropdown.set_hexpand(True)
+        set_labelled_by(dropdown, label)
+        set_accessible_description(dropdown, self.description)
         box.append(dropdown)
         box.set_visible(self.visible)
         box.set_sensitive(self.sensitive)
@@ -288,6 +293,8 @@ class TextConfig(ConfigItem):
         entry._config_signal_id = signal_id
 
         entry.set_hexpand(True)
+        set_labelled_by(entry, label)
+        set_accessible_description(entry, self.description)
         box.append(entry)
         box.set_visible(self.visible)
         box.set_sensitive(self.sensitive)
@@ -354,6 +361,8 @@ class SwitchConfig(ConfigItem):
         switch = Gtk.Switch()
         switch.set_active(self.value if self.value is not None else self.default_value)
         switch.set_halign(Gtk.Align.END)
+        set_labelled_by(switch, label)
+        set_accessible_description(switch, self.description)
 
         # 连接信号并存储信号ID
         signal_id = switch.connect(
@@ -455,6 +464,8 @@ class TextAreaConfig(ConfigItem):
         text_view.set_accepts_tab(True)  # 允许输入 tab
         text_view.set_monospace(True)
         text_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        set_labelled_by(text_view, label)
+        set_accessible_description(text_view, self.description)
 
         # 设置初始文本
         buffer = text_view.get_buffer()

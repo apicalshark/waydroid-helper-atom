@@ -197,7 +197,7 @@ class WindowInputRouter:
 
     def on_global_key_press(self, controller, keyval, keycode, state):
         current_mode = self._dependencies.get_current_mode()
-        if self._dependencies.mode_controller.is_mode_switch_key(keyval):
+        if self._dependencies.mode_controller.is_mode_switch_key(keyval, state):
             self._dependencies.switch_mode(self._dependencies.mode_controller.toggle(current_mode))
             return True
 
@@ -206,6 +206,10 @@ class WindowInputRouter:
             return True
 
         if current_mode == ModeController.MAPPING_MODE:
+            from waydroid_aio.ui.shortcuts import is_registered_emulator_accel
+
+            if is_registered_emulator_accel(keyval, state):
+                return False
             input_event = self._dependencies.input_event_factory.create_key_event(
                 InputEventType.KEY_PRESS,
                 controller,

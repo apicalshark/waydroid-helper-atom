@@ -8,6 +8,7 @@
 !app/meson_options.txt
 !app/subprojects/
 !app/data/
+!app/po/
 !app/waydroid_aio/build_features.py.in
 !app/waydroid_aio/waydroid-aio.in
 !packaging/make-aio-appimage.sh

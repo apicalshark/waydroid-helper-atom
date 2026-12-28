@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import tempfile
+import time
 from collections.abc import Callable
 from datetime import datetime
 from gettext import gettext as _
@@ -90,6 +91,7 @@ class EmulatorTools:
         self.record_task: asyncio.Task[Any] | None = None
         self.record_pid: str | None = None
         self.record_ready = asyncio.Event()
+        self._legacy_record_start: float | None = None
         self._host_recorder: HostScreenRecorder | None = None
         self._host_record_stop: asyncio.Event | None = None
         self.on_recording_changed: Callable[..., Any] | None = None
@@ -142,6 +144,8 @@ class EmulatorTools:
     def recording_elapsed_seconds(self) -> float:
         if self._host_recorder is not None and self._host_recorder.is_recording:
             return self._host_recorder.elapsed_seconds
+        if self._legacy_record_start is not None and self.is_recording:
+            return max(0.0, time.monotonic() - self._legacy_record_start)
         return 0.0
 
     def toggle_pause_recording(self) -> bool:
@@ -299,8 +303,14 @@ class EmulatorTools:
         await self._record_legacy_android(path)
 
     async def _record_host(self, path: Path) -> None:
-        recorder = HostScreenRecorder(self.serial)
         stop_event = asyncio.Event()
+        early_error: list[str | None] = [None]
+
+        def _on_recorder_ended(reason: str | None) -> None:
+            early_error[0] = reason
+            stop_event.set()
+
+        recorder = HostScreenRecorder(self.serial, on_ended=_on_recorder_ended)
         self._host_recorder = recorder
         self._host_record_stop = stop_event
         cfg = self.read_recording_config()
@@ -313,7 +323,15 @@ class EmulatorTools:
             saved_path = await recorder.stop()
             if saved_path is not None and saved_path.is_file() and saved_path.stat().st_size > 0:
                 self.window.show_notification(
-                    _("Recording saved to {name}").format(name=saved_path.name)
+                    _("Recording saved to {name}").format(name=saved_path.name),
+                    duration_ms=4000,
+                    action_label=_("Open Folder"),
+                    on_action=lambda: self._open_folder(saved_path.parent),
+                )
+            elif early_error[0]:
+                self.window.show_notification(
+                    _("Recording stopped unexpectedly: {err}").format(err=early_error[0]),
+                    duration_ms=5000,
                 )
             else:
                 self.window.show_notification(_("Recording finished"))
@@ -353,6 +371,7 @@ class EmulatorTools:
             if not line.strip().isdigit():
                 raise RuntimeError(_("Could not start screen recording."))
             self.record_pid = line.strip().decode()
+            self._legacy_record_start = time.monotonic()
             self.record_ready.set()
             self._emit_recording_changed(True)
             self.window.show_notification(
@@ -375,8 +394,14 @@ class EmulatorTools:
                     raise RuntimeError(_("Android returned an empty recording."))
                 await asyncio.to_thread(_write_file_stream, movie, path)
                 saved = True
-            self.window.show_notification(_("Recording saved"))
+            self.window.show_notification(
+                _("Recording saved to {name}").format(name=path.name),
+                duration_ms=4000,
+                action_label=_("Open Folder"),
+                on_action=lambda: self._open_folder(path.parent),
+            )
         finally:
+            self._legacy_record_start = None
             if proc and proc.returncode is None:
                 proc.kill()
                 await proc.wait()

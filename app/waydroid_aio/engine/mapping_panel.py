@@ -9,6 +9,7 @@ from waydroid_aio.engine.emulator_preferences import (
     add_switch_row,
 )
 from waydroid_aio.engine.mapping_profiles import ProfileLibrary
+from waydroid_aio.ui.a11y import set_accessible_label
 
 
 class MappingPanel:
@@ -199,11 +200,13 @@ class MappingEditorBar:
             visible=False,
         )
         self.conflict_btn.add_css_class("warning")
+        set_accessible_label(self.conflict_btn, _("View Duplicate Key Bindings"))
         actions.append(self.conflict_btn)
 
         self.tools = []
         self.undo_btn = Gtk.Button(icon_name="edit-undo-symbolic", tooltip_text=_("Undo (Ctrl+Z)"))
         self.undo_btn.add_css_class("flat")
+        set_accessible_label(self.undo_btn, _("Undo"))
         self.undo_btn.connect("clicked", lambda *_: window.undo_profile_edit())
         actions.append(self.undo_btn)
 
@@ -211,6 +214,7 @@ class MappingEditorBar:
             icon_name="edit-redo-symbolic", tooltip_text=_("Redo (Ctrl+Shift+Z)")
         )
         self.redo_btn.add_css_class("flat")
+        set_accessible_label(self.redo_btn, _("Redo"))
         self.redo_btn.connect("clicked", lambda *_: window.redo_profile_edit())
         actions.append(self.redo_btn)
 
@@ -221,6 +225,7 @@ class MappingEditorBar:
         ]:
             button = Gtk.Button(tooltip_text=label)
             button.add_css_class("flat")
+            set_accessible_label(button, label)
             content = Gtk.Box(spacing=4)
             content.append(Gtk.Image(icon_name=icon))
             text = Gtk.Label(label=label)
@@ -261,16 +266,18 @@ class MappingEditorBar:
         )
         dialog.present(self.window)
 
-    def _rebuild_conflict_popover(self, dupes) -> None:
+    def _rebuild_conflict_popover(self, dupes, widget_names: dict[int, str] | None = None) -> None:
         while child := self._conflict_list.get_first_child():
             self._conflict_list.remove(child)
         header = Gtk.Label(label=_("Duplicate Key Bindings"), xalign=0)
         header.add_css_class("heading")
         self._conflict_list.append(header)
+        names_by_id = widget_names or {
+            id(w): getattr(w, "WIDGET_NAME", type(w).__name__)
+            for w in self.window.workspace_manager.iter_widgets()
+        }
         for combo, subs in dupes.items():
-            names = ", ".join(
-                getattr(s.target, "WIDGET_NAME", type(s.target).__name__) for s in subs
-            )
+            names = ", ".join(names_by_id.get(s.target_id, s.target_name) for s in subs)
             lbl = Gtk.Label(
                 label=f"{combo}: {names} ({len(subs)})",
                 xalign=0,
@@ -284,9 +291,12 @@ class MappingEditorBar:
         edit = self.window.profiles.edit
         if edit:
             dupes = self.window.key_mapping_manager.find_duplicates()
-            dup_widgets = {sub.target for subs in dupes.values() for sub in subs}
+            dup_ids = {sub.target_id for subs in dupes.values() for sub in subs}
+            widget_names: dict[int, str] = {}
             for widget in self.window.workspace_manager.iter_widgets():
-                if widget in dup_widgets:
+                wid = id(widget)
+                widget_names[wid] = getattr(widget, "WIDGET_NAME", type(widget).__name__)
+                if wid in dup_ids:
                     widget.add_css_class("warning")
                 else:
                     widget.remove_css_class("warning")
@@ -294,7 +304,7 @@ class MappingEditorBar:
                 self.title.set_text(
                     _("Editing · %s (%d duplicate key(s))") % (edit.name, len(dupes))
                 )
-                self._rebuild_conflict_popover(dupes)
+                self._rebuild_conflict_popover(dupes, widget_names=widget_names)
                 self.conflict_btn.set_visible(True)
             else:
                 self.title.set_text(_("Editing profile · %s") % edit.name)

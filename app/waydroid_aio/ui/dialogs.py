@@ -9,6 +9,8 @@ from typing import Any
 
 from gi.repository import Adw, GLib, Gtk
 
+from waydroid_aio.ui import a11y
+
 
 def escape_markup(text: str) -> str:
     """Escape dynamic text for safe use in Pango-markup-enabled Libadwaita rows/labels."""
@@ -37,6 +39,29 @@ def show_plain_toast(
         if callable(on_button):
             toast.connect("button-clicked", lambda *_args: on_button())
     overlay.add_toast(toast)
+    return toast
+
+
+def present_toast(
+    overlay: Adw.ToastOverlay,
+    message: str,
+    *,
+    timeout: int = 5,
+    button_label: str | None = None,
+    on_button: Callable[[], None] | None = None,
+    previous_toast: Adw.Toast | None = None,
+    assertive: bool = False,
+) -> Adw.Toast:
+    """Present a plain-text Adw.Toast and announce it to assistive technologies."""
+    toast = show_plain_toast(
+        overlay,
+        message,
+        timeout=timeout,
+        button_label=button_label,
+        on_button=on_button,
+        previous_toast=previous_toast,
+    )
+    a11y.announce(overlay, str(message), assertive=assertive)
     return toast
 
 

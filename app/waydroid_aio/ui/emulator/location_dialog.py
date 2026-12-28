@@ -252,24 +252,55 @@ class VirtualLocationWindow(Adw.Dialog):
         group = Adw.PreferencesGroup(
             title=_("Manual Coordinates"),
             description=_(
-                "Interactive map library (Shumate) is not available. Enter WGS84 coordinates "
+                "Interactive map is unavailable. Enter latitude and longitude coordinates "
                 "or search above."
             ),
         )
         self._lat_row = Adw.EntryRow(title=_("Latitude (-90 to 90)"))
         self._lon_row = Adw.EntryRow(title=_("Longitude (-180 to 180)"))
-        apply_manual = Gtk.Button(label=_("Preview Coordinates"), halign=Gtk.Align.END)
-        apply_manual.connect("clicked", self._on_manual_apply)
+        self._apply_manual_btn = Gtk.Button(label=_("Preview Coordinates"), halign=Gtk.Align.END)
+        self._apply_manual_btn.set_sensitive(False)
+        self._apply_manual_btn.connect("clicked", self._on_manual_apply)
+        self._lat_row.connect("changed", self._on_manual_coords_changed)
+        self._lon_row.connect("changed", self._on_manual_coords_changed)
         group.add(self._lat_row)
         group.add(self._lon_row)
-        group.add(apply_manual)
+        group.add(self._apply_manual_btn)
         page.add(group)
         return page
+
+    def _on_manual_coords_changed(self, *_args) -> None:
+        lat_raw = self._lat_row.get_text().strip()
+        lon_raw = self._lon_row.get_text().strip()
+        lat_ok = False
+        lon_ok = False
+        if lat_raw:
+            try:
+                lat_val = float(lat_raw)
+                lat_ok = -90.0 <= lat_val <= 90.0
+            except ValueError:
+                lat_ok = False
+        if lon_raw:
+            try:
+                lon_val = float(lon_raw)
+                lon_ok = -180.0 <= lon_val <= 180.0
+            except ValueError:
+                lon_ok = False
+        if lat_raw and not lat_ok:
+            self._lat_row.add_css_class("error")
+        else:
+            self._lat_row.remove_css_class("error")
+        if lon_raw and not lon_ok:
+            self._lon_row.add_css_class("error")
+        else:
+            self._lon_row.remove_css_class("error")
+        self._apply_manual_btn.set_sensitive(lat_ok and lon_ok)
 
     def _on_manual_apply(self, _btn: Gtk.Button) -> None:
         try:
             lat = float(self._lat_row.get_text().strip())
             lon = float(self._lon_row.get_text().strip())
+            validate_coordinates(lat, lon)
             self._select(Place("", lat, lon), center=False)
         except ValueError as err:
             self._toast(str(err))
@@ -283,6 +314,8 @@ class VirtualLocationWindow(Adw.Dialog):
             self.service.route_player._on_progress = None
         if self.service.route_player._on_error == self._on_route_error:
             self.service.route_player._on_error = None
+        if self.service.route_player._on_state_changed == self._on_route_state_changed:
+            self.service.route_player._on_state_changed = None
         self.results.unparent()
 
     def _cancel_search(self, *_) -> None:
@@ -439,9 +472,12 @@ class VirtualLocationWindow(Adw.Dialog):
         self.route_popover.connect("show", self._hydrate_route_popover)
         self.service.route_player._on_progress = self._on_route_progress
         self.service.route_player._on_error = self._on_route_error
+        self.service.route_player._on_state_changed = self._on_route_state_changed
         self._hydrate_route_popover()
 
     def _hydrate_route_popover(self, *_args) -> None:
+        from waydroid_aio.core.location_store import RoutePlaybackStatus
+
         player = self.service.route_player
         total = len(player.waypoints)
         if total > 0:
@@ -460,9 +496,55 @@ class VirtualLocationWindow(Adw.Dialog):
             self._route_status_row.set_subtitle(
                 _("Waypoint {cur} / {tot}").format(cur=max(1, player.current_index), tot=total)
             )
+        elif player.state.status == RoutePlaybackStatus.ERROR:
+            self._route_play_btn.set_label(_("Play Route"))
+            self._route_status_row.set_subtitle(_("Error"))
+        elif player.state.status == RoutePlaybackStatus.STOPPED:
+            self._route_play_btn.set_label(_("Play Route"))
+            self._route_status_row.set_subtitle(_("Stopped"))
         else:
             self._route_play_btn.set_label(_("Play Route"))
             self._route_status_row.set_subtitle(_("Idle"))
+
+    def _on_route_state_changed(self, state) -> None:
+        from waydroid_aio.core.location_store import RoutePlaybackStatus
+
+        if self.closed:
+            return
+        if state.status == RoutePlaybackStatus.PLAYING:
+            self._route_play_btn.set_label(_("Stop Route"))
+            if state.current_index > 0:
+                self._route_status_row.set_subtitle(
+                    _("Waypoint {cur} / {tot}").format(cur=state.current_index, tot=state.total)
+                )
+            else:
+                self._route_status_row.set_subtitle(_("Playing…"))
+            if state.place is not None:
+                self._select(
+                    Place(
+                        state.place.name,
+                        state.place.latitude,
+                        state.place.longitude,
+                        state.place.altitude,
+                        state.place.speed,
+                        state.place.bearing,
+                    ),
+                    center=False,
+                )
+            else:
+                self._sync()
+        elif state.status == RoutePlaybackStatus.ERROR:
+            self._route_play_btn.set_label(_("Play Route"))
+            self._route_status_row.set_subtitle(_("Error"))
+            self._sync()
+        elif state.status == RoutePlaybackStatus.STOPPED:
+            self._route_play_btn.set_label(_("Play Route"))
+            self._route_status_row.set_subtitle(_("Stopped"))
+            self._sync()
+        else:
+            self._route_play_btn.set_label(_("Play Route"))
+            self._route_status_row.set_subtitle(_("Idle"))
+            self._sync()
 
     def _on_route_error(self, exc: Exception) -> None:
         if self.closed:
@@ -492,7 +574,7 @@ class VirtualLocationWindow(Adw.Dialog):
                 return
             try:
                 pts = self.service.route_player.load_file(path)
-            except ValueError as err:
+            except (ValueError, OSError) as err:
                 self._toast(str(err))
                 return
             self._route_file_row.set_subtitle(

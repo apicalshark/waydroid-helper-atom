@@ -97,3 +97,68 @@ def test_shared_shortcuts_registry_structure() -> None:
     assert "present_shortcuts_dialog" in names
     assert "MANAGER_SHORTCUTS" in src
     assert "EMULATOR_SHORTCUTS" in src
+
+
+def test_slice6_clipboard_guard_stop_order_and_transfer_dismiss() -> None:
+    emu_text = (EMU_DIR / "emulator_window.py").read_text(encoding="utf-8")
+    assert "map_boot_error(" in emu_text
+    assert "self.transfer_coordinator.clear_finished()" in emu_text
+    assert "is_eco_active=lambda: self._eco_mode" in emu_text
+    assert "Stop Android Instance?" in emu_text
+    assert "Stopping Android Instance {name}…" in emu_text
+    assert "def set_always_on_top(self, enabled: bool) -> bool:" in emu_text
+    assert "present_toast(" in emu_text
+
+    # Clipboard sync enabled must be checked in _sync_host_clipboard_to_android and _on_host_clipboard_text_ready
+    assert emu_text.count("if not self._clipboard_sync_enabled:") >= 3
+
+    # stop_container_and_unmount must call bridge.stop_instance before session.close
+    stop_idx = emu_text.index("async def stop_container_and_unmount")
+    next_def = emu_text.index("def open_diagnostics", stop_idx)
+    stop_block = emu_text[stop_idx:next_def]
+    assert stop_block.index("await self.bridge.stop_instance(cfg)") < stop_block.index(
+        "await self.session.close()"
+    )
+
+
+def test_slice6_media_manager_and_device_settings_polish() -> None:
+    media_text = (EMU_DIR / "media_manager_dialog.py").read_text(encoding="utf-8")
+    assert "self._mkdir_btn.set_sensitive(is_remote)" in media_text
+    assert "self._search_entry.set_sensitive(is_remote)" in media_text
+    assert "self._row_checks" in media_text
+    assert "chk.set_active(False)" in media_text
+    assert "present_toast(self.toast_overlay, msg)" in media_text
+    assert media_text.count("set_accessible_label(") >= 10
+
+    settings_text = (EMU_DIR / "device_settings_dialog.py").read_text(encoding="utf-8")
+    assert "is_eco_active: bool | Callable[[], bool] = False" in settings_text
+    assert "eco=eco," in settings_text
+    assert "Regenerate Device Identity?" in settings_text
+    assert "Device identity regenerated" in settings_text
+    assert "if not ok:" in settings_text
+    assert "if not ok and fps_val:" not in settings_text
+    assert "present_toast(self.toast_overlay, message, assertive=True)" in settings_text
+    assert settings_text.count("set_accessible_label(") >= 2
+
+
+def test_slice6_a11y_wiring_and_present_toast_announcements() -> None:
+    dialogs_text = (UI_DIR / "dialogs.py").read_text(encoding="utf-8")
+    assert "def present_toast(" in dialogs_text
+    assert "a11y.announce(" in dialogs_text
+
+    config_text = (ENGINE_DIR / "widgets" / "config.py").read_text(encoding="utf-8")
+    assert "set_labelled_by(" in config_text
+    assert "set_accessible_description(" in config_text
+
+    mgr_text = (MGR_DIR / "instance_manager_window.py").read_text(encoding="utf-8")
+    assert "set_accessible_label(self._stagger_spin," in mgr_text
+    assert "present_toast(self.toast_overlay, message)" in mgr_text
+
+    diag_text = (UI_DIR / "diagnostics_dialog.py").read_text(encoding="utf-8")
+    assert "set_accessible_label(refresh_btn," in diag_text
+    assert "set_accessible_label(copy_btn," in diag_text
+    assert "present_toast(self._toast_overlay," in diag_text
+
+    ext_text = (MGR_DIR / "extension_view.py").read_text(encoding="utf-8")
+    assert "set_accessible_label(self.clear_cache_btn," in ext_text
+    assert "set_accessible_label(self.refresh_btn," in ext_text

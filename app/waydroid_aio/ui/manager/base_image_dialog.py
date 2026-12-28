@@ -53,16 +53,17 @@ class BaseImageDialog(Adw.Dialog):
         self.target_instance = target_instance
         self._on_complete = on_complete
         self._image_service = image_service or BaseImageService()
-        self._cancel_event: threading.Event | None = None
+        self._cancel_events: dict[int, threading.Event] = {}
+        self._closed: bool = False
         self._transfer_controller = SingleFlightTransferController()
         self._version_fetch_gen: int = 0
         self._pulse_id: int = 0
         self._downloading: bool = False
         self._system_type: str = "GAPPS"
         self._ui_lock = threading.Lock()
-        self._pending_progress: ImageProgress | None = None
+        self._pending_progress: tuple[int | None, ImageProgress] | None = None
         self._progress_idle_scheduled: bool = False
-        self._pending_logs: list[str] = []
+        self._pending_logs: list[tuple[int | None, str]] = []
         self._log_idle_scheduled: bool = False
 
         toolbar_view = Adw.ToolbarView()
@@ -280,19 +281,24 @@ class BaseImageDialog(Adw.Dialog):
         self.vnd_version_combo.set_sensitive(not busy)
         self.close_btn.set_label(_("_Cancel") if busy else _("_Close"))
 
-    def _on_progress_from_thread(self, prog: ImageProgress) -> None:
+    def _on_progress_from_thread(
+        self, prog: ImageProgress, transfer_gen: int | None = None
+    ) -> None:
         with self._ui_lock:
-            self._pending_progress = prog
+            self._pending_progress = (transfer_gen, prog)
             if self._progress_idle_scheduled:
                 return
             self._progress_idle_scheduled = True
 
         def _apply() -> bool:
             with self._ui_lock:
-                latest = self._pending_progress
+                entry = self._pending_progress
                 self._pending_progress = None
                 self._progress_idle_scheduled = False
-            if latest is None:
+            if entry is None or self._closed:
+                return GLib.SOURCE_REMOVE
+            gen, latest = entry
+            if gen is not None and gen != self._transfer_controller.generation:
                 return GLib.SOURCE_REMOVE
             self._stop_pulse()
             self.progress.set_fraction(max(0.0, min(1.0, latest.fraction)))
@@ -302,18 +308,22 @@ class BaseImageDialog(Adw.Dialog):
 
         GLib.idle_add(_apply)
 
-    def _on_log_from_thread(self, line: str) -> None:
+    def _on_log_from_thread(self, line: str, transfer_gen: int | None = None) -> None:
         with self._ui_lock:
-            self._pending_logs.append(line)
+            self._pending_logs.append((transfer_gen, line))
             if self._log_idle_scheduled:
                 return
             self._log_idle_scheduled = True
 
         def _apply() -> bool:
             with self._ui_lock:
-                batch = "".join(self._pending_logs)
+                entries = list(self._pending_logs)
                 self._pending_logs.clear()
                 self._log_idle_scheduled = False
+            if self._closed:
+                return GLib.SOURCE_REMOVE
+            active_gen = self._transfer_controller.generation
+            batch = "".join(msg for gen, msg in entries if gen is None or gen == active_gen)
             if batch:
                 self._append_log(batch)
             return GLib.SOURCE_REMOVE
@@ -379,9 +389,9 @@ class BaseImageDialog(Adw.Dialog):
         sys_url, vnd_url, sys_ver, vnd_ver = self._selected_ota_options()
         cancel_event = threading.Event()
 
-        async def _run(_gen: int, _ctrl_cancel: asyncio.Event) -> None:
+        async def _run(gen: int, _ctrl_cancel: asyncio.Event) -> None:
             self._set_busy(True)
-            self._cancel_event = cancel_event
+            self._cancel_events[gen] = cancel_event
             self.log_buffer.set_text("")
             self.progress.set_fraction(0.0)
             self.progress.set_text(_("Downloading {variant}…").format(variant=variant))
@@ -391,13 +401,20 @@ class BaseImageDialog(Adw.Dialog):
                 ).format(variant=variant)
             )
             self._start_pulse()
+
+            def _dl_progress(prog: ImageProgress) -> None:
+                self._on_progress_from_thread(prog, gen)
+
+            def _dl_log(line: str) -> None:
+                self._on_log_from_thread(line, gen)
+
             try:
                 await asyncio.to_thread(
                     self._image_service.download_images,
                     variant,
                     target_images_dir,
-                    progress_cb=self._on_progress_from_thread,
-                    log_cb=self._on_log_from_thread,
+                    progress_cb=_dl_progress,
+                    log_cb=_dl_log,
                     cancel_event=cancel_event,
                     system_ota_url=sys_url,
                     vendor_ota_url=vnd_url,
@@ -407,8 +424,9 @@ class BaseImageDialog(Adw.Dialog):
             except BaseImageCancelledError:
                 raise asyncio.CancelledError() from None
             finally:
-                self._cancel_event = None
-                self._set_busy(False)
+                self._cancel_events.pop(gen, None)
+                if self._transfer_controller.generation == gen:
+                    self._set_busy(False)
 
         def _on_success(_res: object) -> None:
             self._stop_pulse()
@@ -465,8 +483,13 @@ class BaseImageDialog(Adw.Dialog):
         filters.append(all_filter)
         return filters
 
+    def _can_start_transfer(self) -> bool:
+        return not self._closed and not self._downloading and not self._transfer_controller.is_busy
+
     def pick_local_folder(self) -> None:
         """Select a folder containing both system.img and vendor.img."""
+        if not self._can_start_transfer():
+            return
         parent_win = self._resolve_parent_window()
         folder_dialog = Gtk.FileDialog(
             title=_("Select Folder Containing system.img and vendor.img")
@@ -480,6 +503,8 @@ class BaseImageDialog(Adw.Dialog):
                 folder = Path(gfile.get_path())
             except GLib.Error:
                 return
+            if not self._can_start_transfer():
+                return
             detected = detect_images_in_folder(folder)
             if detected is None:
                 self.status_label.set_label(
@@ -489,12 +514,14 @@ class BaseImageDialog(Adw.Dialog):
                 )
                 return
             sys_path, vnd_path = detected
-            asyncio.create_task(self._do_local_import(sys_path, vnd_path))
+            self._start_local_import(sys_path, vnd_path)
 
         folder_dialog.select_folder(parent_win, None, on_picked)
 
     def pick_local_images(self) -> None:
         """Two-step Gtk.FileDialog with .img filter to import local system.img and vendor.img."""
+        if not self._can_start_transfer():
+            return
         parent_win = self._resolve_parent_window()
         sys_dialog = Gtk.FileDialog(
             title=_("Step 1 of 2: Select system.img"),
@@ -508,6 +535,8 @@ class BaseImageDialog(Adw.Dialog):
                     return
                 system_path = Path(gfile.get_path())
             except GLib.Error:
+                return
+            if not self._can_start_transfer():
                 return
 
             vnd_dialog = Gtk.FileDialog(
@@ -523,30 +552,51 @@ class BaseImageDialog(Adw.Dialog):
                     vendor_path = Path(vgfile.get_path())
                 except GLib.Error:
                     return
-                asyncio.create_task(self._do_local_import(system_path, vendor_path))
+                if not self._can_start_transfer():
+                    return
+                self._start_local_import(system_path, vendor_path)
 
             vnd_dialog.open(parent_win, None, on_vnd_picked)
 
         sys_dialog.open(parent_win, None, on_sys_picked)
 
-    async def _do_local_import(self, system_path: Path, vendor_path: Path) -> None:
-        self._set_busy(True)
-        self._cancel_event = threading.Event()
+    def _start_local_import(self, system_path: Path, vendor_path: Path) -> None:
+        if not self._can_start_transfer():
+            return
         target_dir = self._target_images_dir()
-        self.status_label.set_label(
-            _("Copying local system.img and vendor.img into {path}…").format(path=target_dir)
-        )
-        self.progress.set_text(_("Importing…"))
-        self._start_pulse()
-        try:
-            await asyncio.to_thread(
-                self._image_service.import_local_images,
-                system_path,
-                vendor_path,
-                target_dir,
-                progress_cb=self._on_progress_from_thread,
-                cancel_event=self._cancel_event,
+        cancel_event = threading.Event()
+
+        async def _run(gen: int, _ctrl_cancel: asyncio.Event) -> None:
+            self._set_busy(True)
+            self._cancel_events[gen] = cancel_event
+            self.status_label.set_label(
+                _("Copying local system.img and vendor.img into {path}…").format(path=target_dir)
             )
+            self.progress.set_text(_("Importing…"))
+            self._start_pulse()
+
+            def _imp_progress(prog: ImageProgress) -> None:
+                self._on_progress_from_thread(prog, gen)
+
+            try:
+                await asyncio.to_thread(
+                    self._image_service.import_local_images,
+                    system_path,
+                    vendor_path,
+                    target_dir,
+                    progress_cb=_imp_progress,
+                    cancel_event=cancel_event,
+                )
+            except BaseImageCancelledError:
+                raise asyncio.CancelledError() from None
+            finally:
+                self._cancel_events.pop(gen, None)
+                if self._transfer_controller.generation == gen:
+                    self._set_busy(False)
+
+        def _on_success(_res: object) -> None:
+            if self._closed:
+                return
             self._stop_pulse()
             self.progress.set_fraction(1.0)
             self.progress.set_text(_("Import complete"))
@@ -556,11 +606,17 @@ class BaseImageDialog(Adw.Dialog):
             self._append_log(f"Imported:\n  {system_path}\n  {vendor_path}\n-> {target_dir}\n")
             if self._on_complete:
                 self._on_complete()
-        except BaseImageCancelledError:
+
+        def _on_cancelled() -> None:
+            if self._closed:
+                return
             self._stop_pulse()
             self.progress.set_text(_("Cancelled"))
             self.status_label.set_label(_("Local image import was cancelled."))
-        except Exception as exc:
+
+        def _on_error(exc: Exception) -> None:
+            if self._closed:
+                return
             self._stop_pulse()
             self.log_expander.set_expanded(True)
             self.progress.set_text(_("Import failed"))
@@ -568,13 +624,19 @@ class BaseImageDialog(Adw.Dialog):
                 _("Import failed: {err}. Check the details below.").format(err=exc)
             )
             self._append_log(f"[ERROR] {exc}\n")
-        finally:
-            self._cancel_event = None
-            self._set_busy(False)
+
+        self._transfer_controller.start(
+            "import",
+            f"{system_path.name}+{vendor_path.name}",
+            _run,
+            on_success=_on_success,
+            on_cancelled=_on_cancelled,
+            on_error=_on_error,
+        )
 
     def _cancel_active(self) -> None:
-        if self._cancel_event is not None:
-            self._cancel_event.set()
+        for evt in list(self._cancel_events.values()):
+            evt.set()
         self._transfer_controller.cancel()
 
     def _confirm_cancel_and_close(self) -> None:
@@ -610,5 +672,6 @@ class BaseImageDialog(Adw.Dialog):
         self.close()
 
     def _on_closed(self, _dialog: Adw.Dialog) -> None:
+        self._closed = True
         self._cancel_active()
         self._stop_pulse()

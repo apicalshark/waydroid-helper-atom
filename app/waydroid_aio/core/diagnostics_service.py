@@ -97,25 +97,41 @@ class DiagnosticCheck:
     fix_action: str = ""  # "", "copy_binder_cmd", "open_images", "restart_bridge"
 
 
-def _check_binder() -> DiagnosticCheck:
-    if (
-        Path("/dev/binderfs/binder-control").exists()
-        or Path("/dev/binder").exists()
-        or (
-            Path("/proc/filesystems").is_file()
-            and "binder" in Path("/proc/filesystems").read_text(encoding="utf-8", errors="ignore")
-        )
+def detect_binder_support() -> tuple[bool, str]:
+    """Detect Linux kernel binder device or binderfs filesystem support."""
+    for dev in (
+        "/dev/binderfs/binder-control",
+        "/dev/binder",
+        "/dev/anbox-binder",
+        "/dev/vndbinder",
     ):
+        if Path(dev).exists():
+            return True, f"Detected ({dev})"
+    try:
+        fs_path = Path("/proc/filesystems")
+        if fs_path.is_file() and "binder" in fs_path.read_text(encoding="utf-8", errors="ignore"):
+            return True, "Detected (binderfs filesystem registered)"
+    except OSError:
+        pass
+    return (
+        False,
+        "No binder device or kernel module detected (/dev/binderfs/binder-control missing)",
+    )
+
+
+def _check_binder() -> DiagnosticCheck:
+    detected, detail = detect_binder_support()
+    if detected:
         return DiagnosticCheck(
             "Kernel Binder",
             "ok",
-            "Binder kernel support detected",
+            detail,
             check_id="binder",
         )
     return DiagnosticCheck(
         "Kernel Binder",
         "error",
-        "No binder device or kernel module detected (/dev/binderfs/binder-control missing)",
+        detail,
         check_id="binder",
         remediation="Install a binder-enabled kernel (e.g. linux-zen or binder_linux-dkms) and reboot.",
         fix_action="copy_binder_cmd",

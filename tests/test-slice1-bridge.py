@@ -162,7 +162,13 @@ def test_dbus_policy_is_user_scoped() -> None:
         encoding="utf-8"
     )
     assert '<policy context="default">' not in policy
-    assert '<policy user="@WAYDROID_AIO_USER@">' in policy
+    assert '<policy user="root">' in policy
+    assert "@WAYDROID_AIO_USER@" not in policy
+    bridge = (REPO_ROOT / "runtime" / "waydroid-aio-bridge").read_text(encoding="utf-8")
+    assert "id.waydro.Container.slot${slot}.conf" in bridge
+    assert "remove_slot_dbus_policy" in bridge
+    apprun = (REPO_ROOT / "runtime" / "AppRun").read_text(encoding="utf-8")
+    assert "id.waydro.Container.slot${_slot}.conf" in apprun
 
 
 def test_polkit_policy_file_exists_and_is_scoped() -> None:
@@ -883,3 +889,229 @@ def test_bridge_client_ping_session_rejects_mismatched_aio_home(tmp_path: Path) 
         return_value={"rc": 0, "aio_home": str(aio_a.resolve())}
     )
     assert asyncio.run(client.ping_session()) is True
+
+
+def test_slice1_path_control_chars_and_symlink_config_rejection(tmp_path: Path) -> None:
+    """Verify _assert_safe_path_chars rejects control chars and validate_instance_path rejects config symlinks."""
+    import subprocess
+
+    bridge = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+
+    # 1. Newline / CR / Tab / control characters rejected by _assert_safe_path_chars and _assert_no_symlink_ancestors
+    for bad in ("/tmp/a\nb", "/tmp/a\rb", "/tmp/a\tb", "/tmp/a\x1fb"):
+        res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1"; _assert_no_symlink_ancestors "$2"',
+                "--",
+                str(bridge),
+                bad,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0, f"Expected control-char path {bad!r} to be rejected"
+
+    # 2. Symlinks at waydroid.cfg, waydroid_base.prop, waydroid.prop, and host-permissions/* rejected
+    aio_home = tmp_path / "aio"
+    inst = aio_home / "instances" / "default"
+    (inst / "host-permissions").mkdir(parents=True)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x", encoding="utf-8")
+
+    for target in (
+        inst / "waydroid.cfg",
+        inst / "waydroid_base.prop",
+        inst / "waydroid.prop",
+        inst / "host-permissions" / "evil.xml",
+    ):
+        target.symlink_to(outside)
+        res = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source "$1"; validate_instance_path "$2" default',
+                "--",
+                str(bridge),
+                str(aio_home),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode != 0, f"Expected symlink {target} to be rejected"
+        target.unlink()
+
+
+def test_slice1_network_least_privilege_manifest_and_slot_isolation() -> None:
+    """Verify nftables drop, non-trusted firewalld, manifest bin/data & etc/lxc, slot ownership, and leases."""
+    bridge = (REPO_ROOT / "runtime" / "waydroid-aio-bridge").read_text(encoding="utf-8")
+    assert 'iifname "${bridge}" ct state established,related accept' in bridge
+    assert 'iifname "${bridge}" drop' in bridge
+    assert "--zone=trusted" not in bridge
+    assert "--zone=waydroid-aio" in bridge
+    assert "claim_slot_owner()" in bridge
+    assert "assert_slot_owner()" in bridge
+    assert "owner.uid" in bridge
+    assert "/run/waydroid-aio/serve-leases" in bridge
+    assert (
+        '_prune_unreferenced_staged_appdirs "/run/waydroid-aio/staged-appdir" "$appdir"' in bridge
+    )
+    assert "preserve_ownership: bool = False" in bridge
+    assert "preserve_ownership=True" in bridge
+    assert "os.O_NONBLOCK" in bridge
+
+    p4 = (REPO_ROOT / "patches" / "waydroid" / "04-multi-instance-dbus-lxc.patch").read_text(
+        encoding="utf-8"
+    )
+    assert "_assert_safe_lxc_path" in p4
+    assert "wd_parts = wd.split" in p4
+    assert "Wayland display directory must be a non-symlink directory" in p4
+
+    p6 = (REPO_ROOT / "patches" / "waydroid" / "06-per-instance-net.patch").read_text(
+        encoding="utf-8"
+    )
+    assert "ct state established,related accept" in p6
+    assert "iifname ${LXC_BRIDGE} drop" in p6
+
+    packager = (REPO_ROOT / "packaging" / "make-aio-appimage.sh").read_text(encoding="utf-8")
+    assert 'if [ -d "bin/data" ]' in packager
+    assert 'if [ -d "etc/lxc" ]' in packager
+    assert "bin/data/" in packager
+    assert "etc/lxc/" in packager
+
+
+def test_slice1_run_ext_tx_fails_fast_on_missing_cp_to_data_and_bad_hardlink(
+    tmp_path: Path,
+) -> None:
+    """Verify validate_plan fails fast on missing cp_to_data source and invalid extract_overlay hardlinks."""
+    import io
+    import json
+    import subprocess
+    import tarfile
+
+    bridge = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+    appdir = tmp_path / "AppDir"
+    (appdir / "bin").mkdir(parents=True)
+    aio_home = tmp_path / "aio"
+    inst_dir = aio_home / "instances" / "inst1"
+    for sub in ("overlay", "overlay_rw", "data"):
+        (inst_dir / sub).mkdir(parents=True)
+    cache_dir = aio_home / "cache"
+    cache_dir.mkdir(parents=True)
+
+    # 1. Missing cp_to_data source must fail fast in dry-run
+    missing_plan = cache_dir / "missing_cp.json"
+    missing_plan.write_text(
+        json.dumps(
+            {
+                "steps": [
+                    {
+                        "action": "cp_to_data",
+                        "src": str(cache_dir / "does-not-exist.bin"),
+                        "dest": "local/tmp/out.bin",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_cp = subprocess.run(
+        [
+            "bash",
+            str(bridge),
+            "run-ext-tx",
+            "--appdir",
+            str(appdir),
+            "--aio-home",
+            str(aio_home),
+            "--instance",
+            "inst1",
+            "--slot",
+            "0",
+            "--plan",
+            str(missing_plan),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_cp.returncode != 0
+    assert "does not exist" in res_cp.stderr
+
+    # 2. Hardlink targeting missing file in extract_overlay must fail
+    bad_hl_tar = cache_dir / "bad_hl.tar.gz"
+    with tarfile.open(bad_hl_tar, "w:gz") as tf:
+        hl = tarfile.TarInfo(name="system/bin/link")
+        hl.type = tarfile.LNKTYPE
+        hl.linkname = "system/bin/nonexistent"
+        tf.addfile(hl)
+    bad_hl_plan = cache_dir / "bad_hl.json"
+    bad_hl_plan.write_text(
+        json.dumps({"steps": [{"action": "extract_overlay", "archive": str(bad_hl_tar)}]}),
+        encoding="utf-8",
+    )
+    res_hl = subprocess.run(
+        [
+            "bash",
+            str(bridge),
+            "run-ext-tx",
+            "--appdir",
+            str(appdir),
+            "--aio-home",
+            str(aio_home),
+            "--instance",
+            "inst1",
+            "--slot",
+            "0",
+            "--plan",
+            str(bad_hl_plan),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_hl.returncode != 0
+    assert "hardlink" in res_hl.stderr.lower()
+
+    # 3. Valid hardlink targeting regular file in same archive must pass
+    good_hl_tar = cache_dir / "good_hl.tar.gz"
+    with tarfile.open(good_hl_tar, "w:gz") as tf:
+        reg = tarfile.TarInfo(name="system/bin/real")
+        reg.size = 3
+        tf.addfile(reg, io.BytesIO(b"abc"))
+        hl = tarfile.TarInfo(name="system/bin/link")
+        hl.type = tarfile.LNKTYPE
+        hl.linkname = "system/bin/real"
+        tf.addfile(hl)
+    good_hl_plan = cache_dir / "good_hl.json"
+    good_hl_plan.write_text(
+        json.dumps({"steps": [{"action": "extract_overlay", "archive": str(good_hl_tar)}]}),
+        encoding="utf-8",
+    )
+    res_good = subprocess.run(
+        [
+            "bash",
+            str(bridge),
+            "run-ext-tx",
+            "--appdir",
+            str(appdir),
+            "--aio-home",
+            str(aio_home),
+            "--instance",
+            "inst1",
+            "--slot",
+            "0",
+            "--plan",
+            str(good_hl_plan),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_good.returncode == 0, res_good.stderr

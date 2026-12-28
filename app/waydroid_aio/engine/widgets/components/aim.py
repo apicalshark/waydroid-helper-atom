@@ -924,7 +924,7 @@ class Aim(BaseWidget):
         elif self.final_keys:
             used_key = str(next(iter(self.final_keys)))
         else:
-            used_key = "未知按键"
+            used_key = _("Unknown Key")
 
         if self.get_config_value("hold_to_look"):
             asyncio.create_task(self._enter_aiming_state())
@@ -1017,7 +1017,7 @@ class Aim(BaseWidget):
         return [
             {
                 "id": "aim_center",
-                "name": "瞄准区域",
+                "name": pgettext("Controller Widgets", "Aim Area"),
                 "bounds": (
                     int(circle_left),
                     int(circle_top),

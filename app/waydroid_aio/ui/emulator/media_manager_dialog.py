@@ -18,6 +18,8 @@ from waydroid_aio.core.transfer_coordinator import (
     build_breadcrumbs,
 )
 from waydroid_aio.core.xapk_service import SUPPORTED_EXTENSIONS
+from waydroid_aio.ui.a11y import set_accessible_label
+from waydroid_aio.ui.dialogs import present_toast
 
 ANDROID_LOCATIONS: list[tuple[str, str, str]] = [
     ("sdcard", _("Android Storage (/sdcard)"), "/sdcard"),
@@ -63,6 +65,7 @@ class MediaManagerDialog(Adw.Dialog):
         self._current_remote: str | None = "/sdcard"
         self._search_query: str = ""
         self._selected_remote_paths: set[str] = set()
+        self._row_checks: list[Gtk.CheckButton] = []
         self._refresh_gen: int = 0
         self._apps_gen: int = 0
         self._include_system_apps: bool = False
@@ -161,7 +164,9 @@ class MediaManagerDialog(Adw.Dialog):
             icon_name="folder-new-symbolic",
             tooltip_text=_("New Folder"),
         )
+        set_accessible_label(mkdir_btn, _("New Folder"))
         mkdir_btn.connect("clicked", lambda *_: self._prompt_mkdir())
+        self._mkdir_btn = mkdir_btn
         action_row.append(mkdir_btn)
 
         self._search_entry = Gtk.SearchEntry(
@@ -176,10 +181,12 @@ class MediaManagerDialog(Adw.Dialog):
             icon_name="folder-open-symbolic",
             tooltip_text=_("Open Host Shared Folder"),
         )
+        set_accessible_label(open_host_btn, _("Open Host Shared Folder"))
         open_host_btn.connect("clicked", lambda *_: self._open_host_shared_folder())
         action_row.append(open_host_btn)
 
         refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh"))
+        set_accessible_label(refresh_btn, _("Refresh"))
         refresh_btn.connect("clicked", lambda *_: asyncio.create_task(self.refresh()))
         action_row.append(refresh_btn)
 
@@ -287,6 +294,7 @@ class MediaManagerDialog(Adw.Dialog):
         bar.append(sys_check)
 
         refresh_apps = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh Apps"))
+        set_accessible_label(refresh_apps, _("Refresh Apps"))
         refresh_apps.connect("clicked", lambda *_: asyncio.create_task(self.refresh_apps()))
         bar.append(refresh_apps)
         box.append(bar)
@@ -407,11 +415,15 @@ class MediaManagerDialog(Adw.Dialog):
         if failed:
             task = failed[-1]
             self._banner_task_id = task.id
-            self._banner_mode = "retry"
             self.transfer_banner.set_title(
                 _("Failed: {label} — {err}").format(label=task.label, err=task.error)
             )
-            self.transfer_banner.set_button_label(_("Retry"))
+            if task.retryable:
+                self._banner_mode = "retry"
+                self.transfer_banner.set_button_label(_("Retry"))
+            else:
+                self._banner_mode = "dismiss"
+                self.transfer_banner.set_button_label(_("Dismiss"))
             self.transfer_banner.set_revealed(True)
             return
         self._banner_task_id = None
@@ -419,12 +431,12 @@ class MediaManagerDialog(Adw.Dialog):
         self.transfer_banner.set_revealed(False)
 
     def _on_banner_action(self, *_args) -> None:
-        if not self._banner_task_id:
-            return
-        if self._banner_mode == "cancel":
+        if self._banner_mode == "cancel" and self._banner_task_id:
             self.coordinator.cancel_task(self._banner_task_id)
-        elif self._banner_mode == "retry":
+        elif self._banner_mode == "retry" and self._banner_task_id:
             self.coordinator.retry_task(self._banner_task_id)
+        elif self._banner_mode == "dismiss":
+            self.coordinator.clear_finished()
 
     def _on_transfer_completed(self, task: TransferTask) -> None:
         if task.kind == "push":
@@ -490,7 +502,7 @@ class MediaManagerDialog(Adw.Dialog):
             asyncio.create_task(self.refresh())
 
     def _toast(self, msg: str) -> None:
-        self.toast_overlay.add_toast(Adw.Toast.new(msg))
+        present_toast(self.toast_overlay, msg)
 
     def _open_host_shared_folder(self) -> None:
         self.local_media_dir.mkdir(parents=True, exist_ok=True)
@@ -511,7 +523,11 @@ class MediaManagerDialog(Adw.Dialog):
         if 0 <= idx < len(self._nav_entries):
             self._current_key, self._current_root = self._nav_entries[idx]
             self._current_remote = self._current_root
+            is_remote = self._current_remote is not None
             self._search_query = ""
+            self._search_entry.set_text("")
+            self._mkdir_btn.set_sensitive(is_remote)
+            self._search_entry.set_sensitive(is_remote)
             self._selected_remote_paths.clear()
             self._update_batch_bar()
             asyncio.create_task(self.refresh())
@@ -624,6 +640,7 @@ class MediaManagerDialog(Adw.Dialog):
                 self._update_batch_bar()
 
             check.connect("toggled", _on_select)
+            self._row_checks.append(check)
 
             if entry.is_dir:
                 row = Adw.ActionRow(
@@ -638,6 +655,7 @@ class MediaManagerDialog(Adw.Dialog):
                     tooltip_text=_("Open Folder"),
                     valign=Gtk.Align.CENTER,
                 )
+                set_accessible_label(open_btn, _("Open Folder"))
                 open_btn.add_css_class("flat")
                 open_btn.connect("clicked", lambda _b, p=entry.path: self._navigate_remote(p))
                 row.connect("activated", lambda _r, p=entry.path: self._navigate_remote(p))
@@ -661,6 +679,7 @@ class MediaManagerDialog(Adw.Dialog):
                 tooltip_text=_("Rename"),
                 valign=Gtk.Align.CENTER,
             )
+            set_accessible_label(ren_btn, _("Rename"))
             ren_btn.add_css_class("flat")
             ren_btn.connect(
                 "clicked", lambda _b, p=entry.path, n=entry.name: self._prompt_rename(p, n)
@@ -672,6 +691,7 @@ class MediaManagerDialog(Adw.Dialog):
                 tooltip_text=_("Delete"),
                 valign=Gtk.Align.CENTER,
             )
+            set_accessible_label(del_btn, _("Delete"))
             del_btn.add_css_class("flat")
             del_btn.connect(
                 "clicked", lambda _b, p=entry.path, n=entry.name: self._confirm_delete(p, n)
@@ -745,6 +765,7 @@ class MediaManagerDialog(Adw.Dialog):
                 tooltip_text=_("Launch App"),
                 valign=Gtk.Align.CENTER,
             )
+            set_accessible_label(launch_btn, _("Launch App"))
             launch_btn.add_css_class("flat")
             launch_btn.connect(
                 "clicked", lambda _b, a=app: asyncio.create_task(self._launch_app(a))
@@ -756,6 +777,7 @@ class MediaManagerDialog(Adw.Dialog):
                 tooltip_text=_("Force Stop"),
                 valign=Gtk.Align.CENTER,
             )
+            set_accessible_label(stop_btn, _("Force Stop"))
             stop_btn.add_css_class("flat")
             stop_btn.connect(
                 "clicked", lambda _b, a=app: asyncio.create_task(self._force_stop_app(a))
@@ -767,6 +789,7 @@ class MediaManagerDialog(Adw.Dialog):
                 tooltip_text=_("Clear Cache (preserves login & data)"),
                 valign=Gtk.Align.CENTER,
             )
+            set_accessible_label(cache_btn, _("Clear Cache"))
             cache_btn.add_css_class("flat")
             cache_btn.connect(
                 "clicked", lambda _b, a=app: asyncio.create_task(self._clear_app_cache(a))
@@ -778,6 +801,7 @@ class MediaManagerDialog(Adw.Dialog):
                 tooltip_text=_("Export Desktop Shortcut"),
                 valign=Gtk.Align.CENTER,
             )
+            set_accessible_label(shortcut_btn, _("Export Desktop Shortcut"))
             shortcut_btn.add_css_class("flat")
             shortcut_btn.connect("clicked", lambda _b, a=app: self._export_shortcut(a))
             row.add_suffix(shortcut_btn)
@@ -795,6 +819,7 @@ class MediaManagerDialog(Adw.Dialog):
                     tooltip_text=_("Uninstall"),
                     valign=Gtk.Align.CENTER,
                 )
+                set_accessible_label(uninst_btn, _("Uninstall"))
                 uninst_btn.add_css_class("flat")
                 uninst_btn.connect("clicked", lambda _b, a=app: self._confirm_uninstall_app(a))
                 row.add_suffix(uninst_btn)
@@ -824,6 +849,7 @@ class MediaManagerDialog(Adw.Dialog):
             self._toast(_("Clear cache failed: {err}").format(err=exc))
 
     def _clear_list(self) -> None:
+        self._row_checks.clear()
         while child := self.file_list.get_first_child():
             self.file_list.remove(child)
 
@@ -1086,6 +1112,8 @@ class MediaManagerDialog(Adw.Dialog):
                     for rf in targets:
                         self.coordinator.enqueue_pull(rf, dest)
                     self._selected_remote_paths.clear()
+                    for chk in list(self._row_checks):
+                        chk.set_active(False)
                     self._update_batch_bar()
             except GLib.Error:
                 pass

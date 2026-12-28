@@ -20,7 +20,13 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from waydroid_aio.build_features import GAMEPAD
 from waydroid_aio.core.atomic_fs import atomic_write_json
-from waydroid_aio.core.boot_state import BootPhase, BootState, BootStateMachine, RecoveryAction
+from waydroid_aio.core.boot_state import (
+    BootPhase,
+    BootState,
+    BootStateMachine,
+    RecoveryAction,
+    map_boot_error,
+)
 from waydroid_aio.core.bridge_client import BridgeClient
 from waydroid_aio.core.eco_mode import EcoModeController, apply_fps_limit
 from waydroid_aio.core.extensions.repository import ExtensionRepository
@@ -57,6 +63,7 @@ from waydroid_aio.engine.mapping_window_base import MappingWindowBase
 from waydroid_aio.engine.viewport import EmulatorViewport
 from waydroid_aio.ui.a11y import set_accessible_label
 from waydroid_aio.ui.diagnostics_dialog import DiagnosticsDialog
+from waydroid_aio.ui.dialogs import present_toast
 from waydroid_aio.ui.manager.gsf_dialog import GsfDialog
 from waydroid_aio.ui.shortcuts import (
     EMULATOR_SHORTCUTS,
@@ -446,12 +453,13 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         if not hasattr(self, "toast_overlay") or self.toast_overlay is None:
             super().show_notification(text, duration_ms=duration_ms)
             return
-        toast = Adw.Toast.new(text)
-        toast.set_timeout(max(1, round(duration_ms / 1000)))
-        if action_label and on_action is not None:
-            toast.set_button_label(action_label)
-            toast.connect("button-clicked", lambda *_: on_action())
-        self.toast_overlay.add_toast(toast)
+        present_toast(
+            self.toast_overlay,
+            text,
+            timeout=max(1, round(duration_ms / 1000)),
+            button_label=action_label,
+            on_button=on_action,
+        )
 
     def open_shortcuts_dialog(self) -> None:
         present_shortcuts_dialog(self, on_fallback_toast=self.show_notification)
@@ -735,7 +743,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             raise ConnectionError(_("Android input disconnected."))
         except Exception as error:
             logger.exception("Embedded display on %s: %s", self.session.socket, error)
-            self.boot_state.fail(str(error) or _("Timed out waiting for Waydroid."))
+            title, description, detail = map_boot_error(error, operation="start")
+            self.boot_state.fail(description, title=title, error_detail=detail)
         finally:
             self.fixed.set_visible(False)
             self.viewport.set_mapping_input(False)
@@ -772,6 +781,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         hud.set_paused(should_pause)
 
     def _sync_host_clipboard_to_android(self) -> None:
+        if not self._clipboard_sync_enabled:
+            return
         if self.server is None or not self.server.connected_event.is_set():
             return
         try:
@@ -781,6 +792,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             clipboard = display.get_clipboard()
 
             def _on_read(cb, result) -> None:
+                if not self._clipboard_sync_enabled:
+                    return
                 try:
                     text = cb.read_text_finish(result)
                 except GLib.Error:
@@ -980,6 +993,12 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         if hasattr(self, "get_visible_dialog") and self.get_visible_dialog():
             return False
         mods = state & Gtk.accelerator_get_default_mod_mask()
+        if keyval == Gdk.KEY_F1 and mods == Gdk.ModifierType.SHIFT_MASK:
+            if self.profiles.edit:
+                self.request_cancel_profile()
+            else:
+                self.edit_profile()
+            return True
         if self.profiles.edit:
             if keyval == Gdk.KEY_Menu or (
                 keyval == Gdk.KEY_F10 and mods & Gdk.ModifierType.SHIFT_MASK
@@ -998,6 +1017,21 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 self.clear_all_selections()
                 return True
             return False
+        if keyval == Gdk.KEY_F1 and mods == Gdk.ModifierType(0):
+            if hasattr(self.toolbar, "mapping"):
+                self.toolbar.mapping.popup()
+            return True
+        if keyval == Gdk.KEY_F3 and mods == Gdk.ModifierType(0):
+            self.toggle_perf_hud()
+            return True
+        if keyval in (Gdk.KEY_r, Gdk.KEY_R) and mods == Gdk.ModifierType.CONTROL_MASK:
+            self.run_device_action(self.tools.rotate)
+            return True
+        if keyval == Gdk.KEY_question and (mods & ~Gdk.ModifierType.SHIFT_MASK) == (
+            Gdk.ModifierType.CONTROL_MASK
+        ):
+            self.open_shortcuts_dialog()
+            return True
         if (
             not self.key_mapping_handler.ime_visible
             and mods & Gdk.ModifierType.CONTROL_MASK
@@ -1236,6 +1270,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 bridge=self.bridge,
                 is_running=True,
                 get_serial=lambda: getattr(self.scrcpy_lifecycle.adb_helper, "serial", None),
+                is_eco_active=lambda: self._eco_mode,
                 on_display_mode_saved=self._persist_display_mode_to_store,
                 on_clipboard_sync_changed=self._set_clipboard_sync_enabled,
                 on_instance_updated=self._on_instance_config_updated,
@@ -1302,6 +1337,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         if self._transfer_banner_mode == "cancel" and self._transfer_banner_task_id:
             self.transfer_coordinator.cancel_task(self._transfer_banner_task_id)
         elif self._transfer_banner_mode == "dismiss":
+            self.transfer_coordinator.clear_finished()
             self.transfer_banner.set_revealed(False)
 
     def _on_transfer_completed(self, task) -> None:
@@ -1349,6 +1385,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         clipboard.read_text_async(None, self._on_host_clipboard_text_ready)
 
     def _on_host_clipboard_text_ready(self, clipboard: Gdk.Clipboard, result) -> None:
+        if not self._clipboard_sync_enabled:
+            return
         try:
             text = clipboard.read_text_finish(result)
         except Exception:
@@ -1376,7 +1414,9 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self.toolbar.set_mute_state(self.eco_controller.muted)
         if not result.limits_ok:
             self.show_notification(
-                _("Eco Mode failed: {err}").format(err=result.error or _("cgroup v2 error")),
+                _("Eco Mode failed: {err}").format(
+                    err=result.error or _("Could not apply resource limits")
+                ),
                 duration_ms=5000,
             )
             return
@@ -1448,16 +1488,30 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self.show_notification(_("Recording paused") if paused else _("Recording resumed"))
 
     def open_recording_settings(self) -> None:
-        from waydroid_aio.core.screen_recorder import AUDIO_MODES, RecordingConfig
+        from waydroid_aio.core.screen_recorder import (
+            AUDIO_MODES,
+            RecordingConfig,
+            is_ffmpeg_available,
+        )
 
         cfg = self.tools.read_recording_config()
+        ffmpeg_ok = is_ffmpeg_available()
         dialog = Adw.Dialog(
             title=_("Screen Recording Settings"),
             content_width=440,
-            content_height=340,
+            content_height=360 if not ffmpeg_ok else 340,
         )
         toolbar_view = Adw.ToolbarView()
         toolbar_view.add_top_bar(Adw.HeaderBar())
+        if not ffmpeg_ok:
+            banner = Adw.Banner(
+                title=_(
+                    "ffmpeg is not installed — host audio and unlimited recording are unavailable "
+                    "(using legacy 3-minute mode)."
+                ),
+                revealed=True,
+            )
+            toolbar_view.add_top_bar(banner)
         page = Adw.PreferencesPage()
         group = Adw.PreferencesGroup(
             title=_("Host Recording (ffmpeg + PipeWire)"),
@@ -1475,16 +1529,19 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             model=Gtk.StringList.new(audio_labels),
             selected=AUDIO_MODES.index(cfg.audio_mode) if cfg.audio_mode in AUDIO_MODES else 1,
         )
+        audio_row.set_sensitive(ffmpeg_ok)
         group.add(audio_row)
 
         fps_row = Adw.SpinRow.new_with_range(15, 60, 5)
         fps_row.set_title(_("Frame Rate (FPS)"))
         fps_row.set_value(cfg.fps)
+        fps_row.set_sensitive(ffmpeg_ok)
         group.add(fps_row)
 
         bitrate_row = Adw.SpinRow.new_with_range(1000, 50000, 1000)
         bitrate_row.set_title(_("Video Bitrate (kbps)"))
         bitrate_row.set_value(cfg.bitrate_kbps)
+        bitrate_row.set_sensitive(ffmpeg_ok)
         group.add(bitrate_row)
 
         page.add(group)
@@ -1661,20 +1718,50 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             self.show_notification(str(exc))
 
     async def stop_container_and_unmount(self) -> None:
+        if self.profiles.edit and self.profiles.dirty():
+
+            def _resume_stop() -> None:
+                asyncio.create_task(self.stop_container_and_unmount())
+
+            self.request_cancel_profile(on_resolved=_resume_stop)
+            return
         cfg = self.instance_config or InstanceConfig(
             id=self.instance_id, name=self.instance_name, slot=self.slot
         )
-        self.show_notification(_("Stopping container and unmounting {name}…").format(name=cfg.name))
-        try:
-            await self.session.close()
-        except Exception:
-            pass
+        decision: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        dialog = Adw.AlertDialog(
+            heading=_("Stop Android Instance?"),
+            body=_(
+                "Stopping '{name}' will close all open Android apps and shut down this Android Instance."
+            ).format(name=cfg.name),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("stop", _("Stop Instance"))
+        dialog.set_response_appearance("stop", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        def _respond(_dlg, response: str) -> None:
+            if not decision.done():
+                decision.set_result(response == "stop")
+
+        dialog.connect("response", _respond)
+        dialog.present(self)
+        if not await decision:
+            return
+
+        self.show_notification(_("Stopping Android Instance {name}…").format(name=cfg.name))
         try:
             await self.bridge.stop_instance(cfg)
         except Exception as exc:
             logger.error("Host Bridge stop-instance failed: %s", exc)
-            self.show_notification(str(exc))
+            _title, description, detail = map_boot_error(exc, operation="stop")
+            self.show_notification(description or detail, duration_ms=5000)
             return
+        try:
+            await self.session.close()
+        except Exception:
+            pass
         self.request_shutdown()
 
     def open_diagnostics(self) -> None:
@@ -1819,7 +1906,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             except OSError:
                 pass
 
-    def set_always_on_top(self, enabled: bool) -> None:
+    def set_always_on_top(self, enabled: bool) -> bool:
         session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
         if session_type == "x11":
             import shutil
@@ -1836,12 +1923,13 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                         stderr=subprocess.DEVNULL,
                         env=env,
                     )
-                    return
+                    return True
                 except OSError:
                     pass
         self.show_notification(
             _("Always on Top requires X11 or your compositor's window menu on Wayland.")
         )
+        return False
 
     def trigger_boss_key(self) -> None:
         target_hidden = not self._boss_hidden
@@ -1968,7 +2056,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 self.start_android()
         except Exception as error:
             logger.exception("Could not restart embedded Waydroid")
-            self.boot_state.fail(str(error) or _("Could not restart Android Instance."))
+            title, description, detail = map_boot_error(error, operation="restart")
+            self.boot_state.fail(description, title=title, error_detail=detail)
         finally:
             self.restarting = False
 

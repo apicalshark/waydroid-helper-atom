@@ -5,6 +5,7 @@ project('waydroid-aio',
 )
 
 gnome = import('gnome')
+i18n = import('i18n')
 python = import('python')
 
 app_id = 'io.github.waydroid_aio.Desktop'
@@ -74,6 +75,7 @@ install_subdir(
 )
 
 subdir('data')
+subdir('po')
 
 gnome.post_install(
   glib_compile_schemas: true,

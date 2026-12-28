@@ -16,16 +16,19 @@ if BUILD_APPIMAGE == "True":
     pkgdatadir = os.path.join(prefix, os.path.relpath("@pkgdatadir@", "@prefix@"))
     datadir = os.path.join(prefix, os.path.relpath("@datadir@", "@prefix@"))
     libdir = os.path.join(prefix, os.path.relpath("@libdir@", "@prefix@"))
+    localedir = os.path.join(prefix, os.path.relpath("@localedir@", "@prefix@"))
 else:
     pkgdatadir = "@pkgdatadir@"
     datadir = "@datadir@"
     libdir = "@libdir@"
+    localedir = "@localedir@"
 
 if pkgdatadir not in sys.path:
     sys.path.insert(0, pkgdatadir)
 
 os.environ.setdefault("PKGDATADIR", pkgdatadir)
 os.environ.setdefault("WAYDROID_AIO_LIBDIR", libdir)
+os.environ.setdefault("WAYDROID_AIO_LOCALEDIR", localedir)
 os.environ.setdefault("WAYDROID_AIO_VERSION", VERSION)
 
 if os.path.isfile(os.path.join(datadir, "glib-2.0", "schemas", "gschemas.compiled")):

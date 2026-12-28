@@ -9,15 +9,29 @@ import sys
 from pathlib import Path
 
 from waydroid_aio.build_features import APP_ID, LIBDIR, PKGDATADIR, VERSION
+from waydroid_aio.core.i18n import init_i18n
 from waydroid_aio.core.instance_store import InstanceStore
 from waydroid_aio.core.log import logger
 
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+class _NonExitingArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser variant that raises ArgumentError instead of exiting the process."""
+
+    def error(self, message: str) -> None:  # type: ignore[override]
+        raise argparse.ArgumentError(None, message)
+
+
+def parse_args(
+    argv: list[str] | None = None,
+    *,
+    exit_on_error: bool = True,
+) -> argparse.Namespace:
     """Parse CLI arguments for Instance Manager (default) or Emulator Window mode."""
-    parser = argparse.ArgumentParser(
+    parser_cls = argparse.ArgumentParser if exit_on_error else _NonExitingArgumentParser
+    parser = parser_cls(
         prog="waydroid-aio",
         description="Waydroid AIO Desktop — Multi-instance Android environment",
+        exit_on_error=exit_on_error,
     )
     parser.add_argument(
         "--instance",
@@ -158,10 +172,68 @@ def load_gresource(pkgdatadir: str | None = None) -> bool:
     return False
 
 
+def resolve_command_line_paths(files: list[str], cwd: str | None) -> list[Path]:
+    """Resolve forwarded CLI file paths against the remote caller's working directory."""
+    resolved: list[Path] = []
+    for raw in files:
+        if not raw:
+            continue
+        path = Path(raw)
+        if not path.is_absolute() and cwd:
+            path = Path(cwd) / path
+        resolved.append(path)
+    return resolved
+
+
+def build_forwarded_argv(prog: str, package: str | None, files: list[str]) -> list[str]:
+    """Build argv forwarded to Gio.Application.run with `--` before positional file paths."""
+    run_argv = [prog]
+    if package:
+        run_argv.extend(["--package", package])
+    if files:
+        run_argv.append("--")
+        run_argv.extend(files)
+    return run_argv
+
+
+def dispatch_command_line(
+    raw_argv: list[str],
+    *,
+    cwd: str | None,
+    ensure_window,
+    printerr=None,
+) -> int:
+    """Parse and dispatch a remote/local Gio.ApplicationCommandLine without exiting the primary."""
+    try:
+        cli_args = parse_args(raw_argv[1:] if len(raw_argv) > 1 else [], exit_on_error=False)
+    except argparse.ArgumentError as exc:
+        if callable(printerr):
+            printerr(f"{exc}\n")
+        return 2
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 0
+
+    win = ensure_window()
+    if cli_args.files:
+        paths = resolve_command_line_paths(cli_args.files, cwd)
+        open_handler = getattr(win, "handle_open_files", None)
+        if paths and callable(open_handler):
+            open_handler(paths)
+    if cli_args.package:
+        pkg_handler = getattr(win, "handle_launch_package", None)
+        if callable(pkg_handler):
+            pkg_handler(cli_args.package)
+    return 0
+
+
 def _resolve_instance_and_slot(
-    instance_arg: str | None, slot_arg: int, *, emulator_flag: bool
+    instance_arg: str | None,
+    slot_arg: int,
+    *,
+    emulator_flag: bool,
+    package_arg: str | None = None,
 ) -> tuple[str | None, int]:
-    if instance_arg is None and not emulator_flag:
+    if instance_arg is None and not emulator_flag and not package_arg:
         return None, 0
     target_id = instance_arg or os.environ.get("WAYDROID_AIO_INSTANCE") or "default"
     slot = slot_arg
@@ -236,12 +308,13 @@ def clean_owned_graphics_env(env: dict[str, str] | None = None) -> dict[str, str
 
 def main(argv: list[str] | None = None) -> int:
     """Run Waydroid AIO Desktop in Instance Manager or Emulator Window mode."""
+    init_i18n()
     args = parse_args(argv)
     configure_portable_env()
     configure_gi_typelib_path()
 
     instance_id, slot = _resolve_instance_and_slot(
-        args.instance, args.slot, emulator_flag=args.emulator
+        args.instance, args.slot, emulator_flag=args.emulator, package_arg=args.package
     )
     app_id = resolve_application_id(instance_id, slot)
 
@@ -295,19 +368,12 @@ def main(argv: list[str] | None = None) -> int:
     def on_command_line(
         application: Adw.Application, command_line: Gio.ApplicationCommandLine
     ) -> int:
-        raw_argv = command_line.get_arguments()
-        cli_args = parse_args(raw_argv[1:] if len(raw_argv) > 1 else [])
-        win = _ensure_window(application)
-        if cli_args.files:
-            paths = [Path(p) for p in cli_args.files if p]
-            open_handler = getattr(win, "handle_open_files", None)
-            if paths and callable(open_handler):
-                open_handler(paths)
-        if cli_args.package:
-            pkg_handler = getattr(win, "handle_launch_package", None)
-            if callable(pkg_handler):
-                pkg_handler(cli_args.package)
-        return 0
+        return dispatch_command_line(
+            command_line.get_arguments(),
+            cwd=command_line.get_cwd(),
+            ensure_window=lambda: _ensure_window(application),
+            printerr=command_line.printerr_literal,
+        )
 
     app.connect("startup", on_startup)
     app.connect("activate", on_activate)
@@ -321,11 +387,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
 
-    run_argv = [sys.argv[0]]
-    if args.package:
-        run_argv.extend(["--package", args.package])
-    if args.files:
-        run_argv.extend(args.files)
+    run_argv = build_forwarded_argv(sys.argv[0], args.package, list(args.files))
     return int(app.run(run_argv))
 
 

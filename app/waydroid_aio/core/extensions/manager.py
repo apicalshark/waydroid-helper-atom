@@ -1007,14 +1007,14 @@ class ExtensionManager:
         self._emit("operation-log", extension_id, line)
 
     def _fail_operation(self, extension_id: str, release_id: str, error: Exception) -> None:
-        self._emit_log(extension_id, f"ERROR: {error}")
-        last = self.get_last_progress(extension_id)
-        stage = "cancelled" if isinstance(error, ExtensionCancelledError) else "failed"
-        msg = (
-            str(error)
-            if isinstance(error, ExtensionCancelledError)
-            else _("Operation failed: {0}").format(error)
+        is_cancelled = isinstance(error, ExtensionCancelledError)
+        self._emit_log(
+            extension_id,
+            f"CANCELLED: {error}" if is_cancelled else f"ERROR: {error}",
         )
+        last = self.get_last_progress(extension_id)
+        stage = "cancelled" if is_cancelled else "failed"
+        msg = str(error) if is_cancelled else _("Operation failed: {0}").format(error)
         self._emit_progress(
             extension_id,
             release_id,
@@ -1026,7 +1026,10 @@ class ExtensionManager:
         self._active_op = None
         self._op_state = None
         self._cancel_requested = False
-        self._emit("operation-failed", extension_id, release_id, str(error))
+        if is_cancelled:
+            self._emit("operation-cancelled", extension_id, release_id, str(error))
+        else:
+            self._emit("operation-failed", extension_id, release_id, str(error))
 
     async def clear_cache(self) -> int:
         """Clear cached extension archives and return reclaimed bytes."""
@@ -1468,14 +1471,100 @@ class ExtensionManager:
         confirmed_plan: OperationPlan | None = None,
     ) -> OperationPlan:
         if confirmed_plan is None:
-            confirmed_plan = await self.prepare_install(extension_id, release_id)
-
+            # Lock ordering: acquire _fetch_lock before _lock.
+            async with self._fetch_lock:
+                async with self._lock:
+                    return await self._install_release_locked(
+                        extension_id,
+                        release_id,
+                        remove_conflicts=remove_conflicts,
+                        restore_seccomp=restore_seccomp,
+                        confirmed_plan=None,
+                    )
         async with self._lock:
-            plan = self.plan_install(extension_id, release_id)
-            if plan != confirmed_plan:
-                raise RuntimeError(_("The installation plan changed. Select the release again."))
+            return await self._install_release_locked(
+                extension_id,
+                release_id,
+                remove_conflicts=remove_conflicts,
+                restore_seccomp=restore_seccomp,
+                confirmed_plan=confirmed_plan,
+            )
+
+    async def _install_release_locked(
+        self,
+        extension_id: str,
+        release_id: str,
+        *,
+        remove_conflicts: bool = True,
+        restore_seccomp: tuple[str, ...] = (),
+        confirmed_plan: OperationPlan | None = None,
+    ) -> OperationPlan:
+        self._cancel_requested = False
+        initial_ext = self.catalog.get_extension(extension_id)
+        initial_name = initial_ext.name if initial_ext is not None else extension_id
+        self._active_op = (extension_id, release_id, OperationKind.INSTALL.value)
+        self._op_state = ExtensionOperationState(
+            extension_id=extension_id,
+            extension_name=initial_name,
+            release_id=release_id,
+            kind=OperationKind.INSTALL.value,
+            stage="preparing" if confirmed_plan is None else "downloading",
+            message=(
+                _("Preparing {0}…").format(initial_name)
+                if confirmed_plan is None
+                else _("Starting {0}…").format(initial_name)
+            ),
+            fraction=0.0,
+            cancellable=True,
+        )
+        self._operation_logs[extension_id] = []
+        self._emit("operation-started", extension_id, release_id, OperationKind.INSTALL.value)
+
+        work_dir = None
+        active_release_id = release_id
+        try:
+            if confirmed_plan is None:
+                self._check_safe_cancel()
+                self._emit_progress(
+                    extension_id,
+                    release_id,
+                    "preparing",
+                    _("Refreshing extension metadata for {0}…").format(initial_name),
+                    0.01,
+                    cancellable=True,
+                )
+                try:
+                    catalog = await self.repository.fetch_remote_index()
+                except Exception as exc:
+                    logger.error("Failed to refresh v2 extension catalog: %s", exc)
+                    self.error_message = str(exc)
+                    if self.state != ExtensionManagerState.READY:
+                        self.state = ExtensionManagerState.ERROR
+                    message = _("Could not refresh the extension catalog.")
+                    raise RuntimeError(f"{message}\n{exc}") from exc
+
+                self._check_safe_cancel()
+                try:
+                    _ext, fetched_rel = self._lookup_release(catalog, extension_id, release_id)
+                except KeyError:
+                    await self._commit_catalog(catalog)
+                    raise
+
+                hooks = await self.repository.fetch_release_hooks(fetched_rel)
+                self._check_safe_cancel()
+                fresh_catalog = catalog.with_release_hooks(extension_id, release_id, hooks)
+                await self._commit_catalog(fresh_catalog)
+                plan = self.plan_install(extension_id, release_id)
+            else:
+                plan = self.plan_install(extension_id, release_id)
+                if plan != confirmed_plan:
+                    raise RuntimeError(
+                        _("The installation plan changed. Select the release again.")
+                    )
+
             assert plan.target_release is not None
             release = plan.target_release
+            active_release_id = release.id
 
             if plan.conflicts_to_remove and not remove_conflicts:
                 names = ", ".join(c.display_name for c in plan.conflicts_to_remove)
@@ -1486,154 +1575,151 @@ class ExtensionManager:
                 for c in plan.conflicts_to_remove
                 if c.extension_id in self.installed
             ]
-            self._cancel_requested = False
             self._active_op = (extension_id, release.id, plan.kind.value)
-            self._op_state = ExtensionOperationState(
-                extension_id=extension_id,
-                extension_name=plan.extension.name,
-                release_id=release.id,
-                kind=plan.kind.value,
-                stage="downloading",
-                message=_("Starting {0}…").format(plan.extension.name),
-                fraction=0.0,
+            if self._op_state is not None:
+                self._op_state = ExtensionOperationState(
+                    extension_id=extension_id,
+                    extension_name=plan.extension.name,
+                    release_id=release.id,
+                    kind=plan.kind.value,
+                    stage="downloading",
+                    message=_("Starting {0}…").format(plan.extension.name),
+                    fraction=0.02,
+                    cancellable=True,
+                    cancel_requested=self._cancel_requested,
+                )
+
+            self._check_safe_cancel()
+            self._emit_progress(
+                extension_id,
+                release.id,
+                "downloading",
+                _("Downloading {0} {1}...").format(plan.extension.name, release.version),
+                0.02,
                 cancellable=True,
             )
-            self._operation_logs[extension_id] = []
-            self._emit("operation-started", extension_id, release.id, plan.kind.value)
+            self._emit_log(
+                extension_id,
+                f"Starting {plan.kind.value} for {extension_id}@{release.id}",
+            )
 
-            work_dir = None
-            try:
+            def on_dl_progress(fname: str, downloaded: int, total: int) -> None:
                 self._check_safe_cancel()
+                if total > 0:
+                    ratio = downloaded / total
+                    mb_done = downloaded / (1024 * 1024)
+                    mb_tot = total / (1024 * 1024)
+                    msg = _("Downloading {0} ({1:.1f} / {2:.1f} MB)").format(fname, mb_done, mb_tot)
+                    frac = 0.05 + 0.30 * ratio
+                else:
+                    mb_done = downloaded / (1024 * 1024)
+                    msg = _("Downloading {0} ({1:.1f} MB)").format(fname, mb_done)
+                    frac = 0.20
                 self._emit_progress(
-                    extension_id,
-                    release.id,
-                    "downloading",
-                    _("Downloading {0} {1}...").format(plan.extension.name, release.version),
-                    0.02,
-                    cancellable=True,
-                )
-                self._emit_log(
-                    extension_id,
-                    f"Starting {plan.kind.value} for {extension_id}@{release.id}",
+                    extension_id, release.id, "downloading", msg, frac, cancellable=True
                 )
 
-                def on_dl_progress(fname: str, downloaded: int, total: int) -> None:
-                    self._check_safe_cancel()
-                    if total > 0:
-                        ratio = downloaded / total
-                        mb_done = downloaded / (1024 * 1024)
-                        mb_tot = total / (1024 * 1024)
-                        msg = _("Downloading {0} ({1:.1f} / {2:.1f} MB)").format(
-                            fname, mb_done, mb_tot
-                        )
-                        frac = 0.05 + 0.30 * ratio
-                    else:
-                        mb_done = downloaded / (1024 * 1024)
-                        msg = _("Downloading {0} ({1:.1f} MB)").format(fname, mb_done)
-                        frac = 0.20
-                    self._emit_progress(
-                        extension_id, release.id, "downloading", msg, frac, cancellable=True
-                    )
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            work_dir = tempfile.TemporaryDirectory(prefix="extension-build-", dir=self.cache_dir)
+            startdir = Path(work_dir.name)
+            await self.downloader.download_release(
+                extension_id, release, self.arch, startdir, on_progress=on_dl_progress
+            )
+            self._check_safe_cancel()
+            self._emit_log(extension_id, f"Downloaded release assets to {startdir}")
 
-                self.cache_dir.mkdir(parents=True, exist_ok=True)
-                work_dir = tempfile.TemporaryDirectory(
-                    prefix="extension-build-", dir=self.cache_dir
-                )
-                startdir = Path(work_dir.name)
-                await self.downloader.download_release(
-                    extension_id, release, self.arch, startdir, on_progress=on_dl_progress
-                )
-                self._check_safe_cancel()
-                self._emit_log(extension_id, f"Downloaded release assets to {startdir}")
+            self._emit_progress(
+                extension_id,
+                release.id,
+                "building",
+                _("Building package in sandbox…"),
+                0.38,
+                cancellable=True,
+            )
+            archive_path, installed_files = await self._build_package_fakeroot(
+                extension_id,
+                startdir,
+                release.package_name,
+                release.version,
+            )
+            self._check_safe_cancel()
 
-                self._emit_progress(
-                    extension_id,
-                    release.id,
-                    "building",
-                    _("Building package in sandbox…"),
-                    0.38,
-                    cancellable=True,
-                )
-                archive_path, installed_files = await self._build_package_fakeroot(
-                    extension_id,
-                    startdir,
-                    release.package_name,
-                    release.version,
-                )
-                self._check_safe_cancel()
+            self._emit_progress(
+                extension_id,
+                release.id,
+                "applying",
+                _("Applying changes via Host Bridge…"),
+                0.55,
+                cancellable=False,
+            )
 
-                self._emit_progress(
-                    extension_id,
-                    release.id,
-                    "applying",
-                    _("Applying changes via Host Bridge…"),
-                    0.55,
-                    cancellable=False,
-                )
+            exec_plan = build_install_execution_plan(
+                operation_kind=plan.kind,
+                target_release=release,
+                startdir=startdir,
+                archive_path=archive_path,
+                existing_installed=plan.existing_installed,
+                conflicting_installed=conflicting_pkgs,
+                restore_seccomp=self._confirmed_seccomp_restore(plan, restore_seccomp),
+            )
+            legacy_dir_name = (
+                plan.existing_installed.legacy_dir_name
+                if plan.existing_installed is not None
+                else None
+            )
+            new_record = InstalledPackage(
+                extension_id=extension_id,
+                release_id=release.id,
+                version=release.version,
+                variant=release.variant,
+                package_name=release.package_name,
+                installed_files=installed_files,
+                props=sorted(release.hooks.props.keys()),
+                provides=list(plan.extension.provides),
+                conflicts=list(plan.extension.conflicts),
+                hooks=release.hooks,
+                installed_at=int(time.time()),
+                legacy_dir_name=legacy_dir_name,
+            )
+            await self._execute_plan_transactions(
+                extension_id,
+                release.id,
+                exec_plan,
+                new=new_record,
+                removed=conflicting_pkgs,
+                host_progress_range=(0.55, 0.97),
+            )
 
-                exec_plan = build_install_execution_plan(
-                    operation_kind=plan.kind,
-                    target_release=release,
-                    startdir=startdir,
-                    archive_path=archive_path,
-                    existing_installed=plan.existing_installed,
-                    conflicting_installed=conflicting_pkgs,
-                    restore_seccomp=self._confirmed_seccomp_restore(plan, restore_seccomp),
-                )
-                legacy_dir_name = (
-                    plan.existing_installed.legacy_dir_name
-                    if plan.existing_installed is not None
-                    else None
-                )
-                new_record = InstalledPackage(
-                    extension_id=extension_id,
-                    release_id=release.id,
-                    version=release.version,
-                    variant=release.variant,
-                    package_name=release.package_name,
-                    installed_files=installed_files,
-                    props=sorted(release.hooks.props.keys()),
-                    provides=list(plan.extension.provides),
-                    conflicts=list(plan.extension.conflicts),
-                    hooks=release.hooks,
-                    installed_at=int(time.time()),
-                    legacy_dir_name=legacy_dir_name,
-                )
-                await self._execute_plan_transactions(
-                    extension_id,
-                    release.id,
-                    exec_plan,
-                    new=new_record,
-                    removed=conflicting_pkgs,
-                    host_progress_range=(0.55, 0.97),
-                )
-
-                self._emit_progress(
-                    extension_id, release.id, "completed", _("Completed"), 1.0, cancellable=False
-                )
-                self._emit_log(extension_id, f"Successfully completed {plan.kind.value}.")
-                self._active_op = None
-                self._op_state = None
-                self._cancel_requested = False
-                self._emit("installed-changed")
-                self._emit(
-                    "operation-completed",
-                    extension_id,
-                    release.id,
-                    plan.kind.value,
-                    tuple(plan.notices),
-                )
-                return plan
-            except Exception as exc:
-                logger.error("Operation failed for %s@%s: %s", extension_id, release.id, exc)
-                self._fail_operation(extension_id, release.id, exc)
-                raise
-            finally:
-                self._active_op = None
-                self._op_state = None
-                self._cancel_requested = False
-                if work_dir is not None:
-                    await asyncio.to_thread(work_dir.cleanup)
+            self._emit_progress(
+                extension_id, release.id, "completed", _("Completed"), 1.0, cancellable=False
+            )
+            self._emit_log(extension_id, f"Successfully completed {plan.kind.value}.")
+            self._active_op = None
+            self._op_state = None
+            self._cancel_requested = False
+            self._emit("installed-changed")
+            self._emit(
+                "operation-completed",
+                extension_id,
+                release.id,
+                plan.kind.value,
+                tuple(plan.notices),
+            )
+            return plan
+        except ExtensionCancelledError as exc:
+            logger.info("Operation cancelled for %s@%s: %s", extension_id, active_release_id, exc)
+            self._fail_operation(extension_id, active_release_id, exc)
+            raise
+        except Exception as exc:
+            logger.error("Operation failed for %s@%s: %s", extension_id, active_release_id, exc)
+            self._fail_operation(extension_id, active_release_id, exc)
+            raise
+        finally:
+            self._active_op = None
+            self._op_state = None
+            self._cancel_requested = False
+            if work_dir is not None:
+                await asyncio.to_thread(work_dir.cleanup)
 
     async def uninstall_extension(
         self, extension_id: str, *, restore_seccomp: tuple[str, ...] = ()

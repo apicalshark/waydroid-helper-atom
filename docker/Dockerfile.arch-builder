@@ -128,6 +128,7 @@ RUN set -eu; \
 COPY app/meson.build app/meson_options.txt /opt/waydroid-aio-base-src/app/
 COPY app/subprojects /opt/waydroid-aio-base-src/app/subprojects
 COPY app/data /opt/waydroid-aio-base-src/app/data
+COPY app/po /opt/waydroid-aio-base-src/app/po
 COPY app/waydroid_aio/build_features.py.in app/waydroid_aio/waydroid-aio.in /opt/waydroid-aio-base-src/app/waydroid_aio/
 COPY packaging/make-aio-appimage.sh packaging/fakeroot-wrap.c packaging/waydroid-aio.desktop /opt/waydroid-aio-base-src/packaging/
 

@@ -20,6 +20,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk
 from waydroid_aio.build_features import APP_ID, VERSION
 from waydroid_aio.core.atomic_fs import atomic_write_json, backup_corrupt_file, locked_update
 from waydroid_aio.core.bridge_client import BridgeClient, BridgeError
+from waydroid_aio.core.diagnostics_service import detect_binder_support
 from waydroid_aio.core.gsf_service import GsfTarget
 from waydroid_aio.core.host import bundled_tool_path
 from waydroid_aio.core.instance_service import InstanceService, SessionState
@@ -33,6 +34,7 @@ from waydroid_aio.core.sync_bus import SyncBus
 from waydroid_aio.core.transfer_controller import SingleFlightTransferController
 from waydroid_aio.ui.a11y import set_accessible_label
 from waydroid_aio.ui.diagnostics_dialog import DiagnosticsDialog
+from waydroid_aio.ui.dialogs import present_toast
 from waydroid_aio.ui.shortcuts import (
     MANAGER_SHORTCUTS,
     present_shortcuts_dialog,
@@ -308,17 +310,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         self.priority_banner.connect("button-clicked", self._on_priority_banner_clicked)
         toolbar_view.add_top_bar(self.priority_banner)
 
-        binder_present = Path("/dev/binderfs").exists() or Path("/dev/binder").exists()
-        if not binder_present:
-            self._set_banner(
-                "binder_banner",
-                priority=100,
-                title=_(
-                    "Linux binder kernel support was not detected — Android Instances require binder_linux."
-                ),
-                button_label=_("Diagnostics"),
-                callback=self.open_diagnostics,
-            )
+        self._refresh_binder_banner()
         if not self.store.has_base_images():
             self._set_banner(
                 "missing_image",
@@ -440,6 +432,21 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         self.priority_banner.set_button_label(btn_label)
         self.priority_banner.set_revealed(True)
 
+    def _refresh_binder_banner(self) -> None:
+        binder_present, _detail = detect_binder_support()
+        if binder_present:
+            self._clear_banner("binder_banner")
+        else:
+            self._set_banner(
+                "binder_banner",
+                priority=100,
+                title=_(
+                    "Linux binder kernel support was not detected — Android Instances require binder_linux."
+                ),
+                button_label=_("Diagnostics"),
+                callback=self.open_diagnostics,
+            )
+
     def _on_priority_banner_clicked(self, _banner: Adw.Banner) -> None:
         if self._active_banner_key and self._active_banner_key in self._banner_states:
             cb = self._banner_states[self._active_banner_key][3]
@@ -453,9 +460,10 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         self._archive_progress.set_text(_("Cancelling…"))
 
     def _select_all_instances(self) -> None:
-        self._selected_ids = set(self._rows.keys())
-        for row in self._rows.values():
-            row.set_selected(True, notify=False)
+        visible_ids = {iid for iid, row in self._rows.items() if row.get_visible()}
+        self._selected_ids = visible_ids
+        for iid, row in self._rows.items():
+            row.set_selected(iid in visible_ids, notify=False)
         self._update_batch_button()
 
     def _clear_selection(self) -> None:
@@ -506,6 +514,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             float(raw_stagger) if isinstance(raw_stagger, (int, float, str)) else 0.0
         )
         self._stagger_spin.set_tooltip_text(_("Batch launch stagger delay (seconds)"))
+        set_accessible_label(self._stagger_spin, _("Batch launch stagger delay in seconds"))
         self._stagger_spin.connect(
             "value-changed",
             lambda sb: self._write_pref("batch_stagger_sec", round(sb.get_value(), 1)),
@@ -760,7 +769,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
     # --- Toast & search ---
 
     def show_toast(self, message: str) -> None:
-        self.toast_overlay.add_toast(Adw.Toast.new(message))
+        present_toast(self.toast_overlay, message)
 
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
         query = entry.get_text()
@@ -803,8 +812,12 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             row.set_visible(matches)
             if matches:
                 visible_count += 1
+            elif cfg.id in self._selected_ids:
+                self._selected_ids.discard(cfg.id)
+                row.set_selected(False, notify=False)
         self.instances_group.set_visible(visible_count > 0)
         self.empty_status.set_visible(visible_count == 0)
+        self._update_batch_button()
 
     # --- Instance list ---
 
@@ -982,8 +995,13 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
 
     def _update_batch_button(self) -> None:
         count = len(self._selected_ids)
+        has_stopped_sel = any(
+            not self._running_map.get(iid, (False, None))[0] and not self._is_instance_busy(iid)
+            for iid in self._selected_ids
+        )
         has_running_sel = any(
-            self._running_map.get(iid, (False, None))[0] for iid in self._selected_ids
+            self._running_map.get(iid, (False, None))[0] and not self._is_instance_busy(iid)
+            for iid in self._selected_ids
         )
         has_deletable_sel = any(iid != "default" for iid in self._selected_ids)
         on_instances_tab = (
@@ -992,7 +1010,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         )
 
         if act := self._actions.get("batch-start"):
-            act.set_enabled(count > 0)
+            act.set_enabled(has_stopped_sel)
         if act := self._actions.get("batch-stop"):
             act.set_enabled(has_running_sel)
         if act := self._actions.get("batch-delete"):
@@ -1152,7 +1170,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             self.show_toast(_("No running Emulator Windows are connected to Sync Group."))
             return
         self.show_toast(
-            _("Boss Key: hid Emulator Windows")
+            _("Boss Key: minimized Emulator Windows (press Ctrl+Alt+H here to restore)")
             if self._boss_hidden
             else _("Boss Key: restored Emulator Windows")
         )
@@ -1206,6 +1224,11 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 row = self._rows.get(cfg.id)
                 if row is not None:
                     row.set_runtime_state(running=running, ip_address=ip)
+            self._refresh_binder_banner()
+            if getattr(self, "_sort_mode", "slot") == "status":
+                self.refresh_instances(refresh_extensions=False)
+            else:
+                self._apply_search_filter()
             self._initial_probe_done = True
             pending = getattr(self, "_pending_open_packages", None)
             if pending:
@@ -1280,9 +1303,15 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
     # --- Lifecycle actions (BridgeClient + InstanceService) ---
 
     async def batch_start_selected(self) -> None:
-        selected = [cfg for cfg in self.store.list_instances() if cfg.id in self._selected_ids]
+        selected = [
+            cfg
+            for cfg in self.store.list_instances()
+            if cfg.id in self._selected_ids
+            and not self._running_map.get(cfg.id, (False, None))[0]
+            and not self._is_instance_busy(cfg.id)
+        ]
         if not selected:
-            self.show_toast(_("Select one or more Android Instances first"))
+            self.show_toast(_("No stopped Android Instances selected"))
             return
         await self.start_instances(selected)
 
@@ -1290,7 +1319,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         selected = [
             cfg
             for cfg in self.store.list_instances()
-            if cfg.id in self._selected_ids and self._running_map.get(cfg.id, (False, None))[0]
+            if cfg.id in self._selected_ids
+            and self._running_map.get(cfg.id, (False, None))[0]
+            and not self._is_instance_busy(cfg.id)
         ]
         if not selected:
             self.show_toast(_("No running Android Instances selected"))
@@ -1467,7 +1498,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         """Spawn an independent Emulator Window process scoped to `cfg`."""
         env = self.store.build_instance_env(cfg.id)
         launcher_bin = bundled_tool_path("waydroid-aio")
-        pkg_args = [str(p) for p in (open_packages or ())]
+        pkg_args = ["--", *(str(p) for p in open_packages)] if open_packages else []
         argv = (
             [launcher_bin, "--emulator", "--instance", cfg.id, *pkg_args]
             if launcher_bin
@@ -1512,9 +1543,15 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         )
 
     def open_instance_settings(self, cfg: InstanceConfig) -> None:
+        from waydroid_aio.engine.emulator_display import DisplayMode
         from waydroid_aio.ui.emulator.device_settings_dialog import DeviceSettingsDialog
 
         running, _ip = self._running_map.get(cfg.id, (False, None))
+
+        def _get_serial(target_id: str = cfg.id) -> str | None:
+            is_run, inst_ip = self._running_map.get(target_id, (False, None))
+            return f"{inst_ip}:5555" if (is_run and inst_ip) else None
+
         dialog = DeviceSettingsDialog(
             self,
             preferences=None,
@@ -1522,8 +1559,12 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             store=self.store,
             bridge=self.bridge,
             is_running=running,
-            on_instance_updated=lambda _updated: self.refresh_instances(refresh_extensions=False),
+            get_serial=_get_serial,
+            on_instance_updated=lambda _updated: self.refresh_instances(refresh_extensions=True),
         )
+        if dialog.display is not None:
+            mode = DisplayMode(int(cfg.width), int(cfg.height), int(cfg.dpi)) if running else None
+            dialog.display.set_runtime_mode(mode, running)
         dialog.present(self)
 
     def confirm_delete_instance(self, cfg: InstanceConfig) -> None:

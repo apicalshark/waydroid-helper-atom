@@ -587,6 +587,28 @@ class CommandParser:
             return False
 
     @classmethod
+    def split_script_sections(cls, script: str) -> tuple[list[str], list[str]]:
+        """Split a macro script into `(press_lines, release_lines)` on `release_actions`.
+
+        Matches `release_actions` case-insensitively on standalone non-comment lines so
+        commented occurrences like `# release_actions` never split the script.
+        """
+        press_lines: list[str] = []
+        release_lines: list[str] = []
+        in_release = False
+        for raw_line in (script or "").splitlines():
+            stripped = raw_line.strip()
+            if not in_release and stripped and not stripped.startswith("#"):
+                if stripped.casefold() == "release_actions":
+                    in_release = True
+                    continue
+            if in_release:
+                release_lines.append(raw_line)
+            else:
+                press_lines.append(raw_line)
+        return press_lines, release_lines
+
+    @classmethod
     def validate_script(cls, script: str) -> list[tuple[int, str]]:
         """Validate a macro script and return a list of `(line_number, error_message)`."""
         errors: list[tuple[int, str]] = []
@@ -890,16 +912,13 @@ class Macro(BaseWidget):
 
     def on_macro_command_changed(self, config_manager):
         """当宏命令文本框内容改变时，解析并存储预解析的命令对象"""
-        parts = self.config_manager.get_value("macro_command").split("release_actions", 1)
-
-        # 解析按下命令
-        self.press_commands = CommandParser.parse_command_lines(parts[0].strip().splitlines())
-
-        # 解析释放命令
-        if len(parts) > 1:
-            self.release_commands = CommandParser.parse_command_lines(parts[1].strip().splitlines())
-        else:
-            self.release_commands = []
+        press_lines, release_lines = CommandParser.split_script_sections(
+            self.config_manager.get_value("macro_command")
+        )
+        self.press_commands = CommandParser.parse_command_lines(press_lines)
+        self.release_commands = (
+            CommandParser.parse_command_lines(release_lines) if release_lines else []
+        )
 
     SETTINGS_SYMBOL = "pencil"
 
@@ -1014,7 +1033,7 @@ class Macro(BaseWidget):
         return [
             {
                 "id": "default",
-                "name": "按键映射",
+                "name": pgettext("Controller Widgets", "Key Mapping"),
                 "bounds": (0, 0, self.width, self.height),
                 "get_keys": lambda: self.final_keys.copy(),
                 "set_keys": lambda keys: setattr(self, "final_keys", set(keys) if keys else set()),

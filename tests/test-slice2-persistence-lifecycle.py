@@ -903,3 +903,63 @@ def test_slice4_multiprocess_locked_store_concurrency(tmp_path: Path) -> None:
 
     installed = asyncio.run(ExtensionRepository(ext_storage).load_installed(Catalog.empty()))
     assert set(installed.keys()) == {f"ext-{i}" for i in range(4)}
+
+
+def test_clone_instance_handles_readonly_subdirs_and_rollback(tmp_path: Path) -> None:
+    import os
+    import stat
+    import threading
+
+    from waydroid_aio.core.instance_store import InstanceOperationCancelled, InstanceStore
+
+    store = InstanceStore(aio_home=tmp_path)
+    src = store.get("default")
+    assert src is not None
+    src_dir = src.instance_dir(tmp_path)
+    ro_dir = src_dir / "data" / "ro-parent"
+    ro_nested = ro_dir / "nested"
+    ro_nested.mkdir(parents=True)
+    ro_file = ro_nested / "payload.bin"
+    ro_file.write_bytes(b"readonly-data")
+
+    # Make both nested and parent directories read-only (0o555)
+    os.chmod(ro_nested, 0o555)
+    os.chmod(ro_dir, 0o555)
+    try:
+        cloned = store.clone_instance("default", "RO Clone")
+        cloned_file = (
+            cloned.instance_dir(tmp_path) / "data" / "ro-parent" / "nested" / "payload.bin"
+        )
+        assert cloned_file.read_bytes() == b"readonly-data"
+        assert stat.S_IMODE(os.lstat(cloned_file.parent).st_mode) == 0o555
+        assert stat.S_IMODE(os.lstat(cloned_file.parent.parent).st_mode) == 0o555
+
+        # Test rollback with read-only directories via cancellation
+        cancel = threading.Event()
+        calls = [0]
+
+        def _cancel_after_copy(_frac: float, _msg: str) -> None:
+            calls[0] += 1
+            if calls[0] >= 2:
+                cancel.set()
+
+        with pytest.raises(InstanceOperationCancelled):
+            store.clone_instance(
+                "default",
+                "RO Cancel",
+                progress_cb=_cancel_after_copy,
+                cancel_event=cancel,
+            )
+        # Ensure no leftover .clone-* staging dirs remain
+        leftovers = list(store.instances_root.glob(".clone-*"))
+        assert leftovers == []
+    finally:
+        # Restore writable bits so pytest tmp_path cleanup succeeds
+        for p in (ro_dir, ro_nested):
+            if p.exists():
+                os.chmod(p, 0o755)
+        for p in store.instances_root.rglob("ro-parent"):
+            os.chmod(p, 0o755)
+            for sub in p.rglob("*"):
+                if sub.is_dir():
+                    os.chmod(sub, 0o755)

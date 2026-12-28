@@ -183,3 +183,83 @@ def test_configure_portable_env_overwrites_preset_host_xdg_vars(tmp_path, monkey
     assert os.environ["GSETTINGS_BACKEND"] == "keyfile"
     assert (portable_home / "xdg" / "config" / "glib-2.0" / "settings").is_dir()
     assert not (host_cfg / "glib-2.0" / "settings").exists()
+
+
+def test_standalone_package_routes_to_emulator(tmp_path: Path, monkeypatch):
+    from waydroid_aio.entrypoint import _resolve_instance_and_slot
+
+    monkeypatch.setenv("WAYDROID_AIO_HOME", str(tmp_path))
+    monkeypatch.delenv("WAYDROID_AIO_INSTANCE", raising=False)
+    monkeypatch.delenv("WAYDROID_AIO_SLOT", raising=False)
+
+    inst, slot = _resolve_instance_and_slot(
+        None, 0, emulator_flag=False, package_arg="com.example.game"
+    )
+    assert inst == "default"
+    assert slot == 0
+
+
+def test_forwarded_argv_inserts_double_dash_for_leading_dash_files():
+    from waydroid_aio.entrypoint import build_forwarded_argv, parse_args
+
+    argv = build_forwarded_argv("waydroid-aio", "com.example.app", ["-weird.apk", "normal.apk"])
+    assert argv == [
+        "waydroid-aio",
+        "--package",
+        "com.example.app",
+        "--",
+        "-weird.apk",
+        "normal.apk",
+    ]
+    ns = parse_args(argv[1:], exit_on_error=False)
+    assert ns.package == "com.example.app"
+    assert ns.files == ["-weird.apk", "normal.apk"]
+
+
+def test_dispatch_command_line_resolves_remote_cwd_and_survives_invalid_args(tmp_path: Path):
+    from waydroid_aio.entrypoint import dispatch_command_line
+
+    opened: list[list[Path]] = []
+    launched: list[str] = []
+    errors: list[str] = []
+
+    class _FakeWin:
+        def handle_open_files(self, paths: list[Path]) -> None:
+            opened.append(paths)
+
+        def handle_launch_package(self, pkg: str) -> None:
+            launched.append(pkg)
+
+    rc_ok = dispatch_command_line(
+        ["waydroid-aio", "--package", "com.test.app", "--", "-dash.apk", "/abs/game.xapk"],
+        cwd=str(tmp_path),
+        ensure_window=lambda: _FakeWin(),
+        printerr=errors.append,
+    )
+    assert rc_ok == 0
+    assert opened == [[tmp_path / "-dash.apk", Path("/abs/game.xapk")]]
+    assert launched == ["com.test.app"]
+    assert errors == []
+
+    # Invalid arguments must NOT raise SystemExit / kill primary instance.
+    rc_err = dispatch_command_line(
+        ["waydroid-aio", "--unknown-flag-xyz"],
+        cwd=str(tmp_path),
+        ensure_window=lambda: _FakeWin(),
+        printerr=errors.append,
+    )
+    assert rc_err == 2
+    assert errors and "unrecognized" in errors[0].lower()
+
+
+def test_core_i18n_and_potfiles_pipeline(tmp_path: Path):
+    from waydroid_aio.core.i18n import DOMAIN, init_i18n
+
+    bound = init_i18n(localedir=tmp_path)
+    assert bound == str(tmp_path)
+    assert DOMAIN == "waydroid-aio"
+    potfiles = (REPO / "app" / "po" / "POTFILES.in").read_text(encoding="utf-8")
+    assert "waydroid_aio/ui/emulator/emulator_window.py" in potfiles
+    assert "waydroid_aio/ui/manager/instance_manager_window.py" in potfiles
+    assert (REPO / "app" / "po" / "meson.build").is_file()
+    assert (REPO / "app" / "po" / "LINGUAS").is_file()

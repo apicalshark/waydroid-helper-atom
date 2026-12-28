@@ -651,6 +651,16 @@ _emit_manifest_cand() {
 				_emit_manifest_cand "$cand"
 			done
 		fi
+		if [ -d "bin/data" ] && [ ! -L "bin/data" ]; then
+			find bin/data \( -type f -o -type l \) -print | while IFS= read -r cand; do
+				_emit_manifest_cand "$cand"
+			done
+		fi
+	fi
+	if [ -d "etc/lxc" ] && [ ! -L "etc/lxc" ]; then
+		find etc/lxc \( -type f -o -type l \) -print | while IFS= read -r cand; do
+			_emit_manifest_cand "$cand"
+		done
 	fi
 	for tree in lib lib64 shared; do
 		if [ -d "$tree" ] && [ ! -L "$tree" ]; then
@@ -717,6 +727,16 @@ chmod 0644 "$manifest_path"
 
 if [ ! -s "$manifest_path" ] || ! grep -Fq '  bin/waydroid-aio-bridge' "$manifest_path"; then
 	printf '%s\n' "ERROR: runtime manifest is missing or incomplete: $manifest_path" >&2
+	exit 1
+fi
+if [ -d "$APPDIR/bin/data" ] && [ ! -L "$APPDIR/bin/data" ] \
+	&& ! grep -Fq '  bin/data/' "$manifest_path"; then
+	printf '%s\n' "ERROR: runtime manifest is missing bin/data/ entries: $manifest_path" >&2
+	exit 1
+fi
+if [ -d "$APPDIR/etc/lxc" ] && [ ! -L "$APPDIR/etc/lxc" ] \
+	&& ! grep -Fq '  etc/lxc/' "$manifest_path"; then
+	printf '%s\n' "ERROR: runtime manifest is missing etc/lxc/ entries: $manifest_path" >&2
 	exit 1
 fi
 if ! (cd "$APPDIR" && sha256sum -c "$manifest_rel" >/dev/null); then
