@@ -87,6 +87,155 @@ def test_scrcpy_transport_localfilesystem_and_skip_push(tmp_path, monkeypatch):
     assert ("reverse", "localabstract:scrcpy_1234", f"localfilesystem:{sock_path}") in calls
 
 
+def test_scrcpy_start_succeeds_when_connected_event_fires_and_logs_real_exit(caplog):
+    import logging
+    import shlex
+    import sys
+
+    from waydroid_aio.core.subprocess_manager import SubprocessManager
+    from waydroid_aio.engine import scrcpy_lifecycle as sl
+
+    async def _run() -> None:
+        sm = SubprocessManager()
+
+        class _FakeClient:
+            serial = "127.0.0.1:5555"
+
+            def __init__(self, script: str) -> None:
+                self._script = script
+                self.sm = self
+
+            async def start(self, _command: str, *, shell: bool = False):
+                del shell
+                cmd = shlex.join([sys.executable, "-c", self._script])
+                return await sm.start(cmd, shell=False)
+
+        # 1. Long-running scrcpy-server that stays alive when connected_event fires.
+        # Previously, cancelling exit_waiter cancelled job._result_task and made job.done() True!
+        alive_client = _FakeClient("import time; time.sleep(5)")
+        transport = sl.ScrcpyAdbTransport(alive_client)  # type: ignore[arg-type]
+        connected = asyncio.Event()
+
+        async def _trigger_connect() -> None:
+            await asyncio.sleep(0.05)
+            connected.set()
+
+        trigger = asyncio.create_task(_trigger_connect())
+        try:
+            started = await transport.start_scrcpy_server(
+                "135237c1", connected_event=connected, connect_timeout=2.0
+            )
+            assert started is True
+            assert transport._server_job is not None
+            assert transport._server_job.done() is False
+        finally:
+            await trigger
+            await transport.stop_scrcpy_server()
+
+        # 2. Real startup failure logs exit_code, stdout, and stderr (never blank).
+        fail_client = _FakeClient(
+            "import sys; print('remote stdout boom'); "
+            "print('remote stderr boom', file=sys.stderr); sys.exit(42)"
+        )
+        fail_transport = sl.ScrcpyAdbTransport(fail_client)  # type: ignore[arg-type]
+        never_connected = asyncio.Event()
+        with caplog.at_level(logging.ERROR, logger="waydroid_aio"):
+            started = await fail_transport.start_scrcpy_server(
+                "deadbeef", connected_event=never_connected, connect_timeout=2.0
+            )
+        assert started is False
+        assert any(
+            "exit_code=42" in rec.message
+            and "remote stdout boom" in rec.message
+            and "remote stderr boom" in rec.message
+            for rec in caplog.records
+        )
+
+        # 3. Timeout kills the spawned job so retries do not leak processes.
+        timeout_client = _FakeClient("import time; time.sleep(5)")
+        timeout_transport = sl.ScrcpyAdbTransport(timeout_client)  # type: ignore[arg-type]
+        started = await timeout_transport.start_scrcpy_server(
+            "cafebabe", connected_event=asyncio.Event(), connect_timeout=0.1
+        )
+        assert started is False
+        assert timeout_transport._server_job is None
+
+    asyncio.run(_run())
+
+
+def test_scrcpy_lifecycle_removes_tunnel_before_retry(monkeypatch):
+    from waydroid_aio.engine import scrcpy_lifecycle as sl
+
+    monkeypatch.setattr(sl, "RETRY_DELAY_SECONDS", 0)
+    monkeypatch.setattr(sl, "MAX_RETRY_ATTEMPTS", 2)
+
+    events: list[str] = []
+
+    class _FakeServer:
+        server = object()
+        socket_path = Path("/tmp/fake-ctrl.sock")
+        port = 0
+        connected_event = asyncio.Event()
+
+        async def wait_started(self) -> None:
+            return None
+
+    class _FakeScreenGeometry:
+        def set_resolution(self, _w: int, _h: int) -> None:
+            return None
+
+    class _FakeTransport(sl.ScrcpyAdbTransport):
+        def __init__(self) -> None:
+            self.client = object()  # type: ignore[assignment]
+            self.tunnel = None
+            self._server_job = None
+            self._attempt = 0
+
+        async def connect(self) -> bool:
+            return True
+
+        def generate_scid(self) -> tuple[str, str]:
+            self._attempt += 1
+            return f"0000000{self._attempt}", f"scrcpy_0000000{self._attempt}"
+
+        async def get_screen_resolution(self):
+            return (1920, 1080)
+
+        async def push_scrcpy_server(self) -> bool:
+            return True
+
+        async def reverse_tunnel(self, socket_name: str, _target) -> bool:
+            events.append(f"setup:{socket_name}")
+            return True
+
+        async def remove_reverse_tunnel(self) -> bool:
+            events.append("remove")
+            return True
+
+        async def start_scrcpy_server(self, scid: str, *, connected_event=None) -> bool:
+            del connected_event
+            events.append(f"start:{scid}")
+            return self._attempt == 2
+
+        async def stop_scrcpy_server(self) -> None:
+            events.append("stop")
+
+    lifecycle = sl.ScrcpyLifecycle(
+        _FakeServer(),  # type: ignore[arg-type]
+        _FakeTransport(),  # type: ignore[arg-type]
+        _FakeScreenGeometry(),  # type: ignore[arg-type]
+    )
+    ok = asyncio.run(lifecycle.setup())
+    assert ok is True
+    assert events == [
+        "setup:scrcpy_00000001",
+        "start:00000001",
+        "remove",
+        "setup:scrcpy_00000002",
+        "start:00000002",
+    ]
+
+
 def test_sync_bus_window_commands_and_source_enforcement(tmp_path):
     from waydroid_aio.core.sync_bus import SyncBus, SyncEvent, compute_window_layout
 

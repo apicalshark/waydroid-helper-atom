@@ -22,6 +22,8 @@ shopt -s inherit_errexit 2>/dev/null || true
 #   waydroid-aio-bridge install-polkit-policy --appdir <dir> [--uninstall]
 
 export PATH="/usr/sbin:/sbin:/usr/bin:/bin:${PATH:-}"
+export PYTHONDONTWRITEBYTECODE=1
+umask 0022
 
 log() {
     printf '[waydroid-aio-bridge] %s\n' "$*" >&2
@@ -535,14 +537,14 @@ _stage_verified_appdir() {
     fi
 
     local manifest_hash self_hash
-    manifest_hash="$(sha256sum -- "$tmp_manifest" 2>/dev/null | awk '{print $1}')"
+    manifest_hash="$(LC_ALL=C sha256sum -- "$tmp_manifest" 2>/dev/null | awk '{print $1}')"
     [[ "$manifest_hash" =~ ^[0-9a-f]{64}$ ]] || {
         rm -f "$tmp_manifest"
         die "Failed to hash runtime manifest."
     }
     self_hash=""
     if [[ -n "$self_real" && -f "$self_real" && ! -L "$self_real" ]]; then
-        self_hash="$(sha256sum -- "$self_real" 2>/dev/null | awk '{print $1}')"
+        self_hash="$(LC_ALL=C sha256sum -- "$self_real" 2>/dev/null | awk '{print $1}')"
     fi
 
     # Validate manifest entries before staging.
@@ -557,6 +559,10 @@ _stage_verified_appdir() {
         rel_path="${BASH_REMATCH[2]}"
         if [[ "$rel_path" == /* || "$rel_path" == */ || "$rel_path" == "." || "$rel_path" == ./* || "$rel_path" == */. || "$rel_path" == */./* || "$rel_path" == ".." || "$rel_path" == ../* || "$rel_path" == */.. || "$rel_path" == */../* ]]; then
             manifest_err="Unsafe relative path in runtime manifest: $rel_path"
+            break
+        fi
+        if [[ "$rel_path" == "__pycache__" || "$rel_path" == __pycache__/* || "$rel_path" == */__pycache__ || "$rel_path" == */__pycache__/* || "$rel_path" == *.pyc || "$rel_path" == *.pyo ]]; then
+            manifest_err="Refusing Python bytecode entry in runtime manifest: $rel_path"
             break
         fi
         if [[ "$rel_path" == "bin/waydroid-aio-bridge" ]]; then
@@ -589,7 +595,9 @@ _stage_verified_appdir() {
             st_uid="$(stat -c '%u' -- "$stage_dir" 2>/dev/null || printf '65534')"
             st_mode="$(stat -c '%a' -- "$stage_dir" 2>/dev/null || printf '777')"
             if [[ "$st_uid" == "0" && "$(( 8#$st_mode & 8#0022 ))" -eq 0 ]]; then
-                if (cd "$stage_dir" && sha256sum -c "$tmp_manifest" >/dev/null 2>&1); then
+                local pyc_found=""
+                pyc_found="$(find "$stage_dir" \( -type d -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' \) -print -quit 2>/dev/null || printf 'error')"
+                if [[ -z "$pyc_found" ]] && (cd "$stage_dir" && LC_ALL=C sha256sum -c "$tmp_manifest" >/dev/null 2>&1); then
                     _prune_unreferenced_staged_appdirs_locked "$stage_root" "$stage_dir"
                     exit 0
                 fi
@@ -652,7 +660,7 @@ _stage_verified_appdir() {
 
         # Verify every staged copy's SHA-256 AFTER copying into root-owned storage.
         local verify_err=""
-        if ! verify_err="$(cd "$tmp_stage" && sha256sum -c --quiet "$tmp_manifest" 2>&1)"; then
+        if ! verify_err="$(cd "$tmp_stage" && LC_ALL=C sha256sum -c --quiet "$tmp_manifest" 2>&1)"; then
             rm -rf "$tmp_stage"
             local failed_summary=""
             failed_summary="$(printf '%s\n' "$verify_err" | head -n 5 | tr '\n' '; ')"
@@ -665,7 +673,7 @@ _stage_verified_appdir() {
         # Double-check staged bridge digest against running bridge.
         if [[ -n "$self_hash" ]]; then
             local staged_bridge_hash
-            staged_bridge_hash="$(sha256sum -- "${tmp_stage}/bin/waydroid-aio-bridge" 2>/dev/null | awk '{print $1}')"
+            staged_bridge_hash="$(LC_ALL=C sha256sum -- "${tmp_stage}/bin/waydroid-aio-bridge" 2>/dev/null | awk '{print $1}')"
             if [[ "$staged_bridge_hash" != "$self_hash" ]]; then
                 rm -rf "$tmp_stage"
                 die "Staged bin/waydroid-aio-bridge digest does not match running bridge."
@@ -745,8 +753,8 @@ validate_appdir() {
                 [[ -f "$app_bridge" && ! -L "$app_bridge" ]] || die "Missing bundled bridge in --appdir: $app_bridge"
                 if [[ -n "$self_real" && "$app_bridge" != "$self_real" ]]; then
                     local hash_app hash_ref
-                    hash_app="$(sha256sum -- "$app_bridge" 2>/dev/null | awk '{print $1}')"
-                    hash_ref="$(sha256sum -- "$self_real" 2>/dev/null | awk '{print $1}')"
+                    hash_app="$(LC_ALL=C sha256sum -- "$app_bridge" 2>/dev/null | awk '{print $1}')"
+                    hash_ref="$(LC_ALL=C sha256sum -- "$self_real" 2>/dev/null | awk '{print $1}')"
                     if [[ -z "$hash_app" || "$hash_app" != "$hash_ref" ]]; then
                         die "Refusing --appdir '$resolved': bin/waydroid-aio-bridge digest does not match running bridge."
                     fi
@@ -1176,7 +1184,12 @@ try:
             os.fchown(inst_fd, uid, gid)
         except OSError:
             pass
-    for sub in ("overlay", "overlay_rw", "data", "helper-config"):
+    if (st.st_mode & 0o055) != 0o055:
+        try:
+            os.fchmod(inst_fd, (st.st_mode & 0o777) | 0o755)
+        except OSError:
+            pass
+    for sub in ("overlay", "overlay_rw", "overlay_work", "rootfs", "data", "host-permissions", "helper-config"):
         try:
             sfd = os.open(sub, DIR_FLAGS, dir_fd=inst_fd)
         except FileNotFoundError:
@@ -1184,13 +1197,68 @@ try:
             sfd = os.open(sub, DIR_FLAGS, dir_fd=inst_fd)
         try:
             sst = os.fstat(sfd)
-            if sst.st_uid != uid or sst.st_gid != gid:
+            if sub == "rootfs":
+                # Keep rootfs mountpoint owned by root:root (0:0) so Android's / is never non-root.
+                if os.geteuid() == 0 and (sst.st_uid != 0 or sst.st_gid != 0):
+                    try:
+                        os.fchown(sfd, 0, 0)
+                    except OSError:
+                        pass
+            elif sub != "data" and (sst.st_uid != uid or sst.st_gid != gid):
                 try:
                     os.fchown(sfd, uid, gid)
                 except OSError:
                     pass
+            # Repair overly restrictive 0700 mode (e.g. from legacy umask 0077) on container dirs
+            # so non-root Android UIDs can traverse overlayfs roots, /vendor, /data, and host-permissions.
+            if sub != "helper-config" and (sst.st_mode & 0o055) != 0o055:
+                try:
+                    os.fchmod(sfd, (sst.st_mode & 0o777) | 0o755)
+                except OSError:
+                    pass
         finally:
             os.close(sfd)
+    for parent_sub, child_sub in (
+        ("overlay", "vendor"),
+        ("overlay_rw", "system"),
+        ("overlay_rw", "vendor"),
+        ("overlay_work", "system"),
+        ("overlay_work", "vendor"),
+    ):
+        try:
+            pfd = os.open(parent_sub, DIR_FLAGS, dir_fd=inst_fd)
+        except OSError:
+            continue
+        try:
+            try:
+                cfd = os.open(child_sub, DIR_FLAGS, dir_fd=pfd)
+            except FileNotFoundError:
+                os.mkdir(child_sub, 0o755, dir_fd=pfd)
+                cfd = os.open(child_sub, DIR_FLAGS, dir_fd=pfd)
+            try:
+                cst = os.fstat(cfd)
+                if parent_sub in ("overlay_rw", "overlay_work"):
+                    # Linux overlayfs inherits '/' and '/vendor' inode ownership from upperdir;
+                    # keep upperdir/workdir owned by root:root (0:0) so Android's '/' and '/vendor' stay root-owned.
+                    if os.geteuid() == 0 and (cst.st_uid != 0 or cst.st_gid != 0):
+                        try:
+                            os.fchown(cfd, 0, 0)
+                        except OSError:
+                            pass
+                elif cst.st_uid != uid or cst.st_gid != gid:
+                    try:
+                        os.fchown(cfd, uid, gid)
+                    except OSError:
+                        pass
+                if (cst.st_mode & 0o055) != 0o055:
+                    try:
+                        os.fchmod(cfd, (cst.st_mode & 0o777) | 0o755)
+                    except OSError:
+                        pass
+            finally:
+                os.close(cfd)
+        finally:
+            os.close(pfd)
 finally:
     os.close(inst_fd)
 PY
@@ -1198,17 +1266,299 @@ PY
     fi
 
     mkdir -p \
-        "$inst_dir/overlay" \
-        "$inst_dir/overlay_rw" \
+        "$inst_dir/overlay/vendor" \
+        "$inst_dir/overlay_rw/system" \
+        "$inst_dir/overlay_rw/vendor" \
+        "$inst_dir/overlay_work/system" \
+        "$inst_dir/overlay_work/vendor" \
+        "$inst_dir/rootfs" \
         "$inst_dir/data" \
+        "$inst_dir/host-permissions" \
         "$inst_dir/helper-config"
+
+    chmod 0755 \
+        "$inst_dir/overlay" \
+        "$inst_dir/overlay/vendor" \
+        "$inst_dir/overlay_rw" \
+        "$inst_dir/overlay_rw/system" \
+        "$inst_dir/overlay_rw/vendor" \
+        "$inst_dir/overlay_work" \
+        "$inst_dir/overlay_work/system" \
+        "$inst_dir/overlay_work/vendor" \
+        "$inst_dir/rootfs" \
+        "$inst_dir/data" \
+        "$inst_dir/host-permissions" 2>/dev/null || true
 
     chown -h "$uid:$gid" \
         "$inst_dir" \
         "$inst_dir/overlay" \
+        "$inst_dir/overlay/vendor" \
         "$inst_dir/overlay_rw" \
-        "$inst_dir/data" \
+        "$inst_dir/overlay_work" \
+        "$inst_dir/host-permissions" \
         "$inst_dir/helper-config" 2>/dev/null || true
+    chown -h 0:0 \
+        "$inst_dir/overlay_rw/system" \
+        "$inst_dir/overlay_rw/vendor" \
+        "$inst_dir/overlay_work/system" \
+        "$inst_dir/overlay_work/vendor" \
+        "$inst_dir/rootfs" 2>/dev/null || true
+}
+
+_is_lxc_container_running() {
+    local appdir="$1"
+    local slot="$2"
+    local runtime_dir
+    runtime_dir="$(get_slot_runtime_dir "$slot")"
+    local lxc_dir="$runtime_dir/lxc"
+    local cname="waydroid-slot${slot}"
+    [[ -d "$lxc_dir/$cname" ]] || return 1
+    PATH="$PATH:$appdir/bin" lxc-info -P "$lxc_dir" -n "$cname" -s 2>/dev/null | grep -q "RUNNING"
+}
+
+# Detect and quarantine Android /data directories whose internal Android UIDs/GIDs were
+# wiped by legacy builds (<= 556f0a7) that recursively chowned $inst_dir/data/ to host
+# uid:gid on stop. When Android boots against a host-chowned /data/, SystemUI/keystore2/
+# adbd/apps hit EACCES and soft-reboot in a continuous ~20s loop.
+# Caller MUST ensure the LXC container for this instance is NOT running.
+repair_corrupted_android_data() {
+    local inst_dir="$1"
+    local uid="$2"
+    local gid="$3"
+    local appdir="${4:-}"
+
+    [[ -d "$inst_dir" && ! -L "$inst_dir" ]] || return 0
+    [[ -n "$uid" && -n "$gid" ]] || return 0
+    [[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ ]] || return 0
+    (( uid > 0 )) || return 0
+
+    local py_bin=""
+    if [[ -n "$appdir" && -x "$appdir/bin/python3" ]]; then
+        py_bin="$appdir/bin/python3"
+    else
+        py_bin="$(command -v python3 2>/dev/null || true)"
+    fi
+    [[ -n "$py_bin" ]] || return 0
+
+    "$py_bin" -B - "$inst_dir" "$uid" "$gid" <<'PY' || true
+import datetime
+import os
+import stat
+import sys
+
+inst_dir = sys.argv[1]
+uid = int(sys.argv[2])
+gid = int(sys.argv[3])
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+
+
+def open_dirfd_abs(abs_path: str) -> int:
+    if not abs_path.startswith("/"):
+        raise ValueError(f"Expected absolute path: {abs_path}")
+    cur_fd = os.open("/", DIR_FLAGS)
+    try:
+        for part in abs_path.split("/"):
+            if not part or part == ".":
+                continue
+            if part == "..":
+                raise ValueError(f"Path traversal rejected: {abs_path}")
+            nxt_fd = os.open(part, DIR_FLAGS, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def open_rel_dir(base_fd: int, rel_parts: tuple[str, ...]) -> int | None:
+    cur_fd = base_fd
+    owned = False
+    try:
+        for part in rel_parts:
+            nxt_fd = os.open(part, DIR_FLAGS, dir_fd=cur_fd)
+            if owned:
+                os.close(cur_fd)
+            cur_fd = nxt_fd
+            owned = True
+        return cur_fd
+    except OSError:
+        if owned:
+            os.close(cur_fd)
+        return None
+
+
+def stat_rel_dir(base_fd: int, rel_parts: tuple[str, ...]) -> os.stat_result | None:
+    fd = open_rel_dir(base_fd, rel_parts)
+    if fd is None:
+        return None
+    try:
+        return os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
+def repair_overlay_tree_to_root(dfd: int, root_dev: int) -> int:
+    repaired = 0
+    try:
+        st = os.fstat(dfd)
+    except OSError:
+        return 0
+    if st.st_dev != root_dev:
+        return 0
+    if st.st_uid == uid and st.st_gid == gid:
+        try:
+            os.fchown(dfd, 0, 0)
+            repaired += 1
+        except OSError:
+            pass
+    try:
+        entries = list(os.scandir(dfd))
+    except OSError:
+        return repaired
+    for entry in entries:
+        name = entry.name
+        try:
+            cst = os.lstat(name, dir_fd=dfd)
+        except OSError:
+            continue
+        if stat.S_ISDIR(cst.st_mode) and not stat.S_ISLNK(cst.st_mode):
+            if cst.st_dev != root_dev:
+                continue
+            try:
+                cfd = os.open(name, DIR_FLAGS, dir_fd=dfd)
+            except OSError:
+                continue
+            try:
+                repaired += repair_overlay_tree_to_root(cfd, root_dev)
+            finally:
+                os.close(cfd)
+        elif cst.st_uid == uid and cst.st_gid == gid:
+            try:
+                os.chown(name, 0, 0, dir_fd=dfd, follow_symlinks=False)
+                repaired += 1
+            except OSError:
+                pass
+    return repaired
+
+
+inst_fd = open_dirfd_abs(inst_dir)
+try:
+    inst_st = os.fstat(inst_fd)
+    data_fd = open_rel_dir(inst_fd, ("data",))
+    if data_fd is None:
+        sys.exit(0)
+
+    corrupted_reasons: list[str] = []
+    try:
+        data_st = os.fstat(data_fd)
+        if data_st.st_dev != inst_st.st_dev:
+            sys.exit(0)
+
+        # Signal A: App data directories (/data/data and /data/user_de/0) have >= 5 packages,
+        # zero Android app UIDs (>= 10000), and >= 80% owned by host uid:gid.
+        for rel in (("data",), ("user_de", "0")):
+            app_root_fd = open_rel_dir(data_fd, rel)
+            if app_root_fd is None:
+                continue
+            try:
+                total_dirs = 0
+                app_uid_dirs = 0
+                host_owned_dirs = 0
+                try:
+                    entries = list(os.scandir(app_root_fd))
+                except OSError:
+                    entries = []
+                for entry in entries:
+                    try:
+                        cst = os.lstat(entry.name, dir_fd=app_root_fd)
+                    except OSError:
+                        continue
+                    if not stat.S_ISDIR(cst.st_mode) or stat.S_ISLNK(cst.st_mode):
+                        continue
+                    total_dirs += 1
+                    if cst.st_uid >= 10000:
+                        app_uid_dirs += 1
+                    if cst.st_uid == uid and cst.st_gid == gid:
+                        host_owned_dirs += 1
+                if (
+                    total_dirs >= 5
+                    and app_uid_dirs == 0
+                    and host_owned_dirs * 5 >= total_dirs * 4
+                ):
+                    corrupted_reasons.append(
+                        f"/data/{'/'.join(rel)} ({host_owned_dirs}/{total_dirs} dirs owned by {uid}:{gid}, 0 app UIDs)"
+                    )
+            finally:
+                os.close(app_root_fd)
+
+        # Signal B: Well-known non-host Android sentinel directories owned by host uid:gid.
+        # Healthy Android always sets:
+        #   /data/property -> 0:0, /data/local/tmp -> 2000:2000, /data/misc/adb -> 1000:2000,
+        #   /data/misc/keystore -> 1017:1017, /data/media -> 1023:1023.
+        sentinel_hits: list[str] = []
+        sentinel_specs: list[tuple[tuple[str, ...], bool]] = [
+            (("property",), True),
+            (("local", "tmp"), uid != 2000),
+            (("misc", "adb"), gid != 2000),
+            (("misc", "keystore"), uid != 1017),
+            (("media",), uid != 1023),
+        ]
+        for rel, applicable in sentinel_specs:
+            if not applicable:
+                continue
+            sst = stat_rel_dir(data_fd, rel)
+            if sst is not None and sst.st_uid == uid and sst.st_gid == gid:
+                sentinel_hits.append("/data/" + "/".join(rel))
+        if len(sentinel_hits) >= 2:
+            corrupted_reasons.append(
+                f"sentinels owned by {uid}:{gid}: {', '.join(sentinel_hits)}"
+            )
+    finally:
+        os.close(data_fd)
+
+    if not corrupted_reasons:
+        sys.exit(0)
+
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    backup_name = f"data.corrupted-uid-{stamp}"
+    suffix = 1
+    while True:
+        try:
+            os.lstat(backup_name, dir_fd=inst_fd)
+            backup_name = f"data.corrupted-uid-{stamp}-{suffix}"
+            suffix += 1
+        except FileNotFoundError:
+            break
+
+    os.rename("data", backup_name, src_dir_fd=inst_fd, dst_dir_fd=inst_fd)
+    os.mkdir("data", 0o755, dir_fd=inst_fd)
+
+    repaired_overlay = 0
+    if os.geteuid() == 0:
+        for rel in (
+            ("overlay_rw", "system"),
+            ("overlay_rw", "vendor"),
+            ("overlay_work", "system"),
+            ("overlay_work", "vendor"),
+        ):
+            ov_fd = open_rel_dir(inst_fd, rel)
+            if ov_fd is None:
+                continue
+            try:
+                repaired_overlay += repair_overlay_tree_to_root(ov_fd, inst_st.st_dev)
+            finally:
+                os.close(ov_fd)
+
+    sys.stderr.write(
+        f"[waydroid-aio-bridge] WARNING: Detected corrupted Android /data ownership "
+        f"({'; '.join(corrupted_reasons)}); quarantined to {inst_dir}/{backup_name} "
+        f"and created a fresh /data directory so Android can boot cleanly"
+        f"{f' (repaired {repaired_overlay} overlay_rw/overlay_work entries to root:root)' if repaired_overlay else ''}.\n"
+    )
+finally:
+    os.close(inst_fd)
+PY
 }
 
 ensure_binderfs_mount() {
@@ -1458,9 +1808,17 @@ setup_instance_network() {
             if firewall-cmd --get-policies >/dev/null 2>&1; then
                 if ! firewall-cmd --get-policies 2>/dev/null | tr ' ' '\n' | grep -Fxq "waydroid-aio-isolate"; then
                     firewall-cmd --permanent --new-policy=waydroid-aio-isolate >/dev/null 2>&1 || true
+                    firewall-cmd --permanent --policy=waydroid-aio-isolate --set-priority=-100 >/dev/null 2>&1 || true
                     firewall-cmd --permanent --policy=waydroid-aio-isolate --add-ingress-zone=waydroid-aio >/dev/null 2>&1 || true
                     firewall-cmd --permanent --policy=waydroid-aio-isolate --add-egress-zone=waydroid-aio >/dev/null 2>&1 || true
                     firewall-cmd --permanent --policy=waydroid-aio-isolate --set-target=DROP >/dev/null 2>&1 || true
+                    needs_reload=1
+                fi
+                if ! firewall-cmd --get-policies 2>/dev/null | tr ' ' '\n' | grep -Fxq "waydroid-aio-egress"; then
+                    firewall-cmd --permanent --new-policy=waydroid-aio-egress >/dev/null 2>&1 || true
+                    firewall-cmd --permanent --policy=waydroid-aio-egress --add-ingress-zone=waydroid-aio >/dev/null 2>&1 || true
+                    firewall-cmd --permanent --policy=waydroid-aio-egress --add-egress-zone=ANY >/dev/null 2>&1 || true
+                    firewall-cmd --permanent --policy=waydroid-aio-egress --set-target=ACCEPT >/dev/null 2>&1 || true
                     needs_reload=1
                 fi
             fi
@@ -1534,6 +1892,10 @@ EOF
         die "dnsmasq binary not found on host or in $appdir/bin."
     fi
 
+    if [[ -f "$lease_file" && ! -L "$lease_file" ]]; then
+        chmod 0644 "$lease_file" 2>/dev/null || true
+    fi
+
     log "Starting dnsmasq for $bridge ($dhcp_start - $dhcp_end)"
     "$dnsmasq_bin" \
         --conf-file=/dev/null \
@@ -1551,7 +1913,7 @@ EOF
 
 is_container_service_running() {
     local appdir="$1"
-    "$appdir/bin/python3" "$appdir/bin/waydroid" status 2>/dev/null \
+    PATH="$PATH:$appdir/bin" "$appdir/bin/python3" -B "$appdir/bin/waydroid" status 2>/dev/null \
         | grep -q "Container service:[[:space:]]*RUNNING"
 }
 
@@ -1740,6 +2102,13 @@ container_service_matches_appdir() {
     fi
 
     if tr '\0' '\n' < "/proc/$owner_pid/cmdline" 2>/dev/null | grep -Fqx -e "$appdir/bin/waydroid" -e "$appdir/bin/waydroid.py"; then
+        if [[ -r "/proc/$owner_pid/environ" ]]; then
+            local proc_path=""
+            proc_path="$(tr '\0' '\n' < "/proc/$owner_pid/environ" 2>/dev/null | sed -n 's/^PATH=//p' | head -n 1 || true)"
+            if [[ -n "$proc_path" && ":$proc_path:" != *":$appdir/bin:"* ]]; then
+                return 1
+            fi
+        fi
         return 0
     fi
 
@@ -1837,7 +2206,7 @@ stop_container_daemon() {
     local appdir_file="$runtime_dir/container.appdir"
 
     if [[ -x "$appdir/bin/python3" ]] && [[ -f "$appdir/bin/waydroid" ]]; then
-        "$appdir/bin/python3" "$appdir/bin/waydroid" container stop 2>/dev/null || true
+        PATH="$PATH:$appdir/bin" "$appdir/bin/python3" -B "$appdir/bin/waydroid" container stop 2>/dev/null || true
     fi
 
     # 1. Kill the actual D-Bus owner PID directly (100% deterministic)
@@ -2160,15 +2529,6 @@ finally:
 PY
 }
 
-restore_instance_ownership() {
-    local inst_dir="$1"
-    local uid="$2"
-    local gid="$3"
-    local appdir="${4:-}"
-    # Preserve root-owned seccomp_allow.json so unprivileged processes cannot weaken seccomp policy.
-    _dirfd_chown_tree "$appdir" "$inst_dir" "$uid" "$gid" "seccomp_allow.json"
-}
-
 # Lightweight ownership fix after initialization: touches config files and recursively
 # reclaims small config subtrees without walking 30k+ files under data/ and while
 # preserving root-owned seccomp_allow.json.
@@ -2291,14 +2651,16 @@ try:
         ("waydroid.cfg",),
         ("waydroid_base.prop",),
         ("waydroid.prop",),
-        ("rootfs",),
+        ("waydroid.log",),
+        ("overlay",),
         ("overlay", "vendor"),
-        ("overlay_rw", "system"),
-        ("overlay_rw", "vendor"),
-        ("data",),
+        ("overlay_rw",),
+        ("overlay_work",),
     ):
         chown_single_rel(inst_fd, rel)
-    for sub in ("host-permissions", "overlay", "overlay_rw", "overlay_work", "helper-config"):
+    # Only walk host-managed config subtrees; never recursively chown data/, overlay/,
+    # overlay_rw/, or overlay_work/ because Android relies on internal UIDs/GIDs there.
+    for sub in ("host-permissions", "helper-config"):
         try:
             sfd = os.open(sub, DIR_FLAGS, dir_fd=inst_fd)
         except OSError:
@@ -2319,11 +2681,11 @@ PY
         "$inst_dir/waydroid.cfg" \
         "$inst_dir/waydroid_base.prop" \
         "$inst_dir/waydroid.prop" \
-        "$inst_dir/rootfs" \
+        "$inst_dir/waydroid.log" \
+        "$inst_dir/overlay" \
         "$inst_dir/overlay/vendor" \
-        "$inst_dir/overlay_rw/system" \
-        "$inst_dir/overlay_rw/vendor" \
-        "$inst_dir/data"; do
+        "$inst_dir/overlay_rw" \
+        "$inst_dir/overlay_work"; do
         if [[ -e "$item" && ! -L "$item" ]]; then
             chown -h "$uid:$gid" "$item" 2>/dev/null || true
         fi
@@ -2331,9 +2693,6 @@ PY
     local subtree
     for subtree in \
         "$inst_dir/host-permissions" \
-        "$inst_dir/overlay" \
-        "$inst_dir/overlay_rw" \
-        "$inst_dir/overlay_work" \
         "$inst_dir/helper-config"; do
         if [[ -d "$subtree" && ! -L "$subtree" ]]; then
             _dirfd_chown_tree "$appdir" "$subtree" "$uid" "$gid"
@@ -2549,8 +2908,9 @@ ensure_instance_initialized() {
     WAYDROID_AIO_RUNTIME_DIR="$(get_slot_runtime_dir "$slot")"
     export WAYDROID_AIO_RUNTIME_DIR
 
+    PATH="$PATH:$appdir/bin" \
     PYTHONPATH="$appdir/bin${PYTHONPATH:+:$PYTHONPATH}" \
-    "$appdir/bin/python3" - "$target_images" <<'PY'
+    "$appdir/bin/python3" -B - "$target_images" <<'PY'
 import os
 import sys
 
@@ -2605,6 +2965,7 @@ start_container_service() {
     local slot="$5"
     local target_images="${6:-$aio_home/images}"
     local owner_uid="${7:-}"
+    local owner_gid="${8:-}"
 
     local runtime_dir
     runtime_dir="$(ensure_slot_runtime_dir "$slot")"
@@ -2629,13 +2990,27 @@ start_container_service() {
         stop_container_daemon "$appdir" "$inst_dir" "$slot"
     fi
 
+    if [[ -n "$owner_uid" && -n "$owner_gid" ]] && ! _is_lxc_container_running "$appdir" "$slot"; then
+        repair_corrupted_android_data "$inst_dir" "$owner_uid" "$owner_gid" "$appdir"
+    fi
+
     local log_file="$runtime_dir/waydroid-container.log"
     local pid_file="$runtime_dir/container.pid"
     local appdir_file="$runtime_dir/container.appdir"
 
+    if [[ -L "$log_file" ]]; then
+        rm -f "$log_file"
+    fi
+    touch "$log_file"
+    chown 0:0 "$log_file" 2>/dev/null || true
+    chmod 0644 "$log_file" 2>/dev/null || true
+    if [[ -f "$inst_dir/waydroid.log" && ! -L "$inst_dir/waydroid.log" ]]; then
+        chmod 0644 "$inst_dir/waydroid.log" 2>/dev/null || true
+    fi
+
     atomic_write "$appdir_file" 0644 "${appdir}"$'\n'
     log "Starting container service for '$instance_id' (slot $slot); log: $log_file"
-    nohup "$appdir/bin/python3" "$appdir/bin/waydroid" container start \
+    PATH="$PATH:$appdir/bin" nohup "$appdir/bin/python3" -B "$appdir/bin/waydroid" container start \
         </dev/null >>"$log_file" 2>&1 &
     local new_pid=$!
     atomic_write "$pid_file" 0644 "${new_pid}"$'\n'
@@ -2795,10 +3170,13 @@ ensure_single_instance() {
     trap '_ensure_single_instance_trap' ERR RETURN EXIT
 
     prepare_instance_dirs "$inst_dir" "$uid" "$gid" "$appdir"
+    if ! _is_lxc_container_running "$appdir" "$slot"; then
+        repair_corrupted_android_data "$inst_dir" "$uid" "$gid" "$appdir"
+    fi
     ensure_binderfs_mount "$appdir" "$inst_dir" "$slot" "$uid" "$gid"
     ensure_instance_initialized "$appdir" "$aio_home" "$instance_id" "$inst_dir" "$slot" "$target_images" "$uid" "$gid"
     setup_instance_network "$appdir" "$inst_dir" "$slot"
-    start_container_service "$appdir" "$aio_home" "$instance_id" "$inst_dir" "$slot" "$target_images" "$uid"
+    start_container_service "$appdir" "$aio_home" "$instance_id" "$inst_dir" "$slot" "$target_images" "$uid" "$gid"
     _ENSURE_START_OK=1
     trap - ERR RETURN EXIT
 }
@@ -2887,6 +3265,7 @@ stop_single_instance() {
             local remaining_ifaces
             remaining_ifaces="$(firewall-cmd --zone=waydroid-aio --list-interfaces 2>/dev/null || true)"
             if [[ -z "${remaining_ifaces// }" ]]; then
+                firewall-cmd --permanent --delete-policy=waydroid-aio-egress >/dev/null 2>&1 || true
                 firewall-cmd --permanent --delete-policy=waydroid-aio-isolate >/dev/null 2>&1 || true
                 firewall-cmd --permanent --delete-zone=waydroid-aio >/dev/null 2>&1 || true
                 firewall-cmd --reload >/dev/null 2>&1 || true
@@ -2905,11 +3284,13 @@ stop_single_instance() {
     _unmount_path "$inst_dir/binderfs"
     _unmount_path "$inst_dir/lxc-mount"
 
-    # 6. Reclaim user ownership so stopped instances never leave root-owned files stranded
+    # 6. Reclaim user ownership on host config files only; never recursively chown
+    # Android-owned files under data/, overlay_rw/, or overlay_work/ (which breaks Android boot).
+    # Full instance deletion uses `waydroid-aio-bridge delete-instance` as root.
     if [[ -n "$uid" && -n "$gid" ]]; then
         validate_numeric_id "uid" "$uid"
         validate_numeric_id "gid" "$gid"
-        restore_instance_ownership "$inst_dir" "$uid" "$gid" "$appdir"
+        restore_instance_config_ownership "$inst_dir" "$uid" "$gid" "$appdir"
     fi
 }
 
@@ -3232,7 +3613,7 @@ PY
         _unmount_path "$legacy_dir/binderfs"
         _unmount_path "$legacy_dir/lxc-mount"
         if [[ -z "${reclaimed_inst_dirs[$legacy_dir]:-}" ]]; then
-            restore_instance_ownership "$legacy_dir" "$uid" "$gid" "$appdir"
+            restore_instance_config_ownership "$legacy_dir" "$uid" "$gid" "$appdir"
         fi
     done
     for slot_dir in /run/waydroid-aio/slot-*; do
@@ -3398,7 +3779,7 @@ PY
 
     log "Initializing Waydroid Base Image Pool ($system_type) into $target_images for instance '$instance_id' (slot $slot)..."
 
-    "$appdir/bin/python3" -u "$appdir/bin/waydroid" init -s "$system_type" -f || _init_rc=$?
+    PATH="$PATH:$appdir/bin" "$appdir/bin/python3" -B -u "$appdir/bin/waydroid" init -s "$system_type" -f || _init_rc=$?
 
     _init_images_reclaim
     trap - EXIT INT TERM
@@ -3475,26 +3856,13 @@ cmd_run_ext_tx() {
         _ext_tx_reclaim() {
             (( _tx_reclaimed == 0 )) || return 0
             _tx_reclaimed=1
-            local touches_data=1
             if [[ -n "$_tx_marker" && -f "$_tx_marker" && ! -L "$_tx_marker" ]]; then
-                local m_uid m_val
-                m_uid="$(stat -c '%u' -- "$_tx_marker" 2>/dev/null || printf '')"
-                if [[ "$m_uid" == "0" ]]; then
-                    m_val="$(head -n 1 "$_tx_marker" 2>/dev/null | tr -d '[:space:]')"
-                    if [[ "$m_val" == "0" ]]; then
-                        touches_data=0
-                    fi
-                fi
                 rm -f -- "$_tx_marker" 2>/dev/null || true
             fi
             if [[ -n "$uid" && -n "$gid" ]]; then
                 validate_numeric_id "uid" "$uid"
                 validate_numeric_id "gid" "$gid"
-                if (( touches_data == 0 )); then
-                    restore_instance_config_ownership "$inst_dir" "$uid" "$gid" "$appdir"
-                else
-                    restore_instance_ownership "$inst_dir" "$uid" "$gid" "$appdir"
-                fi
+                restore_instance_config_ownership "$inst_dir" "$uid" "$gid" "$appdir"
             fi
         }
         trap '_ext_tx_reclaim' EXIT
@@ -5042,6 +5410,7 @@ cmd_serve() {
     exec "$py_bin" - "$staged_bridge" "$appdir" "$aio_home" "$sock_path" "$uid" "$gid" "${parent_pid:-0}" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -5060,6 +5429,12 @@ sock_path = sys.argv[4]
 allowed_uid = int(sys.argv[5])
 allowed_gid = int(sys.argv[6])
 parent_pid = int(sys.argv[7])
+bridge_sha256 = ""
+try:
+    with open(bridge_bin, "rb") as _bfh:
+        bridge_sha256 = hashlib.sha256(_bfh.read()).hexdigest()
+except OSError:
+    bridge_sha256 = ""
 
 ALLOWED_SUBCMDS = {
     "ensure-instance": True,
@@ -5207,6 +5582,7 @@ try:
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     os.fchdir(dir_fd)
     srv.bind(sock_name)
+    os.chdir("/")
     sock_created = True
     sock_st = os.lstat(sock_name, dir_fd=dir_fd)
     if not stat.S_ISSOCK(sock_st.st_mode):
@@ -5220,6 +5596,10 @@ try:
     os.fchmod(dir_fd, 0o700)
     srv.listen(16)
     srv.settimeout(1.5)
+    # Restore standard 0022 umask now that root-only socket/lockfile are bound and chmodded
+    # so spawned bridge subcommands, dnsmasq, and waydroid container daemons do not create
+    # 0700 overlayfs upperdirs or 0600 container/DHCP lease files.
+    os.umask(0o022)
 except BaseException:
     if srv is not None:
         try:
@@ -5315,6 +5695,7 @@ def _run_child_with_timeout(cmd_argv: list[str], timeout: float) -> tuple[int, s
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        umask=0o022,
     )
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
@@ -5436,9 +5817,15 @@ def _handle(conn: socket.socket) -> None:
             return
         req = json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
         subcmd = str(req.get("subcmd", ""))
-        # Lock-free ping fast path (includes pinned aio_home for client identity verification)
+        # Lock-free ping fast path (includes pinned aio_home and bridge_sha256 for identity verification)
         if subcmd == "ping":
-            resp = {"rc": 0, "stdout": "pong", "stderr": "", "aio_home": pinned_aio_home}
+            resp = {
+                "rc": 0,
+                "stdout": "pong",
+                "stderr": "",
+                "aio_home": pinned_aio_home,
+                "bridge_sha256": bridge_sha256,
+            }
         elif subcmd == "register-lease":
             with leases_lock:
                 if peer_pid > 1:

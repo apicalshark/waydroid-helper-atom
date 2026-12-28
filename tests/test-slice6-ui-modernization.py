@@ -229,3 +229,129 @@ def test_modern_gtk4_adwaita_apis_used_in_engine_and_ui() -> None:
     loc = (UI_DIR / "emulator" / "location_dialog.py").read_text(encoding="utf-8")
     assert "Adw.Spinner" in loc
     assert "Gtk.Spinner" not in loc
+
+
+def test_emulator_window_has_no_blocking_screen_overlay() -> None:
+    src = (UI_DIR / "emulator" / "emulator_window.py").read_text(encoding="utf-8")
+    assert "status_box" not in src
+    assert "status_banner" not in src
+    assert "_on_status_banner_action" not in src
+    assert "Adw.StatusPage" not in src
+    assert "blocks_display" not in src
+
+    sm = BootStateMachine()
+    assert not hasattr(sm.state, "blocks_display")
+    auth_state = sm.transition(BootPhase.AWAITING_ADB_AUTH)
+    assert "Allow" in auth_state.description
+
+    tree = ast.parse(src)
+    methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "EmulatorWindow":
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in {
+                    "_on_boot_state_changed",
+                    "_wait_for_adb_authorization",
+                }:
+                    methods[item.name] = item
+    assert set(methods) == {
+        "_on_boot_state_changed",
+        "_wait_for_adb_authorization",
+    }
+
+    ns: dict[str, Any] = {
+        "_": lambda s: s,
+        "BootPhase": BootPhase,
+        "BootState": Any,
+    }
+    for fn_node in methods.values():
+        mod = ast.Module(body=[fn_node], type_ignores=[])
+        ast.fix_missing_locations(mod)
+        exec(compile(mod, str(UI_DIR / "emulator" / "emulator_window.py"), "exec"), ns)
+
+    class _FakeViewport:
+        def __init__(self) -> None:
+            self.mapping_input_calls: list[bool] = []
+
+        def set_mapping_input(self, enabled: bool) -> None:
+            self.mapping_input_calls.append(enabled)
+
+    class _FakeWindow:
+        _on_boot_state_changed = ns["_on_boot_state_changed"]
+        _wait_for_adb_authorization = ns["_wait_for_adb_authorization"]
+
+        def __init__(self) -> None:
+            self.boot_state = BootStateMachine()
+            self.viewport = _FakeViewport()
+            self.notifications: list[tuple[str, str | None, Any]] = []
+            self.dismissed: list[str] = []
+            self.diagnostics_calls = 0
+            self.boot_state.on_change(self._on_boot_state_changed)
+
+        def show_notification(
+            self,
+            text: str,
+            *,
+            duration_ms: int = 2500,
+            action_label: str | None = None,
+            on_action=None,
+        ) -> None:
+            del duration_ms
+            self.notifications.append((text, action_label, on_action))
+
+        def dismiss_notification(self, text: str) -> None:
+            self.dismissed.append(text)
+
+        def open_diagnostics(self) -> None:
+            self.diagnostics_calls += 1
+
+    async def _exercise() -> None:
+        win = _FakeWindow()
+        win.boot_state.transition(BootPhase.CONNECTING_DISPLAY)
+        assert win.notifications == []
+
+        allow_clicked = asyncio.Event()
+        received_check_alive: list[object] = []
+
+        class _FakeSession:
+            async def check_running(self) -> None:
+                return None
+
+        win.session = _FakeSession()
+
+        class _FakeAdb:
+            async def wait_for_authorization(
+                self, *, on_unauthorized=None, check_alive=None
+            ) -> None:
+                received_check_alive.append(check_alive)
+                if on_unauthorized is not None:
+                    on_unauthorized()
+                await allow_clicked.wait()
+
+        wait_task = asyncio.create_task(win._wait_for_adb_authorization(_FakeAdb()))
+        await asyncio.sleep(0)
+
+        assert received_check_alive == [win.session.check_running]
+        assert win.boot_state.state.phase == BootPhase.AWAITING_ADB_AUTH
+        assert win.viewport.mapping_input_calls == [False]
+        assert len(win.notifications) == 1
+        assert "Allow" in win.notifications[0][0]
+
+        allow_clicked.set()
+        await wait_task
+        assert len(win.dismissed) == 1
+
+        win.boot_state.transition(BootPhase.READY)
+        assert len(win.notifications) == 1
+
+        # ERROR uses a non-blocking Diagnostics toast with no banner or blocking overlay.
+        win.boot_state.fail("ADB timed out", title="Timed Out")
+        assert len(win.notifications) == 2
+        text, action_label, on_action = win.notifications[-1]
+        assert "ADB timed out" in text
+        assert action_label == "Diagnostics…"
+        assert callable(on_action)
+        on_action()
+        assert win.diagnostics_calls == 1
+
+    asyncio.run(_exercise())

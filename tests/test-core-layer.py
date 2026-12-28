@@ -120,11 +120,28 @@ def test_instance_service_dbus_and_env(tmp_path, monkeypatch):
     assert env["CUSTOM"] == "1"
 
     info = SessionInfo.from_output(
-        "Session:\tRUNNING\nContainer:\tRUNNING\nWayland display:\twayland-0\nIP address:\t192.168.242.112\n"
+        "Container service:\tRUNNING\nSession:\tRUNNING\nContainer:\tRUNNING\nWayland display:\twayland-0\nIP address:\t192.168.242.112\n"
     )
     assert info.state == SessionState.RUNNING
     assert info.wayland_display == "wayland-0"
     assert info.ip_address == "192.168.242.112"
+    assert info.container_state == "RUNNING"
+    assert info.container_service_state == "RUNNING"
+
+    stopped_container = SessionInfo.from_output(
+        "Container service:\tRUNNING\nSession:\tRUNNING\nContainer:\tSTOPPED\nWayland display:\taio-1/wayland-0\nIP address:\tUNKNOWN\n"
+    )
+    assert stopped_container.state == SessionState.RUNNING
+    assert stopped_container.container_state == "STOPPED"
+    assert stopped_container.container_service_state == "RUNNING"
+    assert stopped_container.ip_address is None
+
+    stopped_service = SessionInfo.from_output(
+        "Container service:\tSTOPPED\nSession:\tSTOPPED\nVendor type:\tMAINLINE\n"
+    )
+    assert stopped_service.state == SessionState.STOPPED
+    assert stopped_service.container_service_state == "STOPPED"
+    assert stopped_service.container_state is None
 
     uninit = SessionInfo.from_output('WayDroid is not initialized, run "waydroid init"')
     assert uninit.state == SessionState.UNINITIALIZED

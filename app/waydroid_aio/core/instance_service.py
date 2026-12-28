@@ -31,6 +31,8 @@ class SessionInfo:
     state: SessionState
     wayland_display: str | None = None
     ip_address: str | None = None
+    container_state: str | None = None
+    container_service_state: str | None = None
 
     @classmethod
     def from_output(cls, text: str) -> "SessionInfo":
@@ -48,10 +50,14 @@ class SessionInfo:
         if state == SessionState.LOADING:
             logger.warning("Unrecognized Waydroid status output: %r", text)
         ip = fields.get("ip address")
+        container = fields.get("container")
+        container_service = fields.get("container service")
         return cls(
             state=state,
             wayland_display=fields.get("wayland display") or None,
             ip_address=None if not ip or ip == "UNKNOWN" else ip,
+            container_state=container.upper() if container else None,
+            container_service_state=container_service.upper() if container_service else None,
         )
 
 

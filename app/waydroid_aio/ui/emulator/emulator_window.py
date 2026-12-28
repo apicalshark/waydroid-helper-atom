@@ -24,7 +24,6 @@ from waydroid_aio.core.boot_state import (
     BootPhase,
     BootState,
     BootStateMachine,
-    RecoveryAction,
     map_boot_error,
 )
 from waydroid_aio.core.bridge_client import BridgeClient
@@ -235,57 +234,11 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         )
         self.toolbar = EmulatorToolbar(self)
 
-        # Native Adw.StatusPage boot/connection overlay driven by BootStateMachine
-        self.status_box = Adw.StatusPage(
-            title=_("Connecting to Android Instance"),
-            description=_("Starting emulator session…"),
-            visible=False,
-        )
-        self.status_box.add_css_class("osd")
-        self._boot_spinner = Adw.Spinner()
-        self._boot_spinner.set_size_request(36, 36)
-        self._boot_spinner.set_halign(Gtk.Align.CENTER)
-        self.status = Gtk.Label(
-            wrap=True,
-            max_width_chars=48,
-            justify=Gtk.Justification.CENTER,
-            visible=False,
-        )
-        self.retry = Gtk.Button(label=_("Retry"), halign=Gtk.Align.CENTER)
-        self.retry.add_css_class("suggested-action")
-        self.retry.add_css_class("pill")
-        self.retry.connect("clicked", lambda *_: self.start_android())
-
-        self._restart_btn = Gtk.Button(label=_("Restart Instance"), halign=Gtk.Align.CENTER)
-        self._restart_btn.connect("clicked", lambda *_: self.restart_now())
-
-        self._diag_btn = Gtk.Button(label=_("Diagnostics…"), halign=Gtk.Align.CENTER)
-        self._diag_btn.connect("clicked", lambda *_: self.open_diagnostics())
-
-        self._boot_actions_box = Gtk.Box(
-            orientation=Gtk.Orientation.HORIZONTAL,
-            spacing=8,
-            halign=Gtk.Align.CENTER,
-        )
-        self._boot_actions_box.append(self.retry)
-        self._boot_actions_box.append(self._restart_btn)
-        self._boot_actions_box.append(self._diag_btn)
-
-        status_inner = Gtk.Box(
-            orientation=Gtk.Orientation.VERTICAL,
-            spacing=12,
-            halign=Gtk.Align.CENTER,
-        )
-        status_inner.append(self._boot_spinner)
-        status_inner.append(self.status)
-        status_inner.append(self._boot_actions_box)
-        self.status_box.set_child(status_inner)
         self.boot_state.on_change(self._on_boot_state_changed)
 
-        # Main viewport overlay: Perf HUD + Drop Zone + Status + Exit Fullscreen
+        # Main viewport overlay: Perf HUD + Drop Zone + Exit Fullscreen (never blocks display)
         frame = Gtk.Overlay()
         frame.set_child(self.viewport)
-        frame.add_overlay(self.status_box)
 
         self.perf_hud = PerfHudOverlay(
             self.viewport,
@@ -593,8 +546,6 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
     def start_android(self) -> None:
         if self.startup is None or self.startup.done():
-            self.status_box.set_visible(False)
-            self.retry.set_label(_("Retry"))
             self.viewport.set_mapping_input(False)
             self.startup = asyncio.create_task(self._start())
 
@@ -656,32 +607,35 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
     async def _wait_for_adb_authorization(self, adb) -> None:
         message = _("Tap 'Allow' in Android's USB debugging prompt.")
+
+        def _on_unauthorized() -> None:
+            self.boot_state.transition(BootPhase.AWAITING_ADB_AUTH)
+            self.show_notification(message, duration_ms=8000)
+
+        session = getattr(self, "session", None)
+        check_alive = getattr(session, "check_running", None)
         try:
-            await adb.wait_for_authorization(
-                on_unauthorized=lambda: self.show_notification(message, duration_ms=8000)
-            )
+            if callable(check_alive):
+                await adb.wait_for_authorization(
+                    on_unauthorized=_on_unauthorized,
+                    check_alive=check_alive,
+                )
+            else:
+                await adb.wait_for_authorization(on_unauthorized=_on_unauthorized)
         finally:
             self.dismiss_notification(message)
 
     def _on_boot_state_changed(self, state: BootState) -> None:
-        if state.phase == BootPhase.READY:
-            self.status_box.set_visible(False)
-            return
-        self.status_box.set_title(state.title)
-        self.status_box.set_description(state.description)
-        self.status_box.set_icon_name(
-            "dialog-error-symbolic" if state.phase == BootPhase.ERROR else ""
-        )
-        self._boot_spinner.set_visible(state.busy)
-        self.status.set_label(state.error_detail)
-        self.status.set_visible(bool(state.error_detail))
-        has_actions = bool(state.recovery_actions)
-        self._boot_actions_box.set_visible(has_actions)
-        if has_actions:
-            self.retry.set_visible(RecoveryAction.RETRY in state.recovery_actions)
-            self._restart_btn.set_visible(RecoveryAction.RESTART_INSTANCE in state.recovery_actions)
-            self._diag_btn.set_visible(RecoveryAction.OPEN_DIAGNOSTICS in state.recovery_actions)
-        self.status_box.set_visible(True)
+        if state.phase == BootPhase.AWAITING_ADB_AUTH:
+            if hasattr(self, "viewport") and self.viewport is not None:
+                self.viewport.set_mapping_input(False)
+        elif state.phase == BootPhase.ERROR:
+            self.show_notification(
+                state.description or state.title,
+                duration_ms=6000,
+                action_label=_("Diagnostics…"),
+                on_action=self.open_diagnostics,
+            )
 
     async def _start(self) -> None:
         observer = None

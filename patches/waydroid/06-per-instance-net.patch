@@ -1,5 +1,5 @@
 diff --git a/data/scripts/waydroid-net.sh b/data/scripts/waydroid-net.sh
-index 3ce3910..21eb923 100755
+index 21525dd..d9a4bc8 100755
 --- a/data/scripts/waydroid-net.sh
 +++ b/data/scripts/waydroid-net.sh
 @@ -1,26 +1,49 @@
@@ -110,7 +110,7 @@ index 3ce3910..21eb923 100755
      nft "${NFT_RULESET}"
  }
  
-@@ -226,15 +251,15 @@ stop_iptables() {
+@@ -226,15 +254,15 @@ stop_iptables() {
  stop_nftables() {
      # Adding table before removing them is just to avoid
      # delete error for non-existent table
@@ -133,10 +133,10 @@ index 3ce3910..21eb923 100755
      nft "${NFT_RULESET}"
  }
 diff --git a/tools/helpers/lxc.py b/tools/helpers/lxc.py
-index 0a26539..70566df 100644
+index 299ad2b..3c15903 100644
 --- a/tools/helpers/lxc.py
 +++ b/tools/helpers/lxc.py
-@@ -177,6 +177,14 @@ def set_lxc_config(args):
+@@ -185,6 +185,14 @@ def set_lxc_config(args):
      if container_name != "waydroid":
          cfg_text = cfg_text.replace("/lxc/waydroid/", "/lxc/" + container_name + "/")
          cfg_text = cfg_text.replace("lxc.uts.name = waydroid", "lxc.uts.name = " + container_name)
@@ -152,10 +152,12 @@ index 0a26539..70566df 100644
      with open(tmp_cfg, "w") as f:
          f.write(cfg_text)
 diff --git a/tools/helpers/net.py b/tools/helpers/net.py
-index a4614e8..c1f2fc1 100644
+index a4614e8..529fe5b 100644
 --- a/tools/helpers/net.py
 +++ b/tools/helpers/net.py
-@@ -3,6 +3,8 @@
+@@ -1,8 +1,10 @@
+ # Copyright 2023 Maximilian Wende
+ # SPDX-License-Identifier: GPL-3.0-or-later
  
 +import tools.config
  import tools.helpers.run

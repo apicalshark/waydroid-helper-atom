@@ -13,6 +13,7 @@ class BootPhase(str, Enum):
     STARTING_BRIDGE = "starting_bridge"
     WAITING_ANDROID = "waiting_android"
     CONNECTING_DISPLAY = "connecting_display"
+    AWAITING_ADB_AUTH = "awaiting_adb_auth"
     READY = "ready"
     ERROR = "error"
 
@@ -48,6 +49,11 @@ _DEFAULT_PHASE_COPY: dict[BootPhase, tuple[str, str, bool]] = {
     BootPhase.CONNECTING_DISPLAY: (
         "Connecting Display",
         "Attaching the Wayland compositor and input stream…",
+        True,
+    ),
+    BootPhase.AWAITING_ADB_AUTH: (
+        "Authorize USB Debugging",
+        "Tap 'Allow' on the Android screen to authorize USB debugging.",
         True,
     ),
     BootPhase.READY: ("Connected", "", False),

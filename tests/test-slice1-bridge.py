@@ -1296,3 +1296,907 @@ def test_validate_appdir_fails_closed_on_sha256_mismatch_without_falling_through
     assert "Staged --appdir failed SHA-256 manifest verification" in res_val.stderr
     assert "Refusing symlinked bin/ in --appdir: /bin" not in res_val.stderr
     assert "OUT=" not in res_val.stdout
+
+
+def test_pyc_bytecode_excluded_from_manifest_and_staged_appdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify __pycache__/*.pyc files never break or bypass manifest verification."""
+    import hashlib
+    import subprocess
+
+    from waydroid_aio.core.host import bundled_environment
+
+    bridge_script = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+    packager_text = (REPO_ROOT / "packaging" / "make-aio-appimage.sh").read_text(encoding="utf-8")
+    apprun_text = (REPO_ROOT / "runtime" / "AppRun").read_text(encoding="utf-8")
+    bridge_text = bridge_script.read_text(encoding="utf-8")
+
+    # 1. Packaging strips __pycache__/*.pyc/*.pyo from WAYDROID_STAGE, sets PYTHONDONTWRITEBYTECODE=1
+    #    in .env before manifest generation, excludes bytecode from manifest, and asserts none exist.
+    strip_idx = packager_text.index("find \"$WAYDROID_STAGE\" -type d -name '__pycache__'")
+    copy_idx = packager_text.index('cp -a --remove-destination "$WAYDROID_STAGE/." "$APPDIR/bin/"')
+    pybc_idx = packager_text.index("PYTHONDONTWRITEBYTECODE=1")
+    gen_idx = packager_text.index('manifest_rel="share/waydroid-aio/runtime-manifest.sha256"')
+    assert strip_idx < copy_idx < pybc_idx < gen_idx
+    assert "__pycache__|__pycache__/*|*/__pycache__|*/__pycache__/*|*.pyc|*.pyo" in packager_text
+    assert "runtime manifest must not contain Python bytecode" in packager_text
+
+    # 2. AppRun, waydroid-aio-bridge, and bundled_environment() set PYTHONDONTWRITEBYTECODE=1
+    assert "export PYTHONDONTWRITEBYTECODE=1" in apprun_text
+    assert "export PYTHONDONTWRITEBYTECODE=1" in bridge_text
+
+    monkeypatch.setenv("APPDIR", str(tmp_path / "fake-appdir"))
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    b_env = bundled_environment()
+    assert b_env.get("PYTHONDONTWRITEBYTECODE") == "1"
+
+    # 3. Behavioral test of _stage_verified_appdir with mutated .pyc files in src_appdir
+    appdir = tmp_path / "AppDir"
+    (appdir / "bin" / "tools" / "actions" / "__pycache__").mkdir(parents=True)
+    (appdir / "bin" / "tools" / "config" / "__pycache__").mkdir(parents=True)
+    (appdir / "lib" / "python3.14" / "site-packages" / "gi" / "__pycache__").mkdir(parents=True)
+    (appdir / "share" / "waydroid-aio").mkdir(parents=True)
+
+    bridge_bin = appdir / "bin" / "waydroid-aio-bridge"
+    bridge_bin.write_text("#!/bin/bash\necho bridge\n", encoding="utf-8")
+    bridge_bin.chmod(0o755)
+
+    cm_py = appdir / "bin" / "tools" / "actions" / "container_manager.py"
+    cm_py.write_text("VALUE = 1\n", encoding="utf-8")
+    cfg_py = appdir / "bin" / "tools" / "config" / "__init__.py"
+    cfg_py.write_text("CFG = True\n", encoding="utf-8")
+    gi_py = appdir / "lib" / "python3.14" / "site-packages" / "gi" / "__init__.py"
+    gi_py.write_text("# gi\n", encoding="utf-8")
+
+    # Mutated/stale bytecode present in user-owned AppDir (e.g. written at runtime)
+    cm_pyc = (
+        appdir / "bin" / "tools" / "actions" / "__pycache__" / "container_manager.cpython-314.pyc"
+    )
+    cm_pyc.write_bytes(b"\x00MUTATED_PYC")
+    cfg_pyc = appdir / "bin" / "tools" / "config" / "__pycache__" / "__init__.cpython-314.pyc"
+    cfg_pyc.write_bytes(b"\x00MUTATED_CFG_PYC")
+    gi_pyc = (
+        appdir
+        / "lib"
+        / "python3.14"
+        / "site-packages"
+        / "gi"
+        / "__pycache__"
+        / "__init__.cpython-314.pyc"
+    )
+    gi_pyc.write_bytes(b"\x00MUTATED_GI_PYC")
+
+    def _sha256(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    manifest = appdir / "share" / "waydroid-aio" / "runtime-manifest.sha256"
+    manifest.write_text(
+        f"{_sha256(bridge_bin)}  bin/waydroid-aio-bridge\n"
+        f"{_sha256(cm_py)}  bin/tools/actions/container_manager.py\n"
+        f"{_sha256(cfg_py)}  bin/tools/config/__init__.py\n"
+        f"{_sha256(gi_py)}  lib/python3.14/site-packages/gi/__init__.py\n",
+        encoding="utf-8",
+    )
+
+    stage_root = tmp_path / "stage-root"
+
+    def _run_stage(
+        src_dir: Path,
+        ref_manifest: Path,
+        self_real: Path,
+        *,
+        mock_root_stat: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        stat_override = ""
+        if mock_root_stat:
+            stat_override = (
+                "stat() {\n"
+                '  if [[ "$1" == "-c" && "$2" == "%u" ]]; then printf "0\\n"; return 0; fi\n'
+                '  if [[ "$1" == "-c" && "$2" == "%a" ]]; then printf "755\\n"; return 0; fi\n'
+                '  command stat "$@"\n'
+                "}\n"
+            )
+        helper = (
+            'source "$1"\n'
+            "chown() { return 0; }\n"
+            "install() {\n"
+            "  local -a args=()\n"
+            "  while (( $# > 0 )); do\n"
+            '    case "$1" in\n'
+            "      -o|-g) shift 2 ;;\n"
+            '      *) args+=("$1"); shift ;;\n'
+            "    esac\n"
+            "  done\n"
+            '  command install "${args[@]}"\n'
+            "}\n"
+            f"{stat_override}"
+            '_stage_verified_appdir "$2" "$3" "$4" "$5"\n'
+        )
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                helper,
+                "--",
+                str(bridge_script),
+                str(src_dir),
+                str(ref_manifest),
+                str(self_real),
+                str(stage_root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Staging must succeed despite .pyc files in src_appdir, and stage_dir must contain zero bytecode.
+    ok = _run_stage(appdir, manifest, bridge_bin)
+    assert ok.returncode == 0, ok.stderr
+    staged_dir = Path(ok.stdout.strip())
+    assert (staged_dir / "bin" / "tools" / "actions" / "container_manager.py").is_file()
+    assert not list(staged_dir.rglob("__pycache__"))
+    assert not list(staged_dir.rglob("*.pyc"))
+    assert not list(staged_dir.rglob("*.pyo"))
+
+    # 4. Reject manifests that attempt to include Python bytecode
+    for bad_entry, bad_file in (
+        ("bin/tools/actions/__pycache__/container_manager.cpython-314.pyc", cm_pyc),
+        ("bin/tools/actions/evil.pyo", cm_pyc),
+    ):
+        bad_manifest = tmp_path / "bad-pyc.sha256"
+        bad_manifest.write_text(
+            f"{_sha256(bridge_bin)}  bin/waydroid-aio-bridge\n{_sha256(bad_file)}  {bad_entry}\n",
+            encoding="utf-8",
+        )
+        res_bad = _run_stage(appdir, bad_manifest, bridge_bin)
+        assert res_bad.returncode != 0
+        assert "Refusing Python bytecode entry in runtime manifest" in res_bad.stderr
+
+    # 5. If an unverified .pyc is planted in a cached stage_dir, reuse must reject and rebuild it
+    planted_dir = staged_dir / "bin" / "tools" / "actions" / "__pycache__"
+    planted_dir.mkdir(parents=True)
+    planted_pyc = planted_dir / "container_manager.cpython-314.pyc"
+    planted_pyc.write_bytes(b"ROGUE_BYTECODE")
+    rebuilt = _run_stage(appdir, manifest, bridge_bin, mock_root_stat=True)
+    assert rebuilt.returncode == 0, rebuilt.stderr
+    assert not planted_pyc.exists()
+    assert not list(staged_dir.rglob("*.pyc"))
+
+    # 6. Tampered .py source file must still fail verification with English FAILED (LC_ALL=C)
+    cm_py.write_text("VALUE = 999  # tampered\n", encoding="utf-8")
+    tampered = _run_stage(appdir, manifest, bridge_bin)
+    assert tampered.returncode != 0
+    assert "Staged --appdir failed SHA-256 manifest verification" in tampered.stderr
+    assert "bin/tools/actions/container_manager.py: FAILED" in tampered.stderr
+
+
+def test_dbus_validate_session_accepts_all_session_manager_fields_and_rejects_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Execute _validate_session from patch 04 against all 14 upstream session fields and attack vectors."""
+    import os
+    import pwd
+    import socket
+    import textwrap
+    import types
+
+    p4_lines = (
+        (REPO_ROOT / "patches" / "waydroid" / "04-multi-instance-dbus-lxc.patch")
+        .read_text(encoding="utf-8")
+        .splitlines()
+    )
+    method_lines: list[str] = []
+    capturing = False
+    for line in p4_lines:
+        if line.startswith("+    def _validate_session("):
+            capturing = True
+        elif capturing and line.startswith("+    def "):
+            break
+        if capturing and line.startswith("+"):
+            method_lines.append(line[1:])
+    assert method_lines, "Failed to extract _validate_session from 04-multi-instance-dbus-lxc.patch"
+
+    class FakeDBusException(Exception):
+        def __init__(self, name: str, message: str) -> None:
+            super().__init__(f"{name}: {message}")
+            self.dbus_name = name
+            self.dbus_message = message
+
+    fake_dbus = types.SimpleNamespace(
+        exceptions=types.SimpleNamespace(DBusException=FakeDBusException)
+    )
+    fake_tools = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            defaults={
+                "work": "/var/lib/waydroid-aio/instances/default",
+                "data": "/var/lib/waydroid-aio/instances/default/data",
+            }
+        )
+    )
+    ns: dict[str, object] = {"os": os, "dbus": fake_dbus, "tools": fake_tools}
+    exec(textwrap.dedent("\n".join(method_lines)), ns)
+    validate_session = ns["_validate_session"]
+    assert callable(validate_session)
+
+    # Create a real directory + Unix sockets under tmp_path and map /run/user/1000 -> fake_run_user.
+    fake_uid = 1000
+    fake_gid = 1000
+    fake_run_user = tmp_path / "run_user_1000"
+    wl_subdir = fake_run_user / "aio-kgxkatbr"
+    pulse_dir = fake_run_user / "pulse"
+    wl_subdir.mkdir(parents=True)
+    pulse_dir.mkdir(parents=True)
+
+    wl_sock_path = wl_subdir / "wayland-0"
+    pa_sock_path = pulse_dir / "native"
+    wl_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    pa_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        wl_sock.bind(str(wl_sock_path))
+        pa_sock.bind(str(pa_sock_path))
+
+        real_lstat = os.lstat
+        real_realpath = os.path.realpath
+        real_islink = os.path.islink
+
+        def _map_path(path: str) -> str:
+            prefix = f"/run/user/{fake_uid}"
+            if path == prefix:
+                return str(fake_run_user)
+            if path.startswith(prefix + "/"):
+                return str(fake_run_user) + path[len(prefix) :]
+            return path
+
+        def _fake_lstat(path: str) -> os.stat_result:
+            st = real_lstat(_map_path(str(path)))
+            # Rewrite st_uid to fake_uid so ownership checks pass regardless of sandbox UID.
+            vals = list(st)
+            vals[4] = fake_uid
+            return os.stat_result(vals)
+
+        def _fake_realpath(path: str) -> str:
+            p = str(path)
+            mapped = _map_path(p)
+            if mapped != p:
+                resolved = real_realpath(mapped)
+                base = str(fake_run_user)
+                if resolved == base:
+                    return f"/run/user/{fake_uid}"
+                if resolved.startswith(base + "/"):
+                    return f"/run/user/{fake_uid}" + resolved[len(base) :]
+            return real_realpath(p)
+
+        def _fake_islink(path: str) -> bool:
+            p = str(path)
+            mapped = _map_path(p)
+            if mapped != p:
+                return real_islink(mapped)
+            return real_islink(p)
+
+        monkeypatch.setattr(os, "lstat", _fake_lstat)
+        monkeypatch.setattr(os.path, "realpath", _fake_realpath)
+        monkeypatch.setattr(os.path, "islink", _fake_islink)
+        monkeypatch.setattr(
+            pwd,
+            "getpwuid",
+            lambda uid: pwd.struct_passwd(
+                ("alice", "x", fake_uid, fake_gid, "Alice", "/home/alice", "/bin/bash")
+            ),
+        )
+        monkeypatch.setattr(os, "getgrouplist", lambda user, gid: [fake_gid, 1001])
+
+        # Exact 14-key payload produced by upstream tools/config/__init__.py + session_manager.py
+        base_session: dict[str, str] = {
+            "user_name": "alice",
+            "user_id": str(fake_uid),
+            "group_id": str(fake_gid),
+            "host_user": "/home/alice",
+            "pid": "73398",
+            "xdg_data_home": "/home/alice/.local/share",
+            "xdg_runtime_dir": f"/run/user/{fake_uid}",
+            "wayland_display": "aio-kgxkatbr/wayland-0",
+            "pulse_runtime_path": f"/run/user/{fake_uid}/pulse",
+            "state": "STOPPED",
+            "lcd_density": "240",
+            "background_start": "true",
+            "waydroid_user_state": "/attacker/injected/state",
+            "waydroid_data": "/attacker/injected/data",
+        }
+
+        cleaned = validate_session(None, base_session, fake_uid, fake_uid)
+        assert cleaned["pid"] == "73398"
+        assert cleaned["user_name"] == "alice"
+        assert cleaned["wayland_display"] == "aio-kgxkatbr/wayland-0"
+        assert cleaned["xdg_runtime_dir"] == f"/run/user/{fake_uid}"
+        assert cleaned["pulse_runtime_path"] == f"/run/user/{fake_uid}/pulse"
+        assert cleaned["waydroid_user_state"] == "/var/lib/waydroid-aio/instances/default"
+        assert cleaned["waydroid_data"] == "/var/lib/waydroid-aio/instances/default/data"
+
+        # Invalid/malicious session payloads must be rejected with InvalidArgs
+        bad_cases: list[tuple[dict[str, str], str]] = [
+            ({**base_session, "evil_field": "1"}, "Disallowed session field"),
+            (
+                {k: v for k, v in base_session.items() if k != "pid"},
+                "Invalid numeric session field: pid",
+            ),
+            ({**base_session, "pid": ""}, "Invalid numeric session field: pid"),
+            ({**base_session, "pid": "0"}, "Invalid numeric session field: pid"),
+            ({**base_session, "pid": "-1"}, "Invalid numeric session field: pid"),
+            ({**base_session, "pid": "0123"}, "Invalid numeric session field: pid"),
+            ({**base_session, "pid": "abc"}, "Invalid numeric session field: pid"),
+            ({**base_session, "pid": "\u00b2"}, "Invalid numeric session field: pid"),
+            ({**base_session, "user_name": "root"}, "does not match UID"),
+            ({**base_session, "background_start": "yes"}, "Invalid background_start"),
+            ({**base_session, "state": "HACKED"}, "Invalid session state"),
+            ({**base_session, "lcd_density": "-10"}, "Invalid lcd_density"),
+            ({**base_session, "lcd_density": "\u00b2"}, "Invalid lcd_density"),
+            ({**base_session, "host_user": "relative/home"}, "Invalid path for host_user"),
+            ({**base_session, "host_user": "/home/../etc"}, "Invalid path for host_user"),
+            ({**base_session, "xdg_data_home": "relative/share"}, "Invalid path for xdg_data_home"),
+            (
+                {**base_session, "xdg_data_home": "/home/alice/../etc"},
+                "Invalid path for xdg_data_home",
+            ),
+            ({**base_session, "user_id": "0"}, "not permitted"),
+            ({**base_session, "group_id": "9999"}, "not a valid group"),
+            ({**base_session, "wayland_display": "../wayland-0"}, "Invalid wayland_display"),
+            ({**base_session, "wayland_display": "/tmp/wayland-0"}, "Invalid wayland_display"),
+            ({**base_session, "wayland_display": "wayland-0\nfoo"}, "forbidden control characters"),
+        ]
+        for payload, expected_msg in bad_cases:
+            with pytest.raises(FakeDBusException) as exc_info:
+                validate_session(None, payload, fake_uid, fake_uid)
+            assert exc_info.value.dbus_name == "id.waydro.ContainerManager.InvalidArgs"
+            assert expected_msg in exc_info.value.dbus_message, (
+                f"Expected {expected_msg!r} in {exc_info.value.dbus_message!r} for {payload!r}"
+            )
+    finally:
+        wl_sock.close()
+        pa_sock.close()
+
+
+def test_patch04_stale_session_recovery_and_pulse_mount_guard() -> None:
+    """Verify patch 04 recovers from orphaned D-Bus sessions, surfaces id.waydro.* errors, and guards empty pulse paths."""
+    p4 = (REPO_ROOT / "patches" / "waydroid" / "04-multi-instance-dbus-lxc.patch").read_text(
+        encoding="utf-8"
+    )
+    # 1. app_manager.py maybeLaunchLater checks ContainerManager.GetSession() before reusing a stale session
+    assert "def maybeLaunchLater(args, launchNow):" in p4
+    assert "container_session = cm.GetSession()" in p4
+    assert 'if not container_session or container_session.get("state") == "STOPPED":' in p4
+    assert "Stale Waydroid session detected without active container" in p4
+    assert "session_svc.Stop()" in p4
+    assert "cm.Stop(False)" in p4
+
+    # 2. session_manager.py surfaces id.waydro.* D-Bus exceptions and exits non-zero on Start failure
+    assert 'dbus_name.startswith(("org.freedesktop.DBus.Python", "id.waydro."))' in p4
+    assert "sys.exit(1)" in p4
+
+    # 3. lxc.py generate_session_lxc_config skips PulseAudio bind mount when pulse_runtime_path is empty or socket absent
+    assert 'if session.get("pulse_runtime_path"):' in p4
+    assert "if os.path.exists(pulse_host_socket):" in p4
+    # 4. lxc.py start logs lxc-start exit code when wait_for_running fails
+    assert (
+        'logging.error("lxc-start failed for %s (returncode=%s)", get_container_name(), rc)' in p4
+    )
+
+    # 5. waydroid-aio-bridge appends $appdir/bin to PATH so host LXC is preferred and bundled LXC is fallback
+    bridge_text = (REPO_ROOT / "runtime" / "waydroid-aio-bridge").read_text(encoding="utf-8")
+    assert (
+        'PATH="$PATH:$appdir/bin" nohup "$appdir/bin/python3" -B "$appdir/bin/waydroid" container start'
+        in bridge_text
+    )
+    assert (
+        'PATH="$PATH:$appdir/bin" "$appdir/bin/python3" -B "$appdir/bin/waydroid" container stop'
+        in bridge_text
+    )
+    assert (
+        'PATH="$PATH:$appdir/bin" "$appdir/bin/python3" -B "$appdir/bin/waydroid" status'
+        in bridge_text
+    )
+    assert (
+        'PATH="$PATH:$appdir/bin" "$appdir/bin/python3" -B -u "$appdir/bin/waydroid" init'
+        in bridge_text
+    )
+    assert (
+        'PATH="$PATH:$appdir/bin" \\\n    PYTHONPATH="$appdir/bin${PYTHONPATH:+:$PYTHONPATH}" \\\n    "$appdir/bin/python3" -B - "$target_images"'
+        in bridge_text
+    )
+
+
+def test_embedded_session_start_retries_status_timeout_and_reports_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify EmbeddedSession.start() retries inner status() timeouts and reports rich diagnostics on outer timeout."""
+    import importlib
+    import types
+
+    runtime_dir = tmp_path / "run-user"
+    runtime_dir.mkdir()
+
+    if "gi" not in sys.modules:
+        fake_glib = types.SimpleNamespace(get_user_runtime_dir=lambda: str(runtime_dir))
+        fake_repo = types.ModuleType("gi.repository")
+        fake_repo.GLib = fake_glib  # type: ignore[attr-defined]
+        fake_gi = types.ModuleType("gi")
+        fake_gi.require_version = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
+        fake_gi.repository = fake_repo  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "gi", fake_gi)
+        monkeypatch.setitem(sys.modules, "gi.repository", fake_repo)
+        monkeypatch.delitem(sys.modules, "waydroid_aio.engine.embedded_session", raising=False)
+
+    from waydroid_aio.core.instance_service import SessionInfo, SessionState
+
+    es_mod = importlib.import_module("waydroid_aio.engine.embedded_session")
+    monkeypatch.setattr(es_mod, "display_directory", lambda: runtime_dir)
+    monkeypatch.setattr(es_mod.GLib, "get_user_runtime_dir", lambda: str(runtime_dir))
+
+    # Case 1: inner TimeoutError on status() is retried and startup completes once IP + boot_completed=1 arrive.
+    session = es_mod.EmbeddedSession(instance_id="default", slot=0)
+    try:
+        fake_proc = types.SimpleNamespace(pid=4242, returncode=None)
+        fake_launcher = types.SimpleNamespace(
+            process=fake_proc,
+            stderr_text=lambda: "",
+            stdout_text=lambda: "",
+        )
+        status_calls = 0
+
+        async def _fake_status():
+            nonlocal status_calls
+            status_calls += 1
+            if status_calls == 1:
+                return SessionInfo(SessionState.STOPPED)
+            if status_calls == 2:
+                raise TimeoutError("transient waydroid status timeout during cold start")
+            return SessionInfo(
+                SessionState.RUNNING,
+                wayland_display=session.socket,
+                ip_address="192.168.240.10",
+            )
+
+        session.status = _fake_status  # type: ignore[method-assign]
+        session.service.show_full_ui = AsyncMock(return_value=fake_launcher)  # type: ignore[method-assign]
+        session.properties.get = AsyncMock(return_value="1")  # type: ignore[method-assign]
+
+        ip = asyncio.run(session.start())
+        assert ip == "192.168.240.10"
+        assert status_calls == 3
+    finally:
+        session.release_display()
+
+    # Case 2: outer timeout includes last observed state/display/ip/launcher output in TimeoutError message.
+    session2 = es_mod.EmbeddedSession(instance_id="default", slot=0)
+    try:
+        fake_proc2 = types.SimpleNamespace(pid=4243, returncode=None)
+        fake_launcher2 = types.SimpleNamespace(
+            process=fake_proc2,
+            stderr_text=lambda: "Waiting for binder Service Manager...",
+            stdout_text=lambda: "",
+        )
+        first = True
+
+        async def _stalled_status():
+            nonlocal first
+            if first:
+                first = False
+                return SessionInfo(SessionState.STOPPED)
+            return SessionInfo(
+                SessionState.RUNNING,
+                wayland_display=session2.socket,
+                ip_address=None,
+            )
+
+        session2.status = _stalled_status  # type: ignore[method-assign]
+        session2.service.show_full_ui = AsyncMock(return_value=fake_launcher2)  # type: ignore[method-assign]
+        real_timeout = asyncio.timeout
+        monkeypatch.setattr(es_mod.asyncio, "timeout", lambda _secs: real_timeout(0.05))
+
+        with pytest.raises(TimeoutError) as exc_info:
+            asyncio.run(session2.start())
+        msg = str(exc_info.value)
+        assert "state=running" in msg
+        assert "ip=None" in msg
+        assert "Waiting for binder Service Manager" in msg
+    finally:
+        session2.release_display()
+
+    # Case 3: fail fast with RuntimeError when container_state stays STOPPED after session becomes active.
+    session3 = es_mod.EmbeddedSession(instance_id="default", slot=0)
+    try:
+        fake_proc3 = types.SimpleNamespace(pid=4244, returncode=None)
+        fake_launcher3 = types.SimpleNamespace(
+            process=fake_proc3,
+            stderr_text=lambda: "",
+            stdout_text=lambda: "",
+        )
+        first3 = True
+
+        async def _dead_container_status():
+            nonlocal first3
+            if first3:
+                first3 = False
+                return SessionInfo(SessionState.STOPPED, container_service_state="RUNNING")
+            return SessionInfo(
+                SessionState.RUNNING,
+                wayland_display=session3.socket,
+                ip_address=None,
+                container_state="STOPPED",
+                container_service_state="RUNNING",
+            )
+
+        session3.status = _dead_container_status  # type: ignore[method-assign]
+        session3.service.show_full_ui = AsyncMock(return_value=fake_launcher3)  # type: ignore[method-assign]
+        session3._read_container_log_tail = lambda _max_chars=500: (
+            "lxc-start failed for waydroid-slot0 (returncode=1)"
+        )  # type: ignore[method-assign]
+
+        async def _fast_sleep(_delay: float) -> None:
+            return None
+
+        monkeypatch.setattr(es_mod.asyncio, "sleep", _fast_sleep)
+
+        with pytest.raises(RuntimeError) as exc_info3:
+            asyncio.run(session3.start())
+        msg3 = str(exc_info3.value)
+        assert "container stopped during startup" in msg3.lower()
+        assert "lxc-start failed for waydroid-slot0" in msg3
+    finally:
+        session3.release_display()
+
+    # Case 4: fail fast with RuntimeError when container_service_state stays STOPPED during startup.
+    session4 = es_mod.EmbeddedSession(instance_id="default", slot=0)
+    try:
+        fake_proc4 = types.SimpleNamespace(pid=4245, returncode=None)
+        fake_launcher4 = types.SimpleNamespace(
+            process=fake_proc4,
+            stderr_text=lambda: "WayDroid container is not listening",
+            stdout_text=lambda: "",
+        )
+
+        async def _dead_service_status():
+            return SessionInfo(
+                SessionState.STOPPED,
+                container_service_state="STOPPED",
+            )
+
+        session4.status = _dead_service_status  # type: ignore[method-assign]
+        session4.service.show_full_ui = AsyncMock(return_value=fake_launcher4)  # type: ignore[method-assign]
+        session4._read_container_log_tail = lambda _max_chars=500: ""  # type: ignore[method-assign]
+
+        with pytest.raises(RuntimeError) as exc_info4:
+            asyncio.run(session4.start())
+        msg4 = str(exc_info4.value)
+        assert "container service is not running" in msg4.lower()
+        assert "WayDroid container is not listening" in msg4
+    finally:
+        session4.release_display()
+
+
+def test_bridge_umask_repair_stale_serve_detection_and_waydroid_log_tail(tmp_path, monkeypatch):
+    """Regression test for cmd_serve umask 0077 leak, 0700 overlay dir repair,
+    stale serve bridge_sha256 detection, and EmbeddedSession waydroid.log reading."""
+    import asyncio
+    import hashlib
+    import importlib
+    import os
+    import stat
+    import subprocess
+
+    from waydroid_aio.core.bridge_client import BridgeClient
+
+    bridge_path = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+    bridge_text = bridge_path.read_text(encoding="utf-8")
+
+    # 1. Static checks on bridge umask, log/lease chmods, PATH check, and cmd_serve ping.
+    assert "umask 0022" in bridge_text
+    assert "os.umask(0o022)" in bridge_text
+    assert "umask=0o022," in bridge_text
+    assert 'chmod 0644 "$log_file"' in bridge_text
+    assert 'chmod 0644 "$lease_file"' in bridge_text
+    assert '"bridge_sha256": bridge_sha256' in bridge_text
+    assert '":$proc_path:" != *":$appdir/bin:"*' in bridge_text
+
+    # 2. Live execution of prepare_instance_dirs() under umask 0077 repairs pre-existing 0700 dirs.
+    inst_dir = tmp_path / "aio" / "instances" / "default"
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    for rel in (
+        "overlay",
+        "overlay/vendor",
+        "overlay_rw",
+        "overlay_rw/system",
+        "overlay_rw/vendor",
+        "overlay_work",
+        "rootfs",
+        "data",
+        "host-permissions",
+    ):
+        d = inst_dir / rel
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+    os.chmod(inst_dir, 0o700)
+
+    uid = os.getuid()
+    gid = os.getgid()
+    script = (
+        f"source <(sed '/^main /,$d' {bridge_path})\n"
+        f"umask 0077\n"
+        f'prepare_instance_dirs "{inst_dir}" "{uid}" "{gid}" ""\n'
+    )
+    res = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"prepare_instance_dirs failed: {res.stderr}"
+    inst_mode = stat.S_IMODE(os.stat(inst_dir).st_mode)
+    assert inst_mode == 0o755, f"inst_dir should be repaired to 0755, got {oct(inst_mode)}"
+    for rel in (
+        "overlay",
+        "overlay/vendor",
+        "overlay_rw",
+        "overlay_rw/system",
+        "overlay_rw/vendor",
+        "overlay_work",
+        "overlay_work/system",
+        "overlay_work/vendor",
+        "rootfs",
+        "data",
+        "host-permissions",
+    ):
+        mode = stat.S_IMODE(os.stat(inst_dir / rel).st_mode)
+        assert mode == 0o755, f"{rel} should be repaired to 0755, got {oct(mode)}"
+
+    # 2b. Verify Android-owned subtrees are NOT recursively chowned on stop/init,
+    # rootfs / overlayfs upperdir/workdir stay root-owned (never chowned to host uid:gid),
+    # AppRun is included in runtime-manifest.sha256, cmd_serve restores cwd to '/',
+    # and firewalld configures waydroid-aio-egress for outbound internet access.
+    assert 'for sub in ("host-permissions", "helper-config"):' in bridge_text
+    assert 'if parent_sub in ("overlay_rw", "overlay_work"):' in bridge_text
+    assert 'if sub == "rootfs":' in bridge_text
+    assert 'elif sub != "data" and (sst.st_uid != uid or sst.st_gid != gid):' in bridge_text
+    assert 'restore_instance_ownership "$inst_dir"' not in bridge_text
+    assert 'restore_instance_ownership "$legacy_dir"' not in bridge_text
+    assert 'srv.bind(sock_name)\n    os.chdir("/")' in bridge_text
+    assert "--new-policy=waydroid-aio-egress" in bridge_text
+    assert "--delete-policy=waydroid-aio-egress" in bridge_text
+
+    packaging_text = (REPO_ROOT / "packaging" / "make-aio-appimage.sh").read_text(encoding="utf-8")
+    assert "\t\tAppRun \\\n\t\tsharun \\" in packaging_text
+    assert "grep -Fq '  AppRun'" in packaging_text
+
+    # 3. BridgeClient.ping_session() rejects stale cmd_serve whose bridge_sha256 mismatches.
+    fake_appdir = tmp_path / "appdir"
+    fake_bridge = fake_appdir / "bin" / "waydroid-aio-bridge"
+    fake_bridge.parent.mkdir(parents=True)
+    fake_bridge.write_bytes(b"#!/usr/bin/env bash\necho new-bridge\n")
+    expected_sha = hashlib.sha256(fake_bridge.read_bytes()).hexdigest()
+
+    fake_sock = tmp_path / "bridge.sock"
+    fake_sock.write_text("", encoding="utf-8")
+    client = BridgeClient(appdir=fake_appdir, aio_home=tmp_path / "aio", socket_path=fake_sock)
+
+    rpc_calls: list[str] = []
+
+    async def _stale_rpc(subcmd: str, _args=None, *, timeout: float = 300.0):
+        rpc_calls.append(subcmd)
+        if subcmd == "ping":
+            return {
+                "rc": 0,
+                "stdout": "pong",
+                "stderr": "",
+                "aio_home": str(client.aio_home),
+                "bridge_sha256": "0" * 64,
+            }
+        return {"rc": 0, "stdout": "bye", "stderr": ""}
+
+    monkeypatch.setattr(client, "_rpc", _stale_rpc)
+    assert asyncio.run(client.ping_session()) is False
+    assert rpc_calls == ["ping", "shutdown"]
+
+    async def _fresh_rpc(subcmd: str, _args=None, *, timeout: float = 300.0):
+        return {
+            "rc": 0,
+            "stdout": "pong",
+            "stderr": "",
+            "aio_home": str(client.aio_home),
+            "bridge_sha256": expected_sha,
+        }
+
+    monkeypatch.setattr(client, "_rpc", _fresh_rpc)
+    assert asyncio.run(client.ping_session()) is True
+
+    # 4. EmbeddedSession._read_container_log_tail() reads <inst_dir>/waydroid.log and lxc.log
+    # with labeled per-file tails, and patch 04 writes lxc.log + chmods logs in finally:.
+    p4_text = (REPO_ROOT / "patches" / "waydroid" / "04-multi-instance-dbus-lxc.patch").read_text(
+        encoding="utf-8"
+    )
+    assert '"-o", lxc_log, "-l", "WARN"' in p4_text
+    assert "finally:\n+" in p4_text
+    assert "os.chmod(args.log, 0o644)" in p4_text
+    assert "os.chmod(lxc_log, 0o644)" in p4_text
+
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("WAYDROID_AIO_HOME", str(tmp_path / "aio"))
+    monkeypatch.setenv("WAYDROID_AIO_INSTANCE", "default")
+    monkeypatch.setenv("WAYDROID_AIO_INSTANCE_DIR", str(inst_dir))
+    (inst_dir / "waydroid.log").write_text(
+        "(1234) [Mon] lxc-start: waydroid-slot0: failed to mount rootfs\n",
+        encoding="utf-8",
+    )
+    es_mod = importlib.import_module("waydroid_aio.engine.embedded_session")
+    monkeypatch.setattr(es_mod.GLib, "get_user_runtime_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(es_mod, "display_directory", lambda: tmp_path)
+    session = es_mod.EmbeddedSession(instance_id="default", slot=0)
+    try:
+        tail = session._read_container_log_tail()
+        assert "[waydroid.log]" in tail
+        assert "lxc-start: waydroid-slot0: failed to mount rootfs" in tail
+
+        class _FakeLauncher:
+            def __init__(self, rc=None) -> None:
+                self.process = type("_Proc", (), {"returncode": rc})()
+
+            def stderr_text(self) -> str:
+                return "[23:54:57] Starting waydroid session"
+
+            def stdout_text(self) -> str:
+                return ""
+
+        session.launcher = _FakeLauncher(rc=None)
+        combined_detail = session._startup_failure_detail()
+        assert "[waydroid.log]" in combined_detail
+        assert "Starting waydroid session" in combined_detail
+
+        # check_running() passes when launcher & container are running, and fails fast with logs when stopped.
+        from waydroid_aio.core.instance_service import SessionInfo
+
+        async def _status_running():
+            return SessionInfo(
+                state=es_mod.SessionState.RUNNING,
+                wayland_display=session.socket,
+                ip_address="192.168.240.112",
+                container_state="RUNNING",
+                container_service_state="RUNNING",
+            )
+
+        async def _status_stopped():
+            return SessionInfo(
+                state=es_mod.SessionState.RUNNING,
+                wayland_display=session.socket,
+                ip_address="192.168.240.112",
+                container_state="STOPPED",
+                container_service_state="RUNNING",
+            )
+
+        monkeypatch.setattr(session, "status", _status_running)
+        asyncio.run(session.check_running())
+
+        monkeypatch.setattr(session, "status", _status_stopped)
+        with pytest.raises(RuntimeError, match="failed to mount rootfs"):
+            asyncio.run(session.check_running())
+
+        session.launcher = _FakeLauncher(rc=1)
+        with pytest.raises(RuntimeError, match="Starting waydroid session"):
+            asyncio.run(session.check_running())
+    finally:
+        session.launcher = None
+        session.release_display()
+
+
+def test_repair_corrupted_android_data_quarantines_host_uid_wipeout(tmp_path: Path) -> None:
+    """Verify legacy host-UID-corrupted Android /data is detected, quarantined, and never false-positives."""
+    import os
+    import subprocess
+
+    bridge_path = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+    bridge_text = bridge_path.read_text(encoding="utf-8")
+
+    # 1. Footgun function restore_instance_ownership() must be removed, and recovery must be guarded.
+    assert "restore_instance_ownership()" not in bridge_text
+    assert 'if ! _is_lxc_container_running "$appdir" "$slot"; then' in bridge_text
+    assert 'repair_corrupted_android_data "$inst_dir" "$uid" "$gid" "$appdir"' in bridge_text
+    assert (
+        'repair_corrupted_android_data "$inst_dir" "$owner_uid" "$owner_gid" "$appdir"'
+        in bridge_text
+    )
+
+    uid = os.getuid()
+    gid = os.getgid()
+    assert uid > 0, "Test expects non-root execution"
+
+    def _run_repair(
+        inst_dir: Path, target_uid: int, target_gid: int
+    ) -> subprocess.CompletedProcess:
+        script = (
+            f"source <(sed '/^main /,$d' {bridge_path})\n"
+            f'repair_corrupted_android_data "{inst_dir}" "{target_uid}" "{target_gid}" ""\n'
+        )
+        return subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 2. Signal A: /data/data has >= 5 packages all owned by host uid:gid (0 app UIDs >= 10000).
+    inst_a = tmp_path / "inst-signal-a"
+    for pkg in (
+        "com.android.systemui",
+        "com.android.launcher3",
+        "com.android.settings",
+        "com.android.providers.media",
+        "com.android.documentsui",
+    ):
+        (inst_a / "data" / "data" / pkg).mkdir(parents=True)
+    (inst_a / "data" / "media" / "0" / "Download").mkdir(parents=True)
+    (inst_a / "data" / "media" / "0" / "Download" / "keep.txt").write_text("user-file")
+
+    res_a = _run_repair(inst_a, uid, gid)
+    assert res_a.returncode == 0, res_a.stderr
+    assert "Detected corrupted Android /data ownership" in res_a.stderr
+    assert (inst_a / "data").is_dir()
+    assert list((inst_a / "data").iterdir()) == []
+    backups_a = sorted(inst_a.glob("data.corrupted-uid-*"))
+    assert len(backups_a) == 1
+    assert (backups_a[0] / "media" / "0" / "Download" / "keep.txt").read_text() == "user-file"
+
+    # 3. Signal B: non-host Android sentinel dirs (/data/property, /data/misc/adb, /data/misc/keystore)
+    # owned by host uid:gid.
+    inst_b = tmp_path / "inst-signal-b"
+    for rel in ("property", "misc/adb", "misc/keystore"):
+        (inst_b / "data" / rel).mkdir(parents=True)
+
+    res_b = _run_repair(inst_b, uid, gid)
+    assert res_b.returncode == 0, res_b.stderr
+    assert "sentinels owned by" in res_b.stderr
+    assert (inst_b / "data").is_dir()
+    assert list((inst_b / "data").iterdir()) == []
+    assert len(list(inst_b.glob("data.corrupted-uid-*"))) == 1
+
+    # 4. Zero false positives when files are NOT owned by target host uid:gid (simulating healthy Android UIDs).
+    inst_ok = tmp_path / "inst-healthy"
+    for pkg in (
+        "com.android.systemui",
+        "com.android.launcher3",
+        "com.android.settings",
+        "com.android.providers.media",
+        "com.android.documentsui",
+    ):
+        (inst_ok / "data" / "data" / pkg).mkdir(parents=True)
+    for rel in ("property", "misc/adb", "misc/keystore"):
+        (inst_ok / "data" / rel).mkdir(parents=True)
+
+    res_ok = _run_repair(inst_ok, 99999, 99999)
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert "Detected corrupted Android /data ownership" not in res_ok.stderr
+    assert (inst_ok / "data" / "data" / "com.android.systemui").is_dir()
+    assert list(inst_ok.glob("data.corrupted-uid-*")) == []
+
+    # 5. Zero false positives on fresh empty /data, uid=0, or symlinked /data.
+    inst_empty = tmp_path / "inst-empty"
+    (inst_empty / "data").mkdir(parents=True)
+    res_empty = _run_repair(inst_empty, uid, gid)
+    assert res_empty.returncode == 0
+    assert list(inst_empty.glob("data.corrupted-uid-*")) == []
+
+    inst_root = tmp_path / "inst-root"
+    for rel in ("property", "misc/adb"):
+        (inst_root / "data" / rel).mkdir(parents=True)
+    res_root = _run_repair(inst_root, 0, 0)
+    assert res_root.returncode == 0
+    assert (inst_root / "data" / "property").is_dir()
+    assert list(inst_root.glob("data.corrupted-uid-*")) == []
+
+    inst_sym = tmp_path / "inst-symlink"
+    inst_sym.mkdir(parents=True)
+    real_target = tmp_path / "real-data"
+    for rel in ("property", "misc/adb"):
+        (real_target / rel).mkdir(parents=True)
+    (inst_sym / "data").symlink_to(real_target)
+    res_sym = _run_repair(inst_sym, uid, gid)
+    assert res_sym.returncode == 0
+    assert (inst_sym / "data").is_symlink()
+    assert list(inst_sym.glob("data.corrupted-uid-*")) == []
