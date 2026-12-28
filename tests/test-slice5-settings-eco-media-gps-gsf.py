@@ -282,3 +282,66 @@ def test_entrypoint_overwrites_runtime_and_instance_dir(tmp_path: Path, monkeypa
     assert slot == 0
     assert os.environ["WAYDROID_AIO_RUNTIME_DIR"] == "/run/waydroid-aio/slot-0"
     assert os.environ["WAYDROID_AIO_INSTANCE_DIR"] != "/tmp/stale-instance-dir"
+
+
+def test_eco_mode_resync_active_limits_updates_cpu_quota_and_fps() -> None:
+    calls: list[dict[str, object]] = []
+
+    class _QuotaBridge:
+        async def apply_limits(
+            self,
+            slot: int,
+            *,
+            cpu_cores: int | None = None,
+            ram_mb: int | None = None,
+            eco: bool = False,
+            eco_cpu_quota: int | None = None,
+        ) -> None:
+            calls.append(
+                {
+                    "slot": slot,
+                    "cpu_cores": cpu_cores,
+                    "ram_mb": ram_mb,
+                    "eco": eco,
+                    "eco_cpu_quota": eco_cpu_quota,
+                }
+            )
+
+    bridge = _QuotaBridge()
+    adb_cmds: list[tuple[str, ...]] = []
+
+    class _FakeAdb:
+        async def device_command(self, *args: str, timeout: int = 10) -> bytes:
+            adb_cmds.append(args)
+            if "--get" in args:
+                return b"volume is 10 in range [0..15]"
+            return b""
+
+    eco_settings = [60, 15, 25]
+    ctrl = EcoModeController(
+        bridge=bridge,
+        slot=0,
+        get_limits=lambda: (4, 4096),
+        get_serial=lambda: "127.0.0.1:5555",
+        get_eco_settings=lambda: tuple(eco_settings),
+        adb_factory=lambda _serial: _FakeAdb(),
+    )
+
+    async def _run() -> None:
+        # While inactive, resync is a no-op
+        assert await ctrl.resync_active_limits() is None
+        res = await ctrl.set_eco_mode(True)
+        assert res.enabled and res.limits_ok and res.fps_ok
+
+        # Simulate user changing Eco CPU quota and Eco FPS cap while Eco Mode is active
+        eco_settings[1] = 20
+        eco_settings[2] = 40
+        resync = await ctrl.resync_active_limits()
+        assert resync is not None
+        assert resync.enabled and resync.limits_ok and resync.fps_ok
+
+    asyncio.run(_run())
+    assert len(calls) == 2
+    assert calls[-1]["eco"] is True
+    assert calls[-1]["eco_cpu_quota"] == 40
+    assert any("peak_refresh_rate 20" in " ".join(c) for c in adb_cmds)

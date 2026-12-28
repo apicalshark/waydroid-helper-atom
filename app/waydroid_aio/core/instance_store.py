@@ -517,6 +517,7 @@ class InstanceStore:
         new_name: str,
         *,
         images_path: str | None = None,
+        inherit_images_path: bool = True,
         width: int | None = None,
         height: int | None = None,
         dpi: int | None = None,
@@ -542,11 +543,12 @@ class InstanceStore:
             # Pre-check slot capacity before expensive copy.
             self.allocate_slot()
             src_dir = source.instance_dir(self.aio_home)
-            normalized_images = (
-                str(Path(images_path).expanduser().resolve())
-                if images_path is not None and images_path.strip()
-                else (source.images_path if images_path is None else None)
-            )
+            if images_path is not None and images_path.strip():
+                normalized_images: str | None = str(Path(images_path).expanduser().resolve())
+            elif inherit_images_path and images_path is None:
+                normalized_images = source.images_path
+            else:
+                normalized_images = None
             opt_fields = {
                 "cpu_cores": source.cpu_cores,
                 "ram_limit_mb": source.ram_limit_mb,

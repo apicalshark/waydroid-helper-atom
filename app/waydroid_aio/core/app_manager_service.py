@@ -12,7 +12,7 @@ from typing import Any
 
 from .adb_client import AdbClient
 from .atomic_fs import atomic_write_text
-from .host import bundled_tool_path
+from .host import bundled_tool_path, host_data_dir
 
 _PACKAGE_RE = re.compile(r"^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$")
 
@@ -30,9 +30,12 @@ class InstalledApp:
 
     package: str
     is_system: bool = False
+    label: str = ""
 
     @property
     def display_name(self) -> str:
+        if self.label.strip():
+            return self.label.strip()
         tail = self.package.rsplit(".", 1)[-1]
         return tail.replace("_", " ").replace("-", " ").title() or self.package
 
@@ -51,10 +54,55 @@ class AppManagerService:
         )
         user_pkgs = self._parse_package_list(user_raw)
         if not include_system:
-            return [InstalledApp(package=p, is_system=False) for p in sorted(user_pkgs)]
-        all_raw = await self._adb.device_command("shell", "pm", "list", "packages", timeout=20)
-        all_pkgs = self._parse_package_list(all_raw)
-        return [InstalledApp(package=p, is_system=(p not in user_pkgs)) for p in sorted(all_pkgs)]
+            target_pkgs = sorted(user_pkgs)
+        else:
+            all_raw = await self._adb.device_command("shell", "pm", "list", "packages", timeout=20)
+            target_pkgs = sorted(self._parse_package_list(all_raw))
+        labels = await self._resolve_app_labels(set(target_pkgs))
+        return [
+            InstalledApp(
+                package=p,
+                is_system=(p not in user_pkgs),
+                label=labels.get(p, ""),
+            )
+            for p in target_pkgs
+        ]
+
+    async def _resolve_app_labels(self, packages: set[str]) -> dict[str, str]:
+        """Best-effort resolution of real Android app labels from `dumpsys package`."""
+        if not packages:
+            return {}
+        try:
+            raw = await self._adb.device_command(
+                "shell", "dumpsys", "package", "packages", timeout=20
+            )
+        except Exception:
+            return {}
+        text = raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw)
+        return self._parse_dumpsys_labels(text, packages)
+
+    @staticmethod
+    def _parse_dumpsys_labels(text: str, target_packages: set[str]) -> dict[str, str]:
+        """Extract non-localized application labels from `dumpsys package packages` output."""
+        labels: dict[str, str] = {}
+        current_pkg: str | None = None
+        pkg_header_re = re.compile(r"^\s*Package \[([A-Za-z0-9_.]+)\]")
+        label_re = re.compile(r"nonLocalizedLabel=([^\s].*?)(?:\s+[A-Za-z0-9_]+=|$)")
+        for line in text.splitlines():
+            m_pkg = pkg_header_re.match(line)
+            if m_pkg:
+                candidate = m_pkg.group(1)
+                current_pkg = candidate if candidate in target_packages else None
+                continue
+            if current_pkg is None or current_pkg in labels:
+                continue
+            if "nonLocalizedLabel=" in line:
+                m_lbl = label_re.search(line)
+                if m_lbl:
+                    val = m_lbl.group(1).strip().strip("'\"")
+                    if val and val.lower() != "null" and not val.startswith("@"):
+                        labels[current_pkg] = val
+        return labels
 
     @staticmethod
     def _parse_package_list(raw: bytes | str) -> set[str]:
@@ -124,13 +172,10 @@ class AppManagerService:
         if desktop_dir is not None:
             target_dir = desktop_dir
         else:
-            xdg_data_home = os.environ.get("XDG_DATA_HOME", "").strip()
-            if xdg_data_home:
-                target_dir = Path(xdg_data_home) / "applications"
-            else:
-                target_dir = Path.home() / ".local" / "share" / "applications"
+            target_dir = host_data_dir() / "applications"
         target_dir.mkdir(parents=True, exist_ok=True)
-        launcher_bin = bundled_tool_path("waydroid-aio")
+        appimage_bin = os.environ.get("APPIMAGE", "").strip()
+        launcher_bin = appimage_bin or bundled_tool_path("waydroid-aio")
         if launcher_bin:
             exec_cmd = (
                 f"{shlex.quote(launcher_bin)} --emulator "

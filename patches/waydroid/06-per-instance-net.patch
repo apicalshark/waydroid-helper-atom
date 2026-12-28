@@ -63,7 +63,7 @@ index 3ce3910..21eb923 100755
  LXC_DHCP_MAX="253"
  LXC_DHCP_CONFILE=""
  LXC_DHCP_PING="true"
-@@ -103,25 +126,28 @@ start_nftables() {
+@@ -103,25 +126,30 @@ start_nftables() {
      NFT_RULESET=""
      if [ -n "$LXC_IPV6_ARG" ] && [ "$LXC_IPV6_NAT" = "true" ]; then
          NFT_RULESET="${NFT_RULESET}
@@ -99,6 +99,8 @@ index 3ce3910..21eb923 100755
 +add rule inet ${NFT_TABLE} input iifname ${LXC_BRIDGE} icmp type { echo-request, echo-reply, destination-unreachable, time-exceeded } accept;
 +add rule inet ${NFT_TABLE} input iifname ${LXC_BRIDGE} drop;
 +add chain inet ${NFT_TABLE} forward { type filter hook forward priority 0; };
++add rule inet ${NFT_TABLE} forward iifname ${LXC_BRIDGE} oifname "waydroid*" drop;
++add rule inet ${NFT_TABLE} forward iifname "waydroid*" oifname ${LXC_BRIDGE} drop;
 +add rule inet ${NFT_TABLE} forward iifname ${LXC_BRIDGE} accept;
 +add rule inet ${NFT_TABLE} forward oifname ${LXC_BRIDGE} accept;
 +add table ip ${NFT_TABLE};
@@ -108,7 +110,7 @@ index 3ce3910..21eb923 100755
      nft "${NFT_RULESET}"
  }
  
-@@ -226,15 +249,15 @@ stop_iptables() {
+@@ -226,15 +251,15 @@ stop_iptables() {
  stop_nftables() {
      # Adding table before removing them is just to avoid
      # delete error for non-existent table

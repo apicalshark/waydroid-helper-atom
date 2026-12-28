@@ -675,7 +675,6 @@ _emit_manifest_cand() {
 					-path '*/share/icons' -o \
 					-path '*/share/themes' -o \
 					-path '*/share/locale' -o \
-					-path '*/site-packages/gi' -o \
 					-path '*/site-packages/cairo' -o \
 					-path '*/site-packages/pywayland' -o \
 					-path '*/gamepad' \
@@ -696,6 +695,16 @@ _emit_manifest_cand() {
 				-print | while IFS= read -r cand; do
 				_emit_manifest_cand "$cand"
 			done
+			# Include headless GObject Introspection typelibs required by waydroid container runtime
+			find "$tree" -path '*/girepository-1.0/*' \( -type f -o -type l \) \
+				\( \
+					-name 'GLib-*.typelib' -o \
+					-name 'GObject-*.typelib' -o \
+					-name 'Gio-*.typelib' -o \
+					-name 'GModule-*.typelib' \
+				\) -print | while IFS= read -r cand; do
+				_emit_manifest_cand "$cand"
+			done
 		fi
 	done
 	for single in \
@@ -714,6 +723,20 @@ if [ ! -s "$manifest_list" ]; then
 	printf '%s\n' "ERROR: runtime manifest file list is empty" >&2
 	rm -f "$manifest_list"
 	exit 1
+fi
+if find "$APPDIR" -path '*/site-packages/gi/__init__.py' -print -quit 2>/dev/null | grep -q .; then
+	if ! grep -q 'site-packages/gi/' "$manifest_list"; then
+		printf '%s\n' "ERROR: runtime manifest missing site-packages/gi entries" >&2
+		rm -f "$manifest_list"
+		exit 1
+	fi
+fi
+if find "$APPDIR" -path '*/girepository-1.0/GLib-*.typelib' -print -quit 2>/dev/null | grep -q .; then
+	if ! grep -q 'girepository-1.0/GLib-.*\.typelib$' "$manifest_list"; then
+		printf '%s\n' "ERROR: runtime manifest missing headless GLib typelib" >&2
+		rm -f "$manifest_list"
+		exit 1
+	fi
 fi
 (
 	cd "$APPDIR"

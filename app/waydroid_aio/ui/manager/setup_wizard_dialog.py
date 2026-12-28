@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
 from gettext import gettext as _
+from typing import Literal
 
 import gi
 
@@ -17,6 +19,17 @@ from waydroid_aio.core.diagnostics_service import detect_binder_support
 from waydroid_aio.core.display_presets import DISPLAY_PRESETS
 from waydroid_aio.core.extensions.manager import probe_bwrap_binary_async
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
+from waydroid_aio.ui.dialogs import DialogTaskTracker, present_toast
+
+
+@dataclass(frozen=True)
+class SetupWizardOutcome:
+    """Typed completion outcome emitted by `SetupWizardDialog`."""
+
+    action: Literal["completed", "skipped", "dismissed"]
+    instance: InstanceConfig | None = None
+    created: bool = False
+    modified: bool = False
 
 
 def _detect_binder_status() -> tuple[bool, str]:
@@ -37,7 +50,7 @@ class SetupWizardDialog(Adw.Dialog):
         *,
         on_open_images: Callable[..., None],
         on_open_diagnostics: Callable[[], None],
-        on_finished: Callable[[InstanceConfig | None], None] | None = None,
+        on_finished: Callable[[SetupWizardOutcome], None] | None = None,
     ) -> None:
         super().__init__(
             title=_("Welcome to Waydroid AIO"),
@@ -51,6 +64,10 @@ class SetupWizardDialog(Adw.Dialog):
         self._on_finished = on_finished
         self._step = 0
         self._preset_modified = False
+        self._finished_emitted = False
+        self._tasks = DialogTaskTracker()
+        self._tasks.attach(self)
+        self.connect("closed", self._on_dialog_closed)
 
         self.toast_overlay = Adw.ToastOverlay()
         tv = Adw.ToolbarView()
@@ -61,7 +78,9 @@ class SetupWizardDialog(Adw.Dialog):
         header.pack_start(self.back_btn)
 
         self.skip_btn = Gtk.Button(label=_("Skip"))
-        self.skip_btn.connect("clicked", lambda *_: self._finish(None))
+        self.skip_btn.connect(
+            "clicked", lambda *_: self._finish(SetupWizardOutcome(action="skipped"))
+        )
         header.pack_start(self.skip_btn)
 
         self.title_widget = Adw.WindowTitle(
@@ -93,7 +112,7 @@ class SetupWizardDialog(Adw.Dialog):
 
     def _schedule_step1_checks(self) -> bool:
         try:
-            asyncio.create_task(self._refresh_host_checks_async(force_refresh=False))
+            self._tasks.track(self._refresh_host_checks_async(force_refresh=False))
         except RuntimeError:
             pass
         return GLib.SOURCE_REMOVE
@@ -130,7 +149,7 @@ class SetupWizardDialog(Adw.Dialog):
         self._recheck_btn = Gtk.Button(label=_("Re-check"), valign=Gtk.Align.CENTER)
         self._recheck_btn.connect(
             "clicked",
-            lambda *_: asyncio.create_task(self._refresh_host_checks_async(force_refresh=True)),
+            lambda *_: self._tasks.track(self._refresh_host_checks_async(force_refresh=True)),
         )
         recheck_row.add_suffix(self._recheck_btn)
         group.add(recheck_row)
@@ -263,6 +282,8 @@ class SetupWizardDialog(Adw.Dialog):
             return
         name = self.inst_name_row.get_text().strip() or "Default"
         raw_idx = int(self.preset_row.get_selected())
+        created_new = False
+        modified = False
         try:
             existing = self.store.list_instances()
             if existing:
@@ -270,6 +291,7 @@ class SetupWizardDialog(Adw.Dialog):
                 if self._has_existing_keep_option and raw_idx == 0:
                     if name != cur.name:
                         cfg = self.store.update_instance(cur.id, name=name)
+                        modified = True
                     else:
                         cfg = cur
                 else:
@@ -284,16 +306,34 @@ class SetupWizardDialog(Adw.Dialog):
                     cfg = self.store.update_instance(
                         cur.id, name=name, width=width, height=height, dpi=dpi
                     )
+                    modified = True
             else:
                 preset_idx = max(0, min(raw_idx, len(DISPLAY_PRESETS) - 1))
                 _lbl, width, height, dpi = DISPLAY_PRESETS[preset_idx]
                 cfg = self.store.create_instance(name, width=width, height=height, dpi=dpi)
+                created_new = True
+                modified = True
         except Exception as exc:
-            self.toast_overlay.add_toast(Adw.Toast.new(str(exc)))
+            present_toast(self.toast_overlay, str(exc), assertive=True)
             return
-        self._finish(cfg)
+        self._finish(
+            SetupWizardOutcome(
+                action="completed",
+                instance=cfg,
+                created=created_new,
+                modified=modified,
+            )
+        )
 
-    def _finish(self, cfg: InstanceConfig | None) -> None:
-        if callable(self._on_finished):
-            self._on_finished(cfg)
+    def _on_dialog_closed(self, *_args) -> None:
+        if not self._finished_emitted:
+            self._finished_emitted = True
+            if callable(self._on_finished):
+                self._on_finished(SetupWizardOutcome(action="dismissed"))
+
+    def _finish(self, outcome: SetupWizardOutcome) -> None:
+        if not self._finished_emitted:
+            self._finished_emitted = True
+            if callable(self._on_finished):
+                self._on_finished(outcome)
         self.close()

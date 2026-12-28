@@ -468,3 +468,191 @@ def test_cold_launch_open_files_hooks_present():
     assert "_launch_emulator_with_packages" in mgr_text
     assert "def handle_open_files(" in emu_text
     assert "_pending_open_packages" in emu_text
+
+
+def test_slice2_portable_detection_display_server_bwrap_shortcuts_and_cli_tab(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from waydroid_aio.core.app_manager_service import AppManagerService
+    from waydroid_aio.core.extensions import manager as ext_mgr
+    from waydroid_aio.core.host import (
+        _is_portable_mode,
+        display_server_type,
+        supports_x11_window_control,
+    )
+    from waydroid_aio.entrypoint import (
+        build_forwarded_argv,
+        configure_portable_env,
+        dispatch_command_line,
+        parse_args,
+    )
+
+    # 1. Portable detection respects WAYDROID_AIO_PORTABLE=0 even when WAYDROID_AIO_HOME is set
+    monkeypatch.setenv("WAYDROID_AIO_HOME", str(tmp_path / "aio"))
+    monkeypatch.setenv("WAYDROID_AIO_PORTABLE", "0")
+    assert (
+        _is_portable_mode(
+            dict(**{"WAYDROID_AIO_HOME": str(tmp_path), "WAYDROID_AIO_PORTABLE": "0"})
+        )
+        is False
+    )
+    assert configure_portable_env() is False
+
+    apprun_text = APPRUN_SCRIPT.read_text(encoding="utf-8")
+    assert apprun_text.index("_USER_SET_AIO_HOME=0") < apprun_text.index(
+        'export WAYDROID_AIO_HOME="$AIO_HOME"'
+    )
+    assert "export WAYDROID_AIO_PORTABLE=0" in apprun_text
+
+    # 2. Headless display server helper
+    assert display_server_type({"XDG_SESSION_TYPE": "wayland"}) == "wayland"
+    assert supports_x11_window_control({"XDG_SESSION_TYPE": "wayland"}) is False
+    assert display_server_type({"XDG_SESSION_TYPE": "x11"}) == "x11"
+    assert supports_x11_window_control({"XDG_SESSION_TYPE": "x11"}) is True
+    assert display_server_type({"WAYLAND_DISPLAY": "wayland-0"}) == "wayland"
+    assert display_server_type({"DISPLAY": ":0"}) == "x11"
+
+    # 3. Host bwrap probing uses sanitized host PATH so bundled APPDIR/bin/bwrap cannot shadow host
+    fake_appdir = tmp_path / "appdir"
+    (fake_appdir / "bin").mkdir(parents=True)
+    bundled_bwrap = fake_appdir / "bin" / "bwrap"
+    bundled_bwrap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    bundled_bwrap.chmod(0o755)
+    host_bin = tmp_path / "host-bin"
+    host_bin.mkdir()
+    host_bwrap = host_bin / "bwrap"
+    host_bwrap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    host_bwrap.chmod(0o755)
+
+    monkeypatch.setenv("APPDIR", str(fake_appdir))
+    monkeypatch.setenv("PATH", f"{fake_appdir / 'bin'}:{host_bin}")
+    monkeypatch.delenv("HOSTPATH", raising=False)
+    resolved, err = ext_mgr.probe_bwrap_binary(appdir=fake_appdir, verify_live=False)
+    assert err == ""
+    assert resolved == str(host_bwrap)
+
+    # 4. Persistent desktop shortcut uses host_data_dir() and APPIMAGE
+    host_data = tmp_path / "host-share"
+    monkeypatch.setenv("HOST_XDG_DATA_HOME", str(host_data))
+    monkeypatch.setenv("APPIMAGE", "/opt/Waydroid-AIO.AppImage")
+    desktop = AppManagerService.export_desktop_shortcut(
+        "com.example.game",
+        instance_id="default",
+        instance_name="Default",
+    )
+    assert desktop.parent == host_data / "applications"
+    assert (
+        "Exec=/opt/Waydroid-AIO.AppImage --emulator --instance default --package com.example.game"
+        in desktop.read_text(encoding="utf-8")
+    )
+
+    # 5. CLI --tab forwarding
+    parsed = parse_args(["--tab", "extensions"])
+    assert parsed.tab == "extensions"
+    forwarded = build_forwarded_argv("waydroid-aio", None, [], tab="extensions")
+    assert forwarded == ["waydroid-aio", "--tab", "extensions"]
+    selected_tabs: list[str] = []
+
+    class _FakeWin:
+        def handle_select_tab(self, tab: str) -> None:
+            selected_tabs.append(tab)
+
+    rc = dispatch_command_line(
+        ["waydroid-aio", "--tab", "extensions"],
+        cwd=None,
+        ensure_window=lambda: _FakeWin(),
+    )
+    assert rc == 0
+    assert selected_tabs == ["extensions"]
+
+
+def test_slice3_transfer_retry_dotted_dir_error_detail_app_labels_and_media_dialog(
+    tmp_path: Path,
+) -> None:
+    from waydroid_aio.core.app_manager_service import AppManagerService
+    from waydroid_aio.core.transfer_coordinator import TransferCoordinator
+    from waydroid_aio.core.xapk_service import PackageInstallError
+
+    async def _run() -> None:
+        # 1. Dotted destination directory preserved across pull retry + indeterminate progress
+        pulled_dirs: list[Path] = []
+        running_progress: list[float | None] = []
+        attempts = [0]
+
+        class _FakeMedia:
+            def __init__(self, _serial: str) -> None:
+                pass
+
+            async def pull(self, _remote: str, local_dir: Path) -> Path:
+                pulled_dirs.append(local_dir)
+                attempts[0] += 1
+                if attempts[0] == 1:
+                    raise RuntimeError("transient pull error")
+                return local_dir / "clip.mp4"
+
+        async def _failing_installer(_serial: str, _path: Path) -> str:
+            raise PackageInstallError(
+                "Friendly summary",
+                "Failure [INSTALL_FAILED_NO_MATCHING_ABIS: raw stderr]",
+            )
+
+        coord = TransferCoordinator(
+            lambda: "192.168.240.112:5555",
+            media_service_factory=_FakeMedia,
+            package_installer=_failing_installer,
+        )
+        coord.on(
+            "changed",
+            lambda: [
+                running_progress.append(t.progress) for t in coord.tasks if t.status == "running"
+            ],
+        )
+        dotted_dir = tmp_path / "exports.v1"
+        dotted_dir.mkdir()
+        t1 = coord.enqueue_pull("/sdcard/Movies/clip.mp4", dotted_dir)
+        await asyncio.sleep(0.05)
+        assert t1.status == "failed"
+        assert all(p is None for p in running_progress)
+
+        t2 = coord.retry_task(t1.id)
+        assert t2 is not None
+        await asyncio.sleep(0.05)
+        assert t2.status == "completed"
+        assert pulled_dirs == [dotted_dir, dotted_dir]
+
+        # 2. PackageInstallError propagates summary + error_detail
+        pkg_task = coord.enqueue_install(tmp_path / "app.apk")
+        await asyncio.sleep(0.05)
+        assert pkg_task.status == "failed"
+        assert pkg_task.error == "Friendly summary"
+        assert "INSTALL_FAILED_NO_MATCHING_ABIS" in pkg_task.error_detail
+
+        # 3. AppManagerService resolves real Android app labels with fallback
+        class _FakeAdb:
+            async def device_command(self, *args, **_kwargs) -> bytes:
+                if args[:4] == ("shell", "pm", "list", "packages") and "-3" in args:
+                    return b"package:com.example.alpha\npackage:com.example.beta\n"
+                if args[:4] == ("shell", "dumpsys", "package", "packages"):
+                    return (
+                        b"  Package [com.example.alpha] (123):\n"
+                        b"    nonLocalizedLabel=Alpha Game\n"
+                        b"  Package [com.example.beta] (456):\n"
+                        b"    nonLocalizedLabel=null\n"
+                    )
+                return b""
+
+        svc = AppManagerService("192.168.240.112:5555", adb=_FakeAdb())
+        apps = await svc.list_apps()
+        by_pkg = {a.package: a for a in apps}
+        assert by_pkg["com.example.alpha"].display_name == "Alpha Game"
+        assert by_pkg["com.example.beta"].display_name == "Beta"
+
+    asyncio.run(_run())
+
+    # 4. MediaManagerDialog uses overflow MenuButton for app rows and parents alerts to self
+    media_ui = (APP_DIR / "waydroid_aio" / "ui" / "emulator" / "media_manager_dialog.py").read_text(
+        encoding="utf-8"
+    )
+    assert "_build_app_actions_popover" in media_ui
+    assert "dialog.present(self._parent)" not in media_ui
+    assert "dialog.present(self)" in media_ui

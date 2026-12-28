@@ -49,6 +49,16 @@ class RecordingConfig:
         )
 
 
+@dataclass(frozen=True)
+class RecordingStartResult:
+    """Structured outcome returned by `HostScreenRecorder.start()`."""
+
+    started: bool
+    output_path: Path | None = None
+    audio_warning: str | None = None
+    cancelled: bool = False
+
+
 def is_ffmpeg_available() -> bool:
     """Return True when host ``ffmpeg`` binary is available in PATH."""
     return shutil.which("ffmpeg") is not None
@@ -176,7 +186,7 @@ class HostScreenRecorder:
         self.serial = serial
         self.on_state_changed = on_state_changed
         self.on_ended = on_ended
-        self._state: str = "idle"  # idle | recording | paused | stopping
+        self._state: str = "idle"  # idle | starting | recording | paused | stopping
         self._output_path: Path | None = None
         self._ffmpeg_proc: asyncio.subprocess.Process | None = None
         self._adb_proc: asyncio.subprocess.Process | None = None
@@ -269,26 +279,18 @@ class HostScreenRecorder:
         except Exception:
             pass
 
-    async def start(self, output_path: Path, config: RecordingConfig | None = None) -> None:
+    async def start(
+        self, output_path: Path, config: RecordingConfig | None = None
+    ) -> RecordingStartResult:
         """Start host-side recording into ``output_path``."""
         if self._state != "idle":
-            return
+            return RecordingStartResult(started=False)
         ffmpeg_bin = shutil.which("ffmpeg")
         if not ffmpeg_bin:
             raise RuntimeError("ffmpeg is not installed on the host.")
 
         cfg = (config or RecordingConfig()).normalized()
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        monitor_src, mic_src = (
-            await detect_pulse_sources() if cfg.audio_mode != "none" else (None, None)
-        )
-        cmd = build_ffmpeg_command(
-            output_path,
-            cfg,
-            monitor_source=monitor_src,
-            mic_source=mic_src,
-            ffmpeg_bin=ffmpeg_bin,
-        )
 
         self._stop_requested = False
         self._stopping_explicitly = False
@@ -297,17 +299,74 @@ class HostScreenRecorder:
         self._output_path = output_path
         self._accumulated_sec = 0.0
         self._pause_event.set()
+        self._set_state("starting")
 
-        self._ffmpeg_proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        self._start_mono = time.monotonic()
-        self._set_state("recording")
-        self._stderr_task = asyncio.create_task(self._drain_ffmpeg_stderr(self._ffmpeg_proc))
-        self._pump_task = asyncio.create_task(self._pump_video_loop(cfg))
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            monitor_src, mic_src = (
+                await detect_pulse_sources() if cfg.audio_mode != "none" else (None, None)
+            )
+            if self._stop_requested:
+                self._output_path = None
+                self._set_state("idle")
+                return RecordingStartResult(started=False, cancelled=True)
+
+            want_game = cfg.audio_mode in ("game", "both")
+            want_mic = cfg.audio_mode in ("mic", "both")
+            chosen_mic = cfg.mic_device or mic_src
+            missing_game = want_game and not monitor_src
+            missing_mic = want_mic and not chosen_mic
+            audio_warning: str | None = None
+            if missing_game and missing_mic:
+                audio_warning = (
+                    "Game and microphone audio sources were unavailable; recording video only."
+                )
+            elif missing_game:
+                audio_warning = "Game audio source was unavailable; recording without game audio."
+            elif missing_mic:
+                audio_warning = (
+                    "Microphone audio source was unavailable; recording without microphone audio."
+                )
+
+            cmd = build_ffmpeg_command(
+                output_path,
+                cfg,
+                monitor_source=monitor_src,
+                mic_source=mic_src,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            if self._stop_requested:
+                await self._kill_and_wait(proc)
+                self._output_path = None
+                self._set_state("idle")
+                return RecordingStartResult(started=False, cancelled=True)
+
+            self._ffmpeg_proc = proc
+            self._start_mono = time.monotonic()
+            self._set_state("recording")
+            self._stderr_task = asyncio.create_task(self._drain_ffmpeg_stderr(self._ffmpeg_proc))
+            self._pump_task = asyncio.create_task(self._pump_video_loop(cfg))
+            return RecordingStartResult(
+                started=True,
+                output_path=output_path,
+                audio_warning=audio_warning,
+            )
+        except BaseException:
+            if proc is not None and proc.returncode is None:
+                await self._kill_and_wait(proc)
+            if self._ffmpeg_proc is not None and self._ffmpeg_proc.returncode is None:
+                await self._kill_and_wait(self._ffmpeg_proc)
+            self._ffmpeg_proc = None
+            self._output_path = None
+            self._set_state("idle")
+            raise
 
     def _notify_early_exit(self, reason: str | None) -> None:
         if self._stopping_explicitly:
@@ -455,6 +514,18 @@ class HostScreenRecorder:
     async def stop(self) -> Path | None:
         """Stop recording cleanly and finalize the MP4 container."""
         if self._state == "idle":
+            return None
+        if self._state == "starting":
+            self._stopping_explicitly = True
+            self._stop_requested = True
+            self._pause_event.set()
+            ffmpeg = self._ffmpeg_proc
+            self._ffmpeg_proc = None
+            if ffmpeg is not None and ffmpeg.returncode is None:
+                await self._kill_and_wait(ffmpeg)
+            self._output_path = None
+            self._accumulated_sec = 0.0
+            self._set_state("idle")
             return None
         if self._state == "paused":
             self.resume()

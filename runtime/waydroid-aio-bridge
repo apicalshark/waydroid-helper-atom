@@ -1430,22 +1430,40 @@ setup_instance_network() {
     # 2. Enable IPv4 forwarding
     sysctl -q -w net.ipv4.ip_forward=1
 
-    # 2b. If firewalld is active (e.g. Fedora), bind bridge to a minimal non-trusted runtime zone
-    # allowing only DHCP/DNS and forwarding (never the blanket 'trusted' zone).
+    # 2b. If firewalld is active (e.g. Fedora), serialize zone/policy mutations under
+    # /run/waydroid-aio/firewalld.lock, disable intra-zone forwarding (--remove-forward +
+    # cross-slot DROP policy), and bind this slot's bridge to 'waydroid-aio'.
     if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-        log "Configuring minimal non-trusted firewalld zone 'waydroid-aio' for $bridge"
-        if ! firewall-cmd --get-zones 2>/dev/null | tr ' ' '\n' | grep -Fxq "waydroid-aio"; then
-            firewall-cmd --permanent --new-zone=waydroid-aio >/dev/null 2>&1 || true
-            firewall-cmd --permanent --zone=waydroid-aio --set-target=DROP >/dev/null 2>&1 || true
-            firewall-cmd --permanent --zone=waydroid-aio --add-service=dns >/dev/null 2>&1 || true
-            firewall-cmd --permanent --zone=waydroid-aio --add-service=dhcp >/dev/null 2>&1 || true
-            firewall-cmd --permanent --zone=waydroid-aio --add-forward >/dev/null 2>&1 || true
-            firewall-cmd --reload >/dev/null 2>&1 || true
-        fi
-        firewall-cmd --zone=waydroid-aio --add-service=dns >/dev/null 2>&1 || true
-        firewall-cmd --zone=waydroid-aio --add-service=dhcp >/dev/null 2>&1 || true
-        firewall-cmd --zone=waydroid-aio --add-forward >/dev/null 2>&1 || true
-        firewall-cmd --zone=waydroid-aio --change-interface="$bridge" >/dev/null 2>&1 || true
+        log "Configuring isolated firewalld zone 'waydroid-aio' for $bridge"
+        install -d -m 0755 -o 0 -g 0 /run/waydroid-aio
+        (
+            flock -x 9
+            local needs_reload=0
+            if ! firewall-cmd --get-zones 2>/dev/null | tr ' ' '\n' | grep -Fxq "waydroid-aio"; then
+                firewall-cmd --permanent --new-zone=waydroid-aio >/dev/null 2>&1 || true
+                firewall-cmd --permanent --zone=waydroid-aio --set-target=DROP >/dev/null 2>&1 || true
+                firewall-cmd --permanent --zone=waydroid-aio --add-service=dns >/dev/null 2>&1 || true
+                firewall-cmd --permanent --zone=waydroid-aio --add-service=dhcp >/dev/null 2>&1 || true
+                firewall-cmd --permanent --zone=waydroid-aio --remove-forward >/dev/null 2>&1 || true
+                needs_reload=1
+            fi
+            if firewall-cmd --get-policies >/dev/null 2>&1; then
+                if ! firewall-cmd --get-policies 2>/dev/null | tr ' ' '\n' | grep -Fxq "waydroid-aio-isolate"; then
+                    firewall-cmd --permanent --new-policy=waydroid-aio-isolate >/dev/null 2>&1 || true
+                    firewall-cmd --permanent --policy=waydroid-aio-isolate --add-ingress-zone=waydroid-aio >/dev/null 2>&1 || true
+                    firewall-cmd --permanent --policy=waydroid-aio-isolate --add-egress-zone=waydroid-aio >/dev/null 2>&1 || true
+                    firewall-cmd --permanent --policy=waydroid-aio-isolate --set-target=DROP >/dev/null 2>&1 || true
+                    needs_reload=1
+                fi
+            fi
+            if (( needs_reload == 1 )); then
+                firewall-cmd --reload >/dev/null 2>&1 || true
+            fi
+            firewall-cmd --zone=waydroid-aio --add-service=dns >/dev/null 2>&1 || true
+            firewall-cmd --zone=waydroid-aio --add-service=dhcp >/dev/null 2>&1 || true
+            firewall-cmd --zone=waydroid-aio --remove-forward >/dev/null 2>&1 || true
+            firewall-cmd --zone=waydroid-aio --change-interface="$bridge" >/dev/null 2>&1 || true
+        ) 9>/run/waydroid-aio/firewalld.lock
     fi
 
     # 3. Configure isolated nftables table waydroid_slot<N>
@@ -1471,6 +1489,8 @@ table inet ${nft_table} {
     }
     chain forward {
         type filter hook forward priority 0; policy accept;
+        iifname "${bridge}" oifname "waydroid*" drop
+        iifname "waydroid*" oifname "${bridge}" drop
         iifname "${bridge}" accept
         oifname "${bridge}" ct state established,related accept
     }
@@ -2849,9 +2869,21 @@ stop_single_instance() {
         "$nft_bin" delete table inet "$nft_table" 2>/dev/null || true
     fi
 
-    # 4. Remove bridge from firewalld runtime zone (if active) and delete bridge interface
+    # 4. Remove bridge from firewalld runtime zone (serialized under firewalld.lock),
+    # delete the temporary zone/policy when idle, and delete the bridge interface.
     if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-        firewall-cmd --zone=waydroid-aio --remove-interface="$bridge" >/dev/null 2>&1 || true
+        install -d -m 0755 -o 0 -g 0 /run/waydroid-aio
+        (
+            flock -x 9
+            firewall-cmd --zone=waydroid-aio --remove-interface="$bridge" >/dev/null 2>&1 || true
+            local remaining_ifaces
+            remaining_ifaces="$(firewall-cmd --zone=waydroid-aio --list-interfaces 2>/dev/null || true)"
+            if [[ -z "${remaining_ifaces// }" ]]; then
+                firewall-cmd --permanent --delete-policy=waydroid-aio-isolate >/dev/null 2>&1 || true
+                firewall-cmd --permanent --delete-zone=waydroid-aio >/dev/null 2>&1 || true
+                firewall-cmd --reload >/dev/null 2>&1 || true
+            fi
+        ) 9>/run/waydroid-aio/firewalld.lock
     fi
     if ip link show "$bridge" >/dev/null 2>&1; then
         log "Removing bridge $bridge"
@@ -3236,6 +3268,7 @@ cmd_init_images() {
     validate_instance_id "$instance_id"
     validate_slot "$slot"
     validate_system_type "$system_type"
+    assert_slot_owner "$slot" "$uid"
 
     local inst_dir target_images
     inst_dir="$(validate_instance_path "$aio_home" "$instance_id")"
@@ -3246,19 +3279,26 @@ cmd_init_images() {
         in_aio_home=1
     fi
 
-    mkdir -p "$target_images"
-    prepare_instance_dirs "$inst_dir" "$uid" "$gid" "$appdir"
+    install -d -m 0755 -o 0 -g 0 /run/waydroid-aio
+    local init_runtime_dir=""
+    init_runtime_dir="$(mktemp -d /run/waydroid-aio/.init-images-slotXXXXXX)"
+    chmod 0755 "$init_runtime_dir"
 
     local _init_reclaimed=0
     local _init_rc=0
     _init_images_reclaim() {
         (( _init_reclaimed == 0 )) || return 0
         _init_reclaimed=1
-        restore_instance_config_ownership "$inst_dir" "$uid" "$gid" "$appdir"
-        if (( in_aio_home == 1 )); then
+        if [[ -n "$init_runtime_dir" && -d "$init_runtime_dir" && ! -L "$init_runtime_dir" ]]; then
+            rm -rf -- "$init_runtime_dir" 2>/dev/null || true
+        fi
+        if [[ -d "$inst_dir" ]]; then
+            restore_instance_config_ownership "$inst_dir" "$uid" "$gid" "$appdir"
+        fi
+        if (( in_aio_home == 1 )) && [[ -d "$target_images" ]]; then
             _dirfd_chown_tree "$appdir" "$target_images" "$uid" "$gid"
         fi
-        if (( in_aio_home == 1 || _init_rc == 0 )); then
+        if (( in_aio_home == 1 || _init_rc == 0 )) && [[ -d "$target_images" ]]; then
             local py_bin="$appdir/bin/python3"
             [[ -x "$py_bin" ]] || py_bin="$(command -v python3 2>/dev/null || true)"
             if [[ -n "$py_bin" ]]; then
@@ -3337,13 +3377,15 @@ PY
     trap '_init_images_reclaim; trap - EXIT INT TERM; exit 130' INT
     trap '_init_images_reclaim; trap - EXIT INT TERM; exit 143' TERM
 
+    mkdir -p "$target_images"
+    prepare_instance_dirs "$inst_dir" "$uid" "$gid" "$appdir"
+
     export WAYDROID_AIO_HOME="$aio_home"
     export WAYDROID_AIO_IMAGE_POOL="$target_images"
     export WAYDROID_AIO_INSTANCE="$instance_id"
     export WAYDROID_AIO_INSTANCE_DIR="$inst_dir"
     export WAYDROID_AIO_SLOT="$slot"
-    WAYDROID_AIO_RUNTIME_DIR="$(get_slot_runtime_dir "$slot")"
-    export WAYDROID_AIO_RUNTIME_DIR
+    export WAYDROID_AIO_RUNTIME_DIR="$init_runtime_dir"
     export PYTHONUNBUFFERED=1
 
     log "Initializing Waydroid Base Image Pool ($system_type) into $target_images for instance '$instance_id' (slot $slot)..."
@@ -5462,31 +5504,98 @@ def _handle(conn: socket.socket) -> None:
             pass
 
 
-# Pin the live staged AppDir via a root-owned flock-locked lease file so pruning never deletes it.
+# Pin the live staged AppDir via an atomically published, root-owned flock-locked
+# lease file under .stage.lock so concurrent pruning never races or deletes it.
+# Fail closed if lease publication fails.
 serve_lease_dir = "/run/waydroid-aio/serve-leases"
+stage_root = "/run/waydroid-aio/staged-appdir"
+stage_lock_path = os.path.join(stage_root, ".stage.lock")
 serve_lease_fd: int | None = None
 serve_lease_path: str | None = None
+serve_lease_tmp: str | None = None
+stage_lock_fd: int | None = None
 try:
+    os.makedirs(stage_root, mode=0o755, exist_ok=True)
+    os.chown(stage_root, 0, 0)
+    os.chmod(stage_root, 0o755)
+    stage_lock_fd = os.open(
+        stage_lock_path,
+        os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    os.fchown(stage_lock_fd, 0, 0)
+    os.fchmod(stage_lock_fd, 0o600)
+    fcntl.flock(stage_lock_fd, fcntl.LOCK_EX)
+
     os.makedirs(serve_lease_dir, mode=0o755, exist_ok=True)
     os.chown(serve_lease_dir, 0, 0)
     os.chmod(serve_lease_dir, 0o755)
     serve_lease_path = os.path.join(serve_lease_dir, f"serve-{os.getpid()}.lease")
+    serve_lease_tmp = os.path.join(serve_lease_dir, f".serve-{os.getpid()}.lease.tmp")
+    try:
+        os.unlink(serve_lease_tmp)
+    except FileNotFoundError:
+        pass
     serve_lease_fd = os.open(
-        serve_lease_path,
-        os.O_RDWR | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        serve_lease_tmp,
+        os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
         0o644,
     )
     os.fchown(serve_lease_fd, 0, 0)
     os.fchmod(serve_lease_fd, 0o644)
     fcntl.flock(serve_lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    os.write(serve_lease_fd, f"{pinned_appdir}\n{os.getpid()}\n".encode("utf-8"))
-except OSError:
+    payload = f"{pinned_appdir}\n{os.getpid()}\n".encode("utf-8")
+    os.write(serve_lease_fd, payload)
+    os.fsync(serve_lease_fd)
+    os.replace(serve_lease_tmp, serve_lease_path)
+    serve_lease_tmp = None
+    lease_dir_fd = os.open(serve_lease_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(lease_dir_fd)
+    finally:
+        os.close(lease_dir_fd)
+except OSError as exc:
     if serve_lease_fd is not None:
         try:
             os.close(serve_lease_fd)
         except OSError:
             pass
         serve_lease_fd = None
+    if serve_lease_tmp is not None:
+        try:
+            os.unlink(serve_lease_tmp)
+        except OSError:
+            pass
+    try:
+        srv.close()
+    except Exception:
+        pass
+    try:
+        os.unlink(sock_name, dir_fd=dir_fd)
+    except OSError:
+        pass
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+    except OSError:
+        pass
+    try:
+        os.unlink(lock_name, dir_fd=dir_fd)
+    except OSError:
+        pass
+    try:
+        os.close(dir_fd)
+    except OSError:
+        pass
+    sys.stderr.write(f"bridge: failed to publish serve lease: {exc}\n")
+    sys.exit(1)
+finally:
+    if stage_lock_fd is not None:
+        try:
+            fcntl.flock(stage_lock_fd, fcntl.LOCK_UN)
+            os.close(stage_lock_fd)
+        except OSError:
+            pass
 
 pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="bridge-rpc")
 try:

@@ -24,6 +24,8 @@ from waydroid_aio.core.gsf_service import (
 )
 from waydroid_aio.core.instance_service import InstanceService
 from waydroid_aio.core.log import logger
+from waydroid_aio.ui.a11y import set_accessible_label
+from waydroid_aio.ui.dialogs import present_toast
 
 UNCERTIFIED_REGISTRATION_URL = "https://www.google.com/android/uncertified/"
 
@@ -244,6 +246,7 @@ class GsfDialog(Adw.Dialog):
             tooltip_text=_("Copy GSF ID"),
             valign=Gtk.Align.CENTER,
         )
+        set_accessible_label(copy_btn, _("Copy GSF ID"))
         copy_btn.add_css_class("flat")
         copy_btn.connect("clicked", self._on_copy_clicked)
         id_row.add_suffix(copy_btn)
@@ -361,7 +364,7 @@ class GsfDialog(Adw.Dialog):
             cb()
 
     def _show_toast(self, message: str) -> None:
-        self._toast_overlay.add_toast(Adw.Toast.new(message))
+        present_toast(self._toast_overlay, message)
 
     def _on_start_clicked(self, _button: Gtk.Button) -> None:
         if self._current_task is None or self._current_task.done():

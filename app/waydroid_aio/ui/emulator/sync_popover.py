@@ -11,6 +11,7 @@ from typing import Any
 
 from gi.repository import GLib, Gtk
 
+from waydroid_aio.core.host import supports_x11_window_control
 from waydroid_aio.core.sync_bus import (
     SyncBus,
     SyncConnectionState,
@@ -438,73 +439,85 @@ class SyncPopover(Gtk.Popover):
         self.peers_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         box.append(self.peers_box)
 
-        bulk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._bulk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.select_all_btn = Gtk.Button(label=_("Select All"), hexpand=True)
         self.select_all_btn.add_css_class("flat")
         self.select_all_btn.connect("clicked", self._on_select_all)
-        bulk_row.append(self.select_all_btn)
+        self._bulk_row.append(self.select_all_btn)
 
         self.select_none_btn = Gtk.Button(label=_("Clear"), hexpand=True)
         self.select_none_btn.add_css_class("flat")
         self.select_none_btn.connect("clicked", self._on_select_none)
-        bulk_row.append(self.select_none_btn)
-        box.append(bulk_row)
+        self._bulk_row.append(self.select_none_btn)
+        box.append(self._bulk_row)
 
-        jitter_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        jitter_header.append(Gtk.Label(label=_("Random Micro-Delay"), xalign=0, hexpand=True))
+        self._jitter_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._jitter_header.append(Gtk.Label(label=_("Random Micro-Delay"), xalign=0, hexpand=True))
         self.jitter_value_lbl = Gtk.Label(label="0 ms")
         self.jitter_value_lbl.add_css_class("dimmed")
         self.jitter_value_lbl.add_css_class("numeric")
-        jitter_header.append(self.jitter_value_lbl)
-        box.append(jitter_header)
+        self._jitter_header.append(self.jitter_value_lbl)
+        box.append(self._jitter_header)
 
         self.jitter_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 50, 5)
         self.jitter_scale.set_draw_value(False)
         self.jitter_scale.connect("value-changed", self._on_jitter_changed)
         box.append(self.jitter_scale)
 
-        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.toggle_btn = Gtk.Button(label=_("Start Sync"), hexpand=True, sensitive=False)
         self.toggle_btn.add_css_class("suggested-action")
         self.toggle_btn.connect("clicked", self._on_toggle_sync)
-        btn_row.append(self.toggle_btn)
+        self._btn_row.append(self.toggle_btn)
 
         self.pause_btn = Gtk.Button(label=_("Pause"), sensitive=False)
         self.pause_btn.connect("clicked", self._on_toggle_pause)
-        btn_row.append(self.pause_btn)
-        box.append(btn_row)
+        self._btn_row.append(self.pause_btn)
+        box.append(self._btn_row)
 
+        x11_controls = supports_x11_window_control()
         box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
-        win_lbl = Gtk.Label(label=_("Window Arrangement"), xalign=0)
+        win_lbl = Gtk.Label(
+            label=_("Window Arrangement") if x11_controls else _("Window Controls"),
+            xalign=0,
+        )
         win_lbl.add_css_class("caption-heading")
         box.append(win_lbl)
 
-        arrange_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._arrange_row = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=6,
+            visible=x11_controls,
+        )
         grid_btn = Gtk.Button(
             label=_("Grid"), hexpand=True, tooltip_text=_("Tile synced windows in a grid")
         )
         grid_btn.connect("clicked", lambda *_: self._arrange("grid"))
-        arrange_row.append(grid_btn)
+        self._arrange_row.append(grid_btn)
 
         diag_btn = Gtk.Button(
             label=_("Diagonal"), hexpand=True, tooltip_text=_("Cascade synced windows diagonally")
         )
         diag_btn.connect("clicked", lambda *_: self._arrange("diagonal"))
-        arrange_row.append(diag_btn)
-        box.append(arrange_row)
+        self._arrange_row.append(diag_btn)
+        box.append(self._arrange_row)
 
         extra_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.pin_btn = Gtk.ToggleButton(
             label=_("Always on Top"),
             hexpand=True,
-            tooltip_text=_("Pin this Emulator Window above others (direct on X11)"),
+            visible=x11_controls,
+            tooltip_text=_("Pin this Emulator Window above others (X11)"),
         )
         self._pin_handler = self.pin_btn.connect("toggled", self._on_pin_toggled)
         extra_row.append(self.pin_btn)
 
         boss_btn = Gtk.Button(
             label=_("Boss Key"),
-            tooltip_text=_("Hide all synced Emulator Windows (Ctrl+Alt+H)"),
+            hexpand=not x11_controls,
+            tooltip_text=_(
+                "Minimize all synced Emulator Windows (Ctrl+Alt+H; restore via Instance Manager)"
+            ),
         )
         boss_btn.connect("clicked", lambda *_: self._trigger_boss_key())
         extra_row.append(boss_btn)
@@ -590,9 +603,16 @@ class SyncPopover(Gtk.Popover):
         self.error_lbl.set_visible(False)
         while child := self.peers_box.get_first_child():
             self.peers_box.remove(child)
-        if not peers:
+        has_peers = bool(peers)
+        self._bulk_row.set_visible(has_peers)
+        self._jitter_header.set_visible(has_peers)
+        self.jitter_scale.set_visible(has_peers)
+        self._btn_row.set_visible(has_peers)
+        if not has_peers:
             empty = Gtk.Label(
-                label=_("No other running Android Instances detected."),
+                label=_(
+                    "No other running Android Instances detected. Launch another instance to sync input."
+                ),
                 xalign=0,
                 wrap=True,
             )

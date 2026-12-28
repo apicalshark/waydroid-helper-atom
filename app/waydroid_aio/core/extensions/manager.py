@@ -194,7 +194,8 @@ def probe_bwrap_binary(
     to `/usr/bin/bwrap`.
     """
     candidates: list[Path] = []
-    host_bwrap = shutil.which("bwrap")
+    host_path = host_environment(system_path=True).get("PATH", "")
+    host_bwrap = shutil.which("bwrap", path=host_path)
     if host_bwrap:
         candidates.append(Path(host_bwrap))
     if appdir is not None:

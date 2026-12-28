@@ -663,16 +663,20 @@ class SkillCasting(BaseWidget):
             pass
 
     def _on_cancel_button_config_changed(self, key: str, value: bool, restoring: bool) -> None:
-        """处理取消施法按钮配置变更"""
+        """Record cancel-button config change; workspace mutation is deferred until confirmed."""
         if restoring:
             return
+
+    def apply_cancel_button_config(self) -> None:
+        """Apply deferred cancel-button widget creation/removal on settings confirmation."""
         try:
-            if value:
+            enabled = bool(self.get_config_value("enable_cancel_button"))
+            if enabled:
                 self._enable_cancel_button()
             else:
                 self._disable_cancel_button()
         except (ValueError, TypeError) as e:
-            logger.error(f"SkillCasting {id(self)} _on_cancel_button_config_changed error: {e}")
+            logger.error(f"SkillCasting {id(self)} apply_cancel_button_config error: {e}")
 
     # def _on_custom_event(self, event):
     #     """处理自定义事件"""

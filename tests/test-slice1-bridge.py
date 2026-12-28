@@ -22,17 +22,34 @@ from waydroid_aio.core.instance_store import InstanceConfig
 def test_default_socket_path_uses_private_xdg_runtime_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from waydroid_aio.core import host as host_mod
+
     rt_dir = tmp_path / "xdg-rt"
     rt_dir.mkdir(mode=0o700)
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+    rt_link = tmp_path / "xdg-rt-link"
+    rt_link.symlink_to(rt_dir)
+    monkeypatch.setattr(host_mod, "_allowed_user_runtime_root", lambda: rt_dir.resolve())
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_link))
     aio_a = tmp_path / "aio-a"
     aio_b = tmp_path / "aio-b"
     sock_a = BridgeClient.default_socket_path(aio_home=aio_a)
     sock_b = BridgeClient.default_socket_path(aio_home=aio_b)
     assert sock_a.name == "bridge.sock"
-    assert sock_a.parent.parent == rt_dir / "waydroid-aio"
+    assert sock_a.parent.parent == rt_dir.resolve() / "waydroid-aio"
     assert sock_a != sock_b
     assert stat.S_IMODE(sock_a.parent.stat().st_mode) == 0o700
+
+
+def test_default_socket_path_falls_back_when_xdg_runtime_outside_allowed_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside_rt = tmp_path / "outside-rt"
+    outside_rt.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(outside_rt))
+    aio_home = tmp_path / "aio"
+    sock = BridgeClient.default_socket_path(aio_home=aio_home)
+    assert sock == aio_home.resolve() / "run" / "bridge.sock"
+    assert stat.S_IMODE(sock.parent.stat().st_mode) == 0o700
 
 
 def test_default_socket_path_falls_back_to_aio_home_when_no_xdg_runtime(
@@ -1115,3 +1132,54 @@ def test_slice1_run_ext_tx_fails_fast_on_missing_cp_to_data_and_bad_hardlink(
         check=False,
     )
     assert res_good.returncode == 0, res_good.stderr
+
+
+def test_slice1_cross_slot_isolation_serialized_firewalld_init_images_and_leases() -> None:
+    """Verify cross-slot drops, firewalld.lock + idle cleanup, init-images ownership, atomic serve leases, and gi manifest."""
+    bridge = (REPO_ROOT / "runtime" / "waydroid-aio-bridge").read_text(encoding="utf-8")
+    p6 = (REPO_ROOT / "patches" / "waydroid" / "06-per-instance-net.patch").read_text(
+        encoding="utf-8"
+    )
+    packager = (REPO_ROOT / "packaging" / "make-aio-appimage.sh").read_text(encoding="utf-8")
+
+    # Cross-slot forward drop rules in both bridge and patch
+    assert 'iifname "${bridge}" oifname "waydroid*" drop' in bridge
+    assert 'iifname "waydroid*" oifname "${bridge}" drop' in bridge
+    assert 'iifname ${LXC_BRIDGE} oifname "waydroid*" drop;' in p6
+    assert 'iifname "waydroid*" oifname ${LXC_BRIDGE} drop;' in p6
+
+    # Serialized firewalld lifecycle with cross-slot isolation & idle zone cleanup
+    assert "/run/waydroid-aio/firewalld.lock" in bridge
+    assert "--remove-forward" in bridge
+    assert "--add-forward" not in bridge
+    assert "waydroid-aio-isolate" in bridge
+    assert "--delete-zone=waydroid-aio" in bridge
+    assert "--list-interfaces" in bridge
+
+    # cmd_init_images enforces slot ownership and uses ephemeral runtime dir with early trap
+    init_idx = bridge.index("cmd_init_images()")
+    next_fn = bridge.index("cmd_run_ext_tx()", init_idx)
+    init_block = bridge[init_idx:next_fn]
+    assert 'assert_slot_owner "$slot" "$uid"' in init_block
+    assert "mktemp -d /run/waydroid-aio/.init-images-slotXXXXXX" in init_block
+    assert init_block.index('assert_slot_owner "$slot" "$uid"') < init_block.index(
+        'mkdir -p "$target_images"'
+    )
+    assert init_block.index("trap '_init_images_reclaim' EXIT") < init_block.index(
+        'mkdir -p "$target_images"'
+    )
+
+    # cmd_serve publishes serve leases atomically under .stage.lock and fails closed
+    serve_idx = bridge.index("serve_lease_dir = ")
+    serve_block = bridge[serve_idx:]
+    assert ".stage.lock" in serve_block
+    assert "os.fsync(serve_lease_fd)" in serve_block
+    assert "os.replace(serve_lease_tmp, serve_lease_path)" in serve_block
+    assert "sys.exit(1)" in serve_block
+
+    # Runtime manifest includes site-packages/gi and headless typelibs
+    assert "-path '*/site-packages/gi'" not in packager
+    assert "GLib-*.typelib" in packager
+    assert "GObject-*.typelib" in packager
+    assert "Gio-*.typelib" in packager
+    assert "GModule-*.typelib" in packager

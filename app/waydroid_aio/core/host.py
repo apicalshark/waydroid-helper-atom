@@ -65,7 +65,10 @@ def host_command(*argv: str, env: dict[str, str] | None = None) -> list[str]:
 
 def _is_portable_mode(env: Mapping[str, str]) -> bool:
     """Return True when portable XDG isolation is active (WAYDROID_AIO_PORTABLE/HOME/sibling)."""
-    if env.get("WAYDROID_AIO_PORTABLE") == "1":
+    portable_flag = env.get("WAYDROID_AIO_PORTABLE")
+    if portable_flag == "0":
+        return False
+    if portable_flag == "1":
         return True
     if env.get("WAYDROID_AIO_HOME"):
         return True
@@ -77,6 +80,24 @@ def _is_portable_mode(env: Mapping[str, str]) -> bool:
         except OSError:
             pass
     return False
+
+
+def display_server_type(env: Mapping[str, str] | None = None) -> str:
+    """Return 'wayland', 'x11', or 'unknown' without importing GTK/GDK."""
+    source = os.environ if env is None else env
+    session_type = (source.get("XDG_SESSION_TYPE") or "").strip().lower()
+    if session_type in ("wayland", "x11"):
+        return session_type
+    if (source.get("WAYLAND_DISPLAY") or "").strip():
+        return "wayland"
+    if (source.get("DISPLAY") or "").strip():
+        return "x11"
+    return "unknown"
+
+
+def supports_x11_window_control(env: Mapping[str, str] | None = None) -> bool:
+    """Return True when direct X11 window positioning/stacking controls are supported."""
+    return display_server_type(env) == "x11"
 
 
 def host_environment(
@@ -240,14 +261,26 @@ def aio_home_dir() -> Path:
     return (Path(xdg_data) / "waydroid-aio").expanduser().resolve()
 
 
+def _allowed_user_runtime_root() -> Path:
+    """Return the canonical per-user runtime root accepted by the root Host Bridge."""
+    return Path(f"/run/user/{os.getuid()}").resolve()
+
+
 def aio_home_runtime_dir(aio_home: Path | None = None) -> Path:
     """Resolve a per-aio_home private runtime directory for bridge.sock and sync.sock."""
     base = (aio_home or aio_home_dir()).expanduser().resolve()
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    sock_dir: Path | None = None
     if runtime_dir:
-        digest = hashlib.sha256(str(base).encode("utf-8")).hexdigest()[:16]
-        sock_dir = Path(runtime_dir) / "waydroid-aio" / digest
-    else:
+        try:
+            resolved_rt = Path(runtime_dir).expanduser().resolve()
+            allowed_rt = _allowed_user_runtime_root()
+            if resolved_rt == allowed_rt or resolved_rt.is_relative_to(allowed_rt):
+                digest = hashlib.sha256(str(base).encode("utf-8")).hexdigest()[:16]
+                sock_dir = resolved_rt / "waydroid-aio" / digest
+        except OSError:
+            sock_dir = None
+    if sock_dir is None:
         sock_dir = base / "run"
     try:
         sock_dir.mkdir(parents=True, exist_ok=True)

@@ -396,19 +396,34 @@ def performance_page(
                 int(instance_cfg.ram_limit_mb or 0) or None,
             ),
             "last_fps": int(instance_cfg.fps_limit or 0) or None,
+            "last_eco_fps": int(getattr(instance_cfg, "eco_fps_limit", 15)),
+            "last_eco_cpu": int(getattr(instance_cfg, "eco_cpu_quota", 25)),
             "limits_task": None,
             "fps_task": None,
             "dirty": False,
         }
 
-        async def _apply_bridge_limits(cpu_val: int | None, ram_val: int | None) -> None:
+        async def _apply_bridge_limits(
+            cpu_val: int | None,
+            ram_val: int | None,
+            eco_cpu_val: int,
+        ) -> None:
             try:
+                import inspect
+
                 eco = bool(is_eco_active()) if callable(is_eco_active) else bool(is_eco_active)
+                sig = inspect.signature(bridge.apply_limits)
+                extra_kwargs: dict[str, object] = {}
+                if "eco_cpu_quota" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    extra_kwargs["eco_cpu_quota"] = eco_cpu_val if eco else None
                 await bridge.apply_limits(
                     instance_cfg.slot,
                     cpu_cores=cpu_val,
                     ram_mb=ram_val,
                     eco=eco,
+                    **extra_kwargs,
                 )
                 status_banner.set_revealed(False)
             except asyncio.CancelledError:
@@ -454,22 +469,32 @@ def performance_page(
             if callable(on_instance_updated):
                 on_instance_updated(updated)
 
-            limits_changed = (cpu_val, ram_val) != state["last_limits"]
-            fps_changed = fps_val != state["last_fps"]
+            eco = bool(is_eco_active()) if callable(is_eco_active) else bool(is_eco_active)
+            limits_changed = (cpu_val, ram_val) != state["last_limits"] or (
+                eco and eco_cpu_val != state["last_eco_cpu"]
+            )
+            fps_changed = (
+                eco_fps_val != state["last_eco_fps"] if eco else fps_val != state["last_fps"]
+            )
             state["last_limits"] = (cpu_val, ram_val)
             state["last_fps"] = fps_val
+            state["last_eco_fps"] = eco_fps_val
+            state["last_eco_cpu"] = eco_cpu_val
 
             if is_running and bridge is not None and limits_changed:
                 prev_task = state["limits_task"]
                 if isinstance(prev_task, asyncio.Task) and not prev_task.done():
                     prev_task.cancel()
-                state["limits_task"] = asyncio.create_task(_apply_bridge_limits(cpu_val, ram_val))
+                state["limits_task"] = asyncio.create_task(
+                    _apply_bridge_limits(cpu_val, ram_val, eco_cpu_val)
+                )
 
             if is_running and fps_changed and callable(get_serial):
                 prev_fps = state["fps_task"]
                 if isinstance(prev_fps, asyncio.Task) and not prev_fps.done():
                     prev_fps.cancel()
-                state["fps_task"] = asyncio.create_task(_apply_fps(fps_val))
+                effective_fps = (eco_fps_val or None) if eco else fps_val
+                state["fps_task"] = asyncio.create_task(_apply_fps(effective_fps))
 
         def _on_limits_timeout() -> bool:
             _flush_limits()

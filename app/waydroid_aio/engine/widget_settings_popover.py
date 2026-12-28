@@ -135,10 +135,12 @@ class WidgetSettingsPopoverPresenter:
         title_label.set_halign(Gtk.Align.CENTER)
         main_box.append(title_label)
 
+        gamepad_cancel_apply = None
         if isinstance(widget, GamepadSkillCasting):
-            main_box.append(self._gamepad_skill_settings(widget))
+            group, gamepad_cancel_apply = self._gamepad_skill_settings(widget)
+            main_box.append(group)
 
-        if not config_manager.configs:
+        if not config_manager.configs and gamepad_cancel_apply is None:
             main_box.append(Gtk.Label(label=_("This widget has no settings.")))
             return
 
@@ -148,7 +150,8 @@ class WidgetSettingsPopoverPresenter:
         if callable(begin_tx):
             begin_tx()
 
-        main_box.append(config_manager.create_ui_panel())
+        if config_manager.configs:
+            main_box.append(config_manager.create_ui_panel())
 
         btn_row = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
@@ -173,6 +176,11 @@ class WidgetSettingsPopoverPresenter:
             if config_manager.has_validation_errors():
                 return
             confirmed_state["confirmed"] = True
+            if callable(gamepad_cancel_apply):
+                gamepad_cancel_apply()
+            apply_cancel = getattr(widget, "apply_cancel_button_config", None)
+            if callable(apply_cancel):
+                apply_cancel()
             config_manager.emit("confirmed")
             commit_tx = getattr(self.window, "commit_undo_transaction", None)
             if callable(commit_tx):
@@ -204,7 +212,7 @@ class WidgetSettingsPopoverPresenter:
         group = Adw.PreferencesGroup()
 
         # The cancel button is shared by the skills in this profile. Its
-        # presence in the layout is the setting, including after undo/import.
+        # presence in the layout is deferred until the user confirms OK.
         def target():
             return next(
                 (
@@ -216,11 +224,13 @@ class WidgetSettingsPopoverPresenter:
             )
 
         toggle = add_switch_row(group, pgettext("Controller Widgets", "Enable Cancel Button"))
-        toggle.set_active(target() is not None)
+        initial_enabled = target() is not None
+        toggle.set_active(initial_enabled)
 
-        def toggle_cancel(row, _prop):
+        def apply_cancel() -> None:
+            desired = toggle.get_active()
             current = target()
-            if row.get_active() and current is None:
+            if desired and current is None:
                 button = self.window.widget_factory.create_widget("gamepadcancelcasting")
                 if button is not None:
                     width, height = widget.screen_geometry.get_host_resolution()
@@ -229,11 +239,10 @@ class WidgetSettingsPopoverPresenter:
                         max(0, min(width - button.width, 0.8 * width - button.width / 2)),
                         max(0, min(height - button.height, (height - button.height) / 2)),
                     )
-            elif not row.get_active() and current is not None:
+            elif not desired and current is not None:
                 self.window.workspace_manager.delete_specific_widget(current)
 
-        toggle.connect("notify::active", toggle_cancel)
-        return group
+        return group, apply_cancel
 
     def _point_to_settings_button(self, popover: Gtk.Popover, widget) -> None:
         settings_button_rect = Gdk.Rectangle()

@@ -311,14 +311,14 @@ class WorkspaceManager:
 
     def start_widget_drag(self, widget, x, y):
         """开始拖拽widget"""
+        if capabilities.supports_editing_interaction(widget):
+            widget.cancel_editing()
         begin_tx = getattr(self.host, "begin_undo_transaction", None)
         if callable(begin_tx):
             begin_tx()
         self.dragging_widget = widget
         self.drag_start_x = x
         self.drag_start_y = y
-        if capabilities.supports_editing_interaction(widget):
-            widget.cancel_editing()
 
     def handle_widget_drag(self, x, y):
         """处理widget拖拽"""
@@ -367,12 +367,12 @@ class WorkspaceManager:
 
     def start_sub_handle_drag(self, widget, x, y, handle_id):
         """开始拖拽组件内部锚点手柄"""
+        if capabilities.supports_editing_interaction(widget):
+            widget.cancel_editing()
         begin_tx = getattr(self.host, "begin_undo_transaction", None)
         if callable(begin_tx):
             begin_tx()
         self.sub_handle_widget = widget
-        if capabilities.supports_editing_interaction(widget):
-            widget.cancel_editing()
         local_x, local_y = self.global_to_local_coords(widget, x, y)
         capabilities.start_sub_handle_drag(widget, handle_id, local_x, local_y)
 

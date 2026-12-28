@@ -72,14 +72,26 @@ class InputRecording:
 
     def toggle(self):
         if self.started is not None:
+            event_count = len(self.events)
             self.stop()
-            self.window.show_notification(_("Input recording stopped"))
-        elif self.player is None and self.window.server.connected_event.is_set():
-            self.events = []
-            self.started = time.monotonic()
-            self.window.event_bus.subscribe(EventType.CONTROL_MSG, self._capture, subscriber=self)
-            self.window.show_notification(_("Recording Android input"))
-            self._notify_state()
+            self.window.show_notification(
+                _("Macro recording stopped ({n} events)").format(n=event_count)
+            )
+            return
+        if self.player is not None:
+            self.window.show_notification(_("Stop macro playback before recording."))
+            return
+        server = getattr(self.window, "server", None)
+        if server is None or not server.connected_event.is_set():
+            self.window.show_notification(
+                _("Connect to the Android Instance before recording a macro.")
+            )
+            return
+        self.events = []
+        self.started = time.monotonic()
+        self.window.event_bus.subscribe(EventType.CONTROL_MSG, self._capture, subscriber=self)
+        self.window.show_notification(_("Macro recording started"))
+        self._notify_state()
 
     def _capture(self, event):
         if type(event.data) in self.TYPES.values():
@@ -95,7 +107,7 @@ class InputRecording:
     def export(self):
         self.stop()
         if not self.events:
-            self.window.show_notification(_("No recorded input"))
+            self.window.show_notification(_("No recorded macro events"))
             return
         # Capture the selected recording before the asynchronous file chooser
         # opens. Starting another recording cannot change what gets exported.
@@ -111,8 +123,15 @@ class InputRecording:
                 Gio.FileCreateFlags.NONE,
                 None,
             )
+            self.window.show_notification(_("Macro exported"))
 
-        self.window.tools.pick_file(_("Export recording"), "*.json", save, "recording.json")
+        self.window.tools.pick_file(
+            _("Export Macro"),
+            "*.json",
+            save,
+            "macro.json",
+            require_device=False,
+        )
 
     @classmethod
     def decode(cls, content):
@@ -148,9 +167,9 @@ class InputRecording:
             events = await asyncio.to_thread(lambda: self.decode(path.read_text(encoding="utf-8")))
             self.stop()
             self.events = events
-            self.window.show_notification(_("Recording loaded"))
+            self.window.show_notification(_("Macro loaded"))
 
-        self.window.tools.pick_file(_("Import recording"), "*.json", read)
+        self.window.tools.pick_file(_("Import Macro"), "*.json", read, require_device=False)
 
     async def play(
         self,

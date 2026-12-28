@@ -162,3 +162,76 @@ def test_slice6_a11y_wiring_and_present_toast_announcements() -> None:
     ext_text = (MGR_DIR / "extension_view.py").read_text(encoding="utf-8")
     assert "set_accessible_label(self.clear_cache_btn," in ext_text
     assert "set_accessible_label(self.refresh_btn," in ext_text
+
+
+def test_slice6_ast_guard_no_direct_adw_toast_new_outside_dialogs() -> None:
+    """Every toast must route through `present_toast` in `ui/dialogs.py` so markup is escaped."""
+    app_root = REPO / "app" / "waydroid_aio"
+    allowed = (UI_DIR / "dialogs.py").resolve()
+    violations: list[str] = []
+    for py_file in sorted(app_root.rglob("*.py")):
+        if py_file.resolve() == allowed:
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "new"
+                and isinstance(node.func.value, ast.Attribute)
+                and node.func.value.attr == "Toast"
+                and isinstance(node.func.value.value, ast.Name)
+                and node.func.value.value.id == "Adw"
+            ):
+                rel = py_file.relative_to(REPO)
+                violations.append(f"{rel}:{node.lineno}")
+    assert not violations, f"Direct Adw.Toast.new() calls found outside ui/dialogs.py: {violations}"
+
+
+def test_slice6_ast_guard_icon_only_buttons_have_accessible_labels() -> None:
+    """Every icon-only Gtk.Button / ToggleButton / MenuButton must set an accessible label."""
+    button_types = {"Button", "ToggleButton", "MenuButton"}
+    violations: list[str] = []
+
+    for root_dir in (UI_DIR, ENGINE_DIR):
+        for py_file in sorted(root_dir.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for fn in (
+                n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ):
+                labeled_targets: set[str] = set()
+                has_any_a11y_call = False
+                for sub in ast.walk(fn):
+                    if isinstance(sub, ast.Call):
+                        func = sub.func
+                        if (isinstance(func, ast.Name) and func.id == "set_accessible_label") or (
+                            isinstance(func, ast.Attribute) and func.attr == "set_accessible_label"
+                        ):
+                            has_any_a11y_call = True
+                            if sub.args:
+                                labeled_targets.add(ast.unparse(sub.args[0]))
+
+                for stmt in ast.walk(fn):
+                    if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+                        continue
+                    call = stmt.value
+                    if not (
+                        isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Attribute)
+                        and isinstance(call.func.value, ast.Name)
+                        and call.func.value.id == "Gtk"
+                        and call.func.attr in button_types
+                    ):
+                        continue
+                    kw_names = {kw.arg for kw in call.keywords if kw.arg}
+                    if "icon_name" not in kw_names:
+                        continue
+                    if "label" in kw_names or "child" in kw_names:
+                        continue
+                    target_expr = ast.unparse(stmt.targets[0])
+                    if target_expr not in labeled_targets:
+                        rel = py_file.relative_to(REPO)
+                        violations.append(
+                            f"{rel}:{stmt.lineno} ({target_expr}, a11y_in_fn={has_any_a11y_call})"
+                        )
+    assert not violations, f"Unlabeled icon-only buttons found: {violations}"

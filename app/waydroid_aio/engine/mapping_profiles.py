@@ -299,9 +299,8 @@ class ProfileWorkspace:
         self._pending_tx = None
 
     def push_undo_snapshot(self) -> None:
-        if self.edit is None:
+        if self.edit is None or self._pending_tx is not None:
             return
-        self._pending_tx = None
         snap = (self.edit.name, deepcopy(self.capture()))
         if self._undo_stack and self._undo_stack[-1] == snap:
             return

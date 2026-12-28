@@ -242,7 +242,9 @@ resolve_bridge_bin() {
 configure_portable_xdg() {
     aio_home="$1"
     is_portable=0
-    if [ "${WAYDROID_AIO_PORTABLE:-0}" = "1" ]; then
+    if [ "${WAYDROID_AIO_PORTABLE:-}" = "0" ]; then
+        is_portable=0
+    elif [ "${WAYDROID_AIO_PORTABLE:-}" = "1" ]; then
         is_portable=1
     elif [ -n "${WAYDROID_AIO_HOME:-}" ]; then
         is_portable=1
@@ -254,6 +256,7 @@ configure_portable_xdg() {
     fi
 
     if [ "$is_portable" = "1" ]; then
+        export WAYDROID_AIO_PORTABLE=1
         export XDG_CONFIG_HOME="$aio_home/xdg/config"
         export XDG_CACHE_HOME="$aio_home/xdg/cache"
         export XDG_STATE_HOME="$aio_home/xdg/state"
@@ -261,6 +264,8 @@ configure_portable_xdg() {
         export ANDROID_USER_HOME="$aio_home/xdg/android"
         export GSETTINGS_BACKEND="keyfile"
         mkdir -p "$XDG_CONFIG_HOME/glib-2.0/settings" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$ANDROID_USER_HOME"
+    else
+        export WAYDROID_AIO_PORTABLE=0
     fi
 }
 
@@ -281,8 +286,25 @@ if [ "$(id -u)" = "0" ]; then
     exit 1
 fi
 
-# 3. Resolve Instance Root and enforce POSIX/non-noexec FS guard BEFORE mkdir.
+# 3. Resolve Instance Root and detect portable mode BEFORE exporting WAYDROID_AIO_HOME.
+_USER_SET_AIO_HOME=0
+if [ -n "${WAYDROID_AIO_HOME:-}" ]; then
+    _USER_SET_AIO_HOME=1
+fi
 AIO_HOME=$(resolve_aio_home)
+
+if [ "${WAYDROID_AIO_PORTABLE:-}" = "1" ]; then
+    export WAYDROID_AIO_PORTABLE=1
+elif [ "${WAYDROID_AIO_PORTABLE:-}" = "0" ]; then
+    export WAYDROID_AIO_PORTABLE=0
+elif [ "$_USER_SET_AIO_HOME" = "1" ]; then
+    export WAYDROID_AIO_PORTABLE=1
+elif [ -n "${APPIMAGE:-}" ] && [ "$AIO_HOME" = "$(dirname -- "$APPIMAGE")/waydroid-aio.portable" ]; then
+    export WAYDROID_AIO_PORTABLE=1
+else
+    export WAYDROID_AIO_PORTABLE=0
+fi
+
 export WAYDROID_AIO_HOME="$AIO_HOME"
 export WAYDROID_AIO_IMAGE_POOL="$AIO_HOME/images"
 
