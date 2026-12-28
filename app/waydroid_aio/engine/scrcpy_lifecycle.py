@@ -54,9 +54,12 @@ class ScrcpyAdbTransport:
         return await self.client.connect()
 
     async def wait_for_authorization(
-        self, *, on_unauthorized: Callable[[], None] | None = None
+        self,
+        *,
+        on_unauthorized: Callable[[], None] | None = None,
+        timeout: float = 120,
     ) -> None:
-        await self.client.wait_for_device(timeout=30, on_unauthorized=on_unauthorized)
+        await self.client.wait_for_device(timeout=timeout, on_unauthorized=on_unauthorized)
 
     async def read_input_windows(self) -> str:
         out = await self.client.device_command("shell", "dumpsys", "-t", "1", "input", timeout=2)

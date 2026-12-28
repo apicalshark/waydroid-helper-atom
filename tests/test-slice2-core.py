@@ -270,6 +270,55 @@ def test_adb_wait_for_device_times_out_on_unauthorized() -> None:
     assert notified == 1
 
 
+def test_adb_wait_for_device_completes_after_unauthorized_authorized() -> None:
+    client = AdbClient(serial="192.168.240.112:5555")
+    notified = 0
+    connect_calls = 0
+    device_states = iter(
+        [
+            "List of devices attached\n",
+            "List of devices attached\n192.168.240.112:5555\tunauthorized\n",
+            "List of devices attached\n192.168.240.112:5555\tunauthorized\n",
+            "List of devices attached\n192.168.240.112:5555\tdevice\n",
+        ]
+    )
+
+    def _on_unauth() -> None:
+        nonlocal notified
+        notified += 1
+
+    class _FakeDevicesJob:
+        def __init__(self, out: str) -> None:
+            self._out = out
+
+        async def get(self):
+            return {"stdout": self._out}
+
+    def _fake_submit(cmd: str, *args, **kwargs):
+        del args, kwargs
+        assert cmd == "adb devices"
+        return _FakeDevicesJob(next(device_states))
+
+    async def _fake_connect() -> bool:
+        nonlocal connect_calls
+        connect_calls += 1
+        return False
+
+    async def _fast_sleep(_delay: float) -> None:
+        return None
+
+    client.sm.submit = _fake_submit  # type: ignore[method-assign, assignment]
+    client.connect = _fake_connect  # type: ignore[method-assign]
+
+    async def _run() -> None:
+        with patch("waydroid_aio.core.adb_client.asyncio.sleep", side_effect=_fast_sleep):
+            await client.wait_for_device(timeout=5, on_unauthorized=_on_unauth)
+
+    asyncio.run(_run())
+    assert connect_calls == 1
+    assert notified == 1
+
+
 def test_media_service_uses_find_dash_h_and_tolerates_broken_symlinks() -> None:
     fake_adb = AsyncMock()
     fake_adb.device_command = AsyncMock(return_value=b"")

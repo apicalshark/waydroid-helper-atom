@@ -229,3 +229,168 @@ def test_modern_gtk4_adwaita_apis_used_in_engine_and_ui() -> None:
     loc = (UI_DIR / "emulator" / "location_dialog.py").read_text(encoding="utf-8")
     assert "Adw.Spinner" in loc
     assert "Gtk.Spinner" not in loc
+
+
+def test_boot_state_awaiting_adb_auth_does_not_block_display() -> None:
+    sm = BootStateMachine()
+    for blocking_phase in (
+        BootPhase.IDLE,
+        BootPhase.STARTING_BRIDGE,
+        BootPhase.WAITING_ANDROID,
+        BootPhase.CONNECTING_DISPLAY,
+        BootPhase.ERROR,
+    ):
+        assert sm.transition(blocking_phase).blocks_display is True
+
+    auth_state = sm.transition(BootPhase.AWAITING_ADB_AUTH)
+    assert auth_state.blocks_display is False
+    assert "Allow" in auth_state.description
+
+    ready_state = sm.transition(BootPhase.READY)
+    assert ready_state.blocks_display is False
+
+
+def test_emulator_window_unblocks_overlay_during_unauthorized_adb() -> None:
+    src = (UI_DIR / "emulator" / "emulator_window.py").read_text(encoding="utf-8")
+    assert "toolbar_view.add_top_bar(self.adb_auth_banner)" in src
+    tree = ast.parse(src)
+    methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "EmulatorWindow":
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in {
+                    "_on_boot_state_changed",
+                    "_wait_for_adb_authorization",
+                }:
+                    methods[item.name] = item
+    assert set(methods) == {"_on_boot_state_changed", "_wait_for_adb_authorization"}
+
+    ns: dict[str, Any] = {
+        "_": lambda s: s,
+        "BootPhase": BootPhase,
+        "BootState": Any,
+        "RecoveryAction": RecoveryAction,
+    }
+    for fn_node in methods.values():
+        mod = ast.Module(body=[fn_node], type_ignores=[])
+        ast.fix_missing_locations(mod)
+        exec(compile(mod, str(UI_DIR / "emulator" / "emulator_window.py"), "exec"), ns)
+
+    class _FakeWidget:
+        def __init__(self) -> None:
+            self.visible = False
+            self.can_target = True
+            self.title = ""
+            self.description = ""
+            self.icon_name = ""
+            self.label = ""
+
+        def set_visible(self, visible: bool) -> None:
+            self.visible = visible
+
+        def set_can_target(self, can_target: bool) -> None:
+            self.can_target = can_target
+
+        def set_title(self, title: str) -> None:
+            self.title = title
+
+        def set_description(self, desc: str) -> None:
+            self.description = desc
+
+        def set_icon_name(self, icon: str) -> None:
+            self.icon_name = icon
+
+        def set_label(self, label: str) -> None:
+            self.label = label
+
+    class _FakeBanner:
+        def __init__(self) -> None:
+            self.title = ""
+            self.revealed = False
+
+        def set_title(self, title: str) -> None:
+            self.title = title
+
+        def set_revealed(self, revealed: bool) -> None:
+            self.revealed = revealed
+
+    class _FakeViewport:
+        def __init__(self) -> None:
+            self.mapping_input_calls: list[bool] = []
+
+        def set_mapping_input(self, enabled: bool) -> None:
+            self.mapping_input_calls.append(enabled)
+
+    class _FakeWindow:
+        _on_boot_state_changed = ns["_on_boot_state_changed"]
+        _wait_for_adb_authorization = ns["_wait_for_adb_authorization"]
+
+        def __init__(self) -> None:
+            self.boot_state = BootStateMachine()
+            self.status_box = _FakeWidget()
+            self._boot_spinner = _FakeWidget()
+            self.status = _FakeWidget()
+            self._boot_actions_box = _FakeWidget()
+            self.retry = _FakeWidget()
+            self._restart_btn = _FakeWidget()
+            self._diag_btn = _FakeWidget()
+            self.adb_auth_banner = _FakeBanner()
+            self.viewport = _FakeViewport()
+            self.notifications: list[str] = []
+            self.dismissed: list[str] = []
+            self.boot_state.on_change(self._on_boot_state_changed)
+
+        def show_notification(self, text: str, *, duration_ms: int = 2500) -> None:
+            del duration_ms
+            self.notifications.append(text)
+
+        def dismiss_notification(self, text: str) -> None:
+            self.dismissed.append(text)
+
+    async def _exercise() -> None:
+        win = _FakeWindow()
+        win.boot_state.transition(BootPhase.CONNECTING_DISPLAY)
+        assert win.status_box.visible is True
+        assert win.status_box.can_target is True
+        assert win.adb_auth_banner.revealed is False
+
+        allow_clicked = asyncio.Event()
+
+        class _FakeAdb:
+            async def wait_for_authorization(self, *, on_unauthorized=None) -> None:
+                if on_unauthorized is not None:
+                    on_unauthorized()
+                await allow_clicked.wait()
+
+        wait_task = asyncio.create_task(win._wait_for_adb_authorization(_FakeAdb()))
+        await asyncio.sleep(0)
+
+        # While waiting for user to click "Allow" on Android's USB debugging prompt,
+        # the blocking overlay MUST be hidden and non-targetable while the banner is shown.
+        assert win.boot_state.state.phase == BootPhase.AWAITING_ADB_AUTH
+        assert win.status_box.visible is False
+        assert win.status_box.can_target is False
+        assert win.adb_auth_banner.revealed is True
+        assert "Allow" in win.adb_auth_banner.title
+        assert win.viewport.mapping_input_calls == [False]
+        assert len(win.notifications) == 1
+
+        # User clicks "Allow" -> authorization completes in the background without re-blocking.
+        allow_clicked.set()
+        await wait_task
+        assert win.adb_auth_banner.revealed is False
+        assert win.status_box.visible is False
+        assert win.status_box.can_target is False
+        assert len(win.dismissed) == 1
+
+        # Final transition to READY keeps overlay hidden; ERROR re-shows overlay with actions.
+        win.boot_state.transition(BootPhase.READY)
+        assert win.status_box.visible is False
+        assert win.adb_auth_banner.revealed is False
+
+        win.boot_state.fail("ADB timed out", title="Timed Out")
+        assert win.status_box.visible is True
+        assert win.status_box.can_target is True
+        assert win.adb_auth_banner.revealed is False
+
+    asyncio.run(_exercise())

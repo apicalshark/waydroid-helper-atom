@@ -362,6 +362,10 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         motion.connect("motion", self._reveal_fullscreen_control)
         frame.add_controller(motion)
 
+        self.adb_auth_banner = Adw.Banner(
+            title=_("Tap 'Allow' on the Android screen to authorize USB debugging."),
+            revealed=False,
+        )
         self.transfer_banner = Adw.Banner(revealed=False)
         self.transfer_banner.connect("button-clicked", self._on_transfer_banner_action)
 
@@ -395,6 +399,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
         toolbar_view = Adw.ToolbarView()
         toolbar_view.add_top_bar(self.toolbar.widget)
+        toolbar_view.add_top_bar(self.adb_auth_banner)
         toolbar_view.add_top_bar(self.transfer_banner)
         toolbar_view.set_content(self.toast_overlay)
         toolbar_view.add_bottom_bar(self.compact_nav_bar)
@@ -594,6 +599,9 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
     def start_android(self) -> None:
         if self.startup is None or self.startup.done():
             self.status_box.set_visible(False)
+            self.status_box.set_can_target(False)
+            if hasattr(self, "adb_auth_banner"):
+                self.adb_auth_banner.set_revealed(False)
             self.retry.set_label(_("Retry"))
             self.viewport.set_mapping_input(False)
             self.startup = asyncio.create_task(self._start())
@@ -656,16 +664,29 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
     async def _wait_for_adb_authorization(self, adb) -> None:
         message = _("Tap 'Allow' in Android's USB debugging prompt.")
+
+        def _on_unauthorized() -> None:
+            self.boot_state.transition(BootPhase.AWAITING_ADB_AUTH)
+            self.show_notification(message, duration_ms=8000)
+
         try:
-            await adb.wait_for_authorization(
-                on_unauthorized=lambda: self.show_notification(message, duration_ms=8000)
-            )
+            await adb.wait_for_authorization(on_unauthorized=_on_unauthorized)
         finally:
+            if hasattr(self, "adb_auth_banner"):
+                self.adb_auth_banner.set_revealed(False)
             self.dismiss_notification(message)
 
     def _on_boot_state_changed(self, state: BootState) -> None:
-        if state.phase == BootPhase.READY:
+        show_adb_banner = state.phase == BootPhase.AWAITING_ADB_AUTH
+        if hasattr(self, "adb_auth_banner"):
+            if show_adb_banner:
+                self.adb_auth_banner.set_title(state.description)
+            self.adb_auth_banner.set_revealed(show_adb_banner)
+        if not state.blocks_display:
             self.status_box.set_visible(False)
+            self.status_box.set_can_target(False)
+            if show_adb_banner and hasattr(self, "viewport") and self.viewport is not None:
+                self.viewport.set_mapping_input(False)
             return
         self.status_box.set_title(state.title)
         self.status_box.set_description(state.description)
@@ -681,6 +702,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             self.retry.set_visible(RecoveryAction.RETRY in state.recovery_actions)
             self._restart_btn.set_visible(RecoveryAction.RESTART_INSTANCE in state.recovery_actions)
             self._diag_btn.set_visible(RecoveryAction.OPEN_DIAGNOSTICS in state.recovery_actions)
+        self.status_box.set_can_target(True)
         self.status_box.set_visible(True)
 
     async def _start(self) -> None:

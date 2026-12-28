@@ -13,6 +13,7 @@ class BootPhase(str, Enum):
     STARTING_BRIDGE = "starting_bridge"
     WAITING_ANDROID = "waiting_android"
     CONNECTING_DISPLAY = "connecting_display"
+    AWAITING_ADB_AUTH = "awaiting_adb_auth"
     READY = "ready"
     ERROR = "error"
 
@@ -32,6 +33,11 @@ class BootState:
     error_detail: str = ""
     recovery_actions: tuple[RecoveryAction, ...] = ()
 
+    @property
+    def blocks_display(self) -> bool:
+        """Whether this boot phase should cover the embedded display with the blocking overlay."""
+        return self.phase not in (BootPhase.READY, BootPhase.AWAITING_ADB_AUTH)
+
 
 _DEFAULT_PHASE_COPY: dict[BootPhase, tuple[str, str, bool]] = {
     BootPhase.IDLE: ("Preparing Android Instance", "Initializing emulator session…", True),
@@ -48,6 +54,11 @@ _DEFAULT_PHASE_COPY: dict[BootPhase, tuple[str, str, bool]] = {
     BootPhase.CONNECTING_DISPLAY: (
         "Connecting Display",
         "Attaching the Wayland compositor and input stream…",
+        True,
+    ),
+    BootPhase.AWAITING_ADB_AUTH: (
+        "Authorize USB Debugging",
+        "Tap 'Allow' on the Android screen to authorize USB debugging.",
         True,
     ),
     BootPhase.READY: ("Connected", "", False),
