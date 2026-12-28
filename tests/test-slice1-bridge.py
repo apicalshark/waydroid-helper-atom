@@ -1183,3 +1183,116 @@ def test_slice1_cross_slot_isolation_serialized_firewalld_init_images_and_leases
     assert "GObject-*.typelib" in packager
     assert "Gio-*.typelib" in packager
     assert "GModule-*.typelib" in packager
+
+
+def test_validate_appdir_fails_closed_on_sha256_mismatch_without_falling_through_to_root_bin(
+    tmp_path: Path,
+) -> None:
+    """Verify validate_appdir aborts on _stage_verified_appdir failure and never checks /bin."""
+    import hashlib
+    import os
+    import subprocess
+
+    bridge_script = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+    packager_text = (REPO_ROOT / "packaging" / "make-aio-appimage.sh").read_text(encoding="utf-8")
+
+    # 1. Packager deduplicates .env BEFORE manifest generation and re-verifies AFTER --make-appimage
+    dedup_idx = packager_text.index("awk '!seen[$0]++'")
+    gen_idx = packager_text.index('manifest_rel="share/waydroid-aio/runtime-manifest.sha256"')
+    pack_idx = packager_text.index('"$QUICK_SHARUN" --make-appimage')
+    reverify_idx = packager_text.index("runtime manifest verification failed after --make-appimage")
+    assert dedup_idx < gen_idx < pack_idx < reverify_idx
+
+    # 2. Simulate an AppDir whose .env was mutated after runtime-manifest.sha256 was generated
+    appdir = tmp_path / "AppDir"
+    (appdir / "bin").mkdir(parents=True)
+    (appdir / "share" / "waydroid-aio").mkdir(parents=True)
+    bridge_bin = appdir / "bin" / "waydroid-aio-bridge"
+    bridge_bin.write_text("#!/bin/bash\necho bridge\n", encoding="utf-8")
+    bridge_bin.chmod(0o755)
+    env_file = appdir / ".env"
+    env_file.write_text("FOO=1\nFOO=1\n", encoding="utf-8")
+
+    def _sha256(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    manifest = appdir / "share" / "waydroid-aio" / "runtime-manifest.sha256"
+    manifest.write_text(
+        f"{_sha256(bridge_bin)}  bin/waydroid-aio-bridge\n{_sha256(env_file)}  .env\n",
+        encoding="utf-8",
+    )
+    # Mutate .env after manifest generation (as quick-sharun _sort_env_file used to do)
+    env_file.write_text("FOO=1\n", encoding="utf-8")
+
+    stage_root = tmp_path / "stage-root"
+    caller_uid = os.getuid()
+    helper = (
+        'source "$1"\n'
+        "chown() { return 0; }\n"
+        "install() {\n"
+        "  local -a args=()\n"
+        "  while (( $# > 0 )); do\n"
+        '    case "$1" in\n'
+        "      -o|-g) shift 2 ;;\n"
+        '      *) args+=("$1"); shift ;;\n'
+        "    esac\n"
+        "  done\n"
+        '  command install "${args[@]}"\n'
+        "}\n"
+        # Call validate_appdir inside command substitution just like cmd_ensure_instances does,
+        # forcing the root staging branch via EUID=0 simulation in a wrapper.
+        f'stage_root_override="{stage_root}"\n'
+        "_orig_stage=$(declare -f _stage_verified_appdir)\n"
+        'eval "${_orig_stage/\\/run\\/waydroid-aio\\/staged-appdir/$stage_root_override}"\n'
+        'resolved="$(_stage_verified_appdir "$2" "$3" "$4" "$5")" || exit $?\n'
+        '[[ -n "$resolved" ]] || exit 99\n'
+    )
+    res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            helper,
+            "--",
+            str(bridge_script),
+            str(appdir),
+            str(manifest),
+            str(bridge_bin),
+            str(stage_root),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "Staged --appdir failed SHA-256 manifest verification" in res.stderr
+    assert ".env" in res.stderr
+    assert "Refusing symlinked bin/ in --appdir: /bin" not in res.stderr
+
+    # 3. Also test validate_appdir itself inside command substitution $(validate_appdir ...)
+    #    with a failing _stage_verified_appdir stub to prove it never falls through to /bin
+    patched_bridge = tmp_path / "bridge-test.sh"
+    patched_bridge.write_text(
+        bridge_script.read_text(encoding="utf-8").replace(
+            'if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then',
+            'if [[ "${FAKE_EUID:-1}" -eq 0 ]]; then',
+        ),
+        encoding="utf-8",
+    )
+    validate_helper = (
+        'source "$1"\n'
+        'PKEXEC_UID="' + str(caller_uid) + '"\n'
+        "FAKE_EUID=0\n"
+        '_stage_verified_appdir() { die "Staged --appdir failed SHA-256 manifest verification."; }\n'
+        'out="$(validate_appdir "$2")"\n'
+        'printf "OUT=%s\\n" "$out"\n'
+    )
+    res_val = subprocess.run(
+        ["bash", "-c", validate_helper, str(bridge_bin), str(patched_bridge), str(appdir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_val.returncode != 0
+    assert "Staged --appdir failed SHA-256 manifest verification" in res_val.stderr
+    assert "Refusing symlinked bin/ in --appdir: /bin" not in res_val.stderr
+    assert "OUT=" not in res_val.stdout

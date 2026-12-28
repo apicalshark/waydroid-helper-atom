@@ -1124,10 +1124,13 @@ class InstanceStore:
             raise
 
     def build_instance_env(self, instance_id: str) -> dict[str, str]:
+        from .host import _is_portable_mode
+
         cfg = self._instances.get(instance_id)
         if cfg is None:
             raise KeyError(f"Instance not found: {instance_id}")
         env = os.environ.copy()
+        env.setdefault("WAYDROID_AIO_PORTABLE", "1" if _is_portable_mode(os.environ) else "0")
         env["WAYDROID_AIO_HOME"] = str(self.aio_home)
         env["WAYDROID_AIO_IMAGE_POOL"] = str(self.image_pool_dir)
         env["WAYDROID_AIO_INSTANCE"] = cfg.id

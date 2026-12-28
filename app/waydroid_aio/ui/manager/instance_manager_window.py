@@ -747,19 +747,30 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         body.append(intro)
 
         cmd_frame = Gtk.Frame()
+        cmd_scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+            min_content_height=96,
+            max_content_height=180,
+            propagate_natural_height=True,
+            hexpand=True,
+        )
         cmd_buf = Gtk.TextBuffer()
         cmd_buf.set_text(fix_cmd)
         cmd_view = Gtk.TextView(
             buffer=cmd_buf,
             editable=False,
+            cursor_visible=False,
             monospace=True,
-            wrap_mode=Gtk.WrapMode.CHAR,
+            wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            accepts_tab=False,
             margin_top=8,
             margin_bottom=8,
             margin_start=10,
             margin_end=10,
         )
-        cmd_frame.set_child(cmd_view)
+        cmd_scroll.set_child(cmd_view)
+        cmd_frame.set_child(cmd_scroll)
         body.append(cmd_frame)
 
         remove_note = Gtk.Label(
@@ -797,7 +808,13 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         btn_row.append(dismiss_btn)
 
         body.append(btn_row)
-        tv.set_content(body)
+        body_scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+            propagate_natural_height=True,
+        )
+        body_scroll.set_child(body)
+        tv.set_content(body_scroll)
         dialog.set_child(tv)
         dialog.present(self)
 

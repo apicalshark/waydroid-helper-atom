@@ -19,7 +19,7 @@ from waydroid_aio.core.diagnostics_service import (
     run_single_check,
 )
 from waydroid_aio.ui.a11y import set_accessible_label
-from waydroid_aio.ui.dialogs import DialogTaskTracker, present_toast
+from waydroid_aio.ui.dialogs import DialogTaskTracker, escape_markup, present_toast
 
 _SUPPORTED_INLINE_FIXES: frozenset[str] = frozenset({"open_images", "copy_binder_cmd"})
 
@@ -87,7 +87,7 @@ class DiagnosticsDialog(Adw.Dialog):
         # Tab 1: Fast Health Checks
         checks_page = Adw.PreferencesPage()
         self._checks_group = Adw.PreferencesGroup(
-            title=_("System & Host Checks"),
+            title=escape_markup(_("System & Host Checks")),
             description=_("Fast checks render immediately with inline fix and retry actions."),
         )
         checks_page.add(self._checks_group)

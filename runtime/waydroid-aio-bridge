@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+shopt -s inherit_errexit 2>/dev/null || true
 
 # Waydroid AIO Desktop privileged Host Bridge.
 # Coordinates all root operations in a single pkexec elevation:
@@ -579,6 +580,7 @@ _stage_verified_appdir() {
 
     local stage_dir="${stage_root}/${manifest_hash}"
     local lock_file="${stage_root}/.stage.lock"
+    local stage_rc=0
     (
         flock -x 9
         # Reuse existing root-owned staged directory only if every file still matches manifest.
@@ -649,8 +651,14 @@ _stage_verified_appdir() {
         done < "$tmp_manifest"
 
         # Verify every staged copy's SHA-256 AFTER copying into root-owned storage.
-        if ! (cd "$tmp_stage" && sha256sum -c "$tmp_manifest" >/dev/null 2>&1); then
+        local verify_err=""
+        if ! verify_err="$(cd "$tmp_stage" && sha256sum -c --quiet "$tmp_manifest" 2>&1)"; then
             rm -rf "$tmp_stage"
+            local failed_summary=""
+            failed_summary="$(printf '%s\n' "$verify_err" | head -n 5 | tr '\n' '; ')"
+            if [[ -n "$failed_summary" ]]; then
+                die "Staged --appdir failed SHA-256 manifest verification: ${failed_summary}"
+            fi
             die "Staged --appdir failed SHA-256 manifest verification."
         fi
 
@@ -676,8 +684,7 @@ _stage_verified_appdir() {
             die "Failed to publish verified root staging directory: $stage_dir"
         fi
         _prune_unreferenced_staged_appdirs_locked "$stage_root" "$stage_dir"
-    ) 9>"$lock_file"
-    local stage_rc=$?
+    ) 9>"$lock_file" || stage_rc=$?
     rm -f "$tmp_manifest"
     (( stage_rc == 0 )) || exit "$stage_rc"
     printf '%s\n' "$stage_dir"
@@ -748,7 +755,8 @@ validate_appdir() {
                 [[ -f "$ref_manifest" && ! -L "$ref_manifest" ]] || die "Missing or symlinked bundled runtime manifest: $ref_manifest"
             fi
 
-            resolved="$(_stage_verified_appdir "$resolved" "$ref_manifest" "$self_real")"
+            resolved="$(_stage_verified_appdir "$resolved" "$ref_manifest" "$self_real")" || exit $?
+            [[ -n "$resolved" && "$resolved" != "/" && -d "$resolved" ]] || die "Staged --appdir failed validation."
             owner_uid="0"
         fi
         # Validate bin/ directory and bundled executables are root-owned and not group/world-writable.

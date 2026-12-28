@@ -18,7 +18,7 @@ from waydroid_aio.core.macro_store import (
     normalize_hotkey,
 )
 from waydroid_aio.ui.a11y import set_accessible_label
-from waydroid_aio.ui.dialogs import present_toast
+from waydroid_aio.ui.dialogs import escape_markup, present_toast
 from waydroid_aio.ui.shortcuts import reserved_macro_hotkeys
 
 _RESERVED_EMULATOR_HOTKEYS = reserved_macro_hotkeys()
@@ -195,7 +195,7 @@ class MacroSettingsDialog(Adw.Dialog):
         key_ctrl.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key_ctrl)
 
-        playback = Adw.PreferencesGroup(title=_("Playback & Scheduling"))
+        playback = Adw.PreferencesGroup(title=escape_markup(_("Playback & Scheduling")))
         self.loop_row = Adw.SwitchRow(
             title=_("Infinite Loop"),
             subtitle=_("Repeat until manually stopped or duration limit is reached"),

@@ -29,7 +29,7 @@ from waydroid_aio.core.log import logger
 from waydroid_aio.engine.emulator_display import DisplayMode
 from waydroid_aio.engine.emulator_preferences import add_switch
 from waydroid_aio.ui.a11y import set_accessible_label
-from waydroid_aio.ui.dialogs import present_toast
+from waydroid_aio.ui.dialogs import escape_markup, present_toast
 
 _LIMIT_DEBOUNCE_MS = 300
 
@@ -82,7 +82,7 @@ class _InstanceDisplayPage(Adw.Bin):
         self.set_child(toolbar)
 
         group = Adw.PreferencesGroup(
-            title=_("Display & Resolution"),
+            title=escape_markup(_("Display & Resolution")),
             description=_(
                 "Configure screen resolution and density stored for this Android Instance."
             ),
@@ -282,7 +282,7 @@ def performance_page(
 
     if settings is not None:
         group = Adw.PreferencesGroup(
-            title=_("Graphics & Smoothness"),
+            title=escape_markup(_("Graphics & Smoothness")),
             description=_(
                 "Adjust how Android frames are drawn in the Emulator Window. "
                 "Direct Video Offload applies immediately; backend and frame pacing changes "
@@ -352,7 +352,7 @@ def performance_page(
 
     if instance_cfg is not None and store is not None:
         limits_group = Adw.PreferencesGroup(
-            title=_("CPU, Memory, FPS & Clipboard"),
+            title=escape_markup(_("CPU, Memory, FPS & Clipboard")),
             description=(
                 _(
                     "Limit how much CPU, memory, and frame rate this Android Instance can use (0 = unlimited)."
@@ -582,7 +582,7 @@ def device_profile_page(
 
     profiles: list[DeviceProfile] = load_device_profiles()
     group = Adw.PreferencesGroup(
-        title=_("Device Profile & Identity"),
+        title=escape_markup(_("Device Profile & Identity")),
         description=_(
             "Choose a phone or tablet identity for app compatibility. Changes are saved to this "
             "Android Instance's configuration."
@@ -712,7 +712,7 @@ def storage_captures_page(
 ) -> Gtk.Widget:
     page = Adw.PreferencesPage()
     group = Adw.PreferencesGroup(
-        title=_("Capture Folder & Images"),
+        title=escape_markup(_("Capture Folder & Images")),
         description=_(
             "Choose where screenshots and recordings are saved and optional custom images."
         ),
@@ -812,7 +812,7 @@ def storage_captures_page(
     page.add(group)
 
     # Instance disk usage & confirmed atomic reset
-    maint_group = Adw.PreferencesGroup(title=_("Instance Storage & Maintenance"))
+    maint_group = Adw.PreferencesGroup(title=escape_markup(_("Instance Storage & Maintenance")))
     usage_row = Adw.ActionRow(
         title=_("Disk Usage"),
         subtitle=_("Calculating…"),

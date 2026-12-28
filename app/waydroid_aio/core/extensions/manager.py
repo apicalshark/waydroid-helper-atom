@@ -175,6 +175,7 @@ def _probe_bwrap_live(binary: str) -> tuple[bool, str]:
             text=True,
             check=False,
             timeout=5.0,
+            env=host_environment(system_path=True),
         )
         if proc.returncode == 0:
             return True, ""

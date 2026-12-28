@@ -252,6 +252,7 @@ prepare_base_appdir() {
 	fi
 
 	export DEPLOY_PYTHON=1
+	export DEPLOY_GTK=1
 	export DEPLOY_OPENGL=1
 	export DEPLOY_VULKAN=1
 	export DEPLOY_GLIB_NETWORKING=1
@@ -291,8 +292,8 @@ prepare_base_appdir() {
 		'/usr/lib/libnftables.so*' \
 		'/usr/lib/libgbinder.so*' \
 		'/usr/lib/libglibutil.so*' \
-		'/usr/lib/libgtk-3.so*' \
 		'/usr/lib/libgtk-4.so*' \
+		'/usr/lib/libgtk-3.so*' \
 		'/usr/lib/libadwaita-1.so*' \
 		'/usr/lib/libcasilda-1.0.so*' \
 		'/usr/lib/libmanette-0.2.so*' \
@@ -597,6 +598,10 @@ fi
 if ! grep -Fxq 'unset APPIMAGE_EXTRACT_AND_RUN' "$env_tmp"; then
 	printf '%s\n' 'unset APPIMAGE_EXTRACT_AND_RUN' >> "$env_tmp"
 fi
+# Match quick-sharun's _sort_env_file() deduplication BEFORE generating runtime-manifest.sha256
+# so `quick-sharun --make-appimage` does not alter $APPDIR/.env after its SHA-256 is recorded.
+sorted_env=$(LC_ALL=C awk '!seen[$0]++' "$env_tmp")
+printf '%s\n' "$sorted_env" > "$env_tmp"
 install -Dm644 "$env_tmp" "$APPDIR/.env"
 rm -f "$env_tmp"
 
@@ -781,6 +786,12 @@ fi
 rm -f "$OUTPATH/$OUTNAME" "$OUTPATH/$OUTNAME.zsync"
 ADD_PERMA_ENV_VARS="${ADD_PERMA_ENV_VARS:+$ADD_PERMA_ENV_VARS
 }APPIMAGE_EXTRACT_AND_RUN=1" run_with_timeout "$PACK_TIMEOUT" "$QUICK_SHARUN" --make-appimage
+
+# Guard against any post-manifest mutation of $APPDIR (e.g. .env rewriting) during --make-appimage.
+if ! (cd "$APPDIR" && sha256sum -c "$manifest_rel" >/dev/null); then
+	printf '%s\n' "ERROR: runtime manifest verification failed after --make-appimage: $manifest_path" >&2
+	exit 1
+fi
 
 if ! "$OUTPATH/$OUTNAME" --appimage-envs | grep -Fxq 'APPIMAGE_EXTRACT_AND_RUN=1'; then
 	printf '%s\n' 'ERROR: AppImage is missing its APPIMAGE_EXTRACT_AND_RUN=1 permanent env' >&2

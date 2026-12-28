@@ -656,3 +656,113 @@ def test_slice3_transfer_retry_dotted_dir_error_detail_app_labels_and_media_dial
     assert "_build_app_actions_popover" in media_ui
     assert "dialog.present(self._parent)" not in media_ui
     assert "dialog.present(self)" in media_ui
+
+
+def test_live_appimage_bwrap_probe_sanitizes_env_and_normal_launch_preserves_host_theme(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _probe_bwrap_live strips AppImage LD_* env and normal launches preserve host theme/portal."""
+    import os
+
+    from waydroid_aio.core.extensions import manager as ext_mgr
+    from waydroid_aio.core.instance_store import InstanceStore
+    from waydroid_aio.entrypoint import configure_portable_env
+
+    # 1. _probe_bwrap_live must pass sanitized host_environment(system_path=True) to subprocess.run
+    fake_appdir = tmp_path / "AppDir"
+    (fake_appdir / "bin").mkdir(parents=True)
+    (fake_appdir / "lib").mkdir(parents=True)
+    host_bin = tmp_path / "host-bin"
+    host_bin.mkdir()
+    host_bwrap = host_bin / "bwrap"
+    host_bwrap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    host_bwrap.chmod(0o755)
+
+    monkeypatch.setenv("APPDIR", str(fake_appdir))
+    monkeypatch.setenv("WAYDROID_AIO_APPDIR", str(fake_appdir))
+    monkeypatch.setenv("PATH", f"{fake_appdir / 'bin'}:{host_bin}")
+    monkeypatch.setenv("LD_LIBRARY_PATH", str(fake_appdir / "lib"))
+    monkeypatch.setenv("LD_PRELOAD", str(fake_appdir / "lib" / "libfake.so"))
+    monkeypatch.delenv("HOSTPATH", raising=False)
+
+    captured_env: dict[str, str] = {}
+
+    class _FakeCompleted:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def _fake_run(cmd, **kwargs):
+        nonlocal captured_env
+        assert cmd[0] == str(host_bwrap)
+        captured_env = dict(kwargs.get("env") or {})
+        return _FakeCompleted()
+
+    real_subprocess_run = subprocess.run
+    monkeypatch.setattr(ext_mgr.subprocess, "run", _fake_run)
+    resolved, err = ext_mgr.probe_bwrap_binary(appdir=fake_appdir, verify_live=True)
+    monkeypatch.setattr(ext_mgr.subprocess, "run", real_subprocess_run)
+    assert err == ""
+    assert resolved == str(host_bwrap)
+    assert "LD_LIBRARY_PATH" not in captured_env
+    assert "LD_PRELOAD" not in captured_env
+    assert str(fake_appdir) not in captured_env.get("PATH", "")
+
+    # 2. Normal launch in runtime/AppRun preserves host XDG/D-Bus/theme env (no GSETTINGS_BACKEND=keyfile)
+    host_cfg = tmp_path / "host-config"
+    host_data = tmp_path / "host-data"
+    host_cfg.mkdir()
+    host_data.mkdir()
+    fake_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "XDG_CONFIG_HOME": str(host_cfg),
+        "XDG_DATA_HOME": str(host_data),
+        "XDG_DATA_DIRS": "/usr/local/share:/usr/share",
+        "XDG_CURRENT_DESKTOP": "GNOME",
+        "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+        "APPDIR": str(fake_appdir),
+        "WAYDROID_AIO_SOURCE_ONLY": "1",
+    }
+    probe_script = (
+        f'. "{APPRUN_SCRIPT}"\n'
+        "_USER_SET_AIO_HOME=0\n"
+        'if [ -n "${WAYDROID_AIO_HOME:-}" ]; then _USER_SET_AIO_HOME=1; fi\n'
+        "AIO_HOME=$(resolve_aio_home)\n"
+        "export WAYDROID_AIO_PORTABLE=0\n"
+        'export WAYDROID_AIO_HOME="$AIO_HOME"\n'
+        'configure_portable_xdg "$AIO_HOME"\n'
+        'printf "PORTABLE=%s\\nGSETTINGS=%s\\nCFG=%s\\nDBUS=%s\\nDESKTOP=%s\\n" '
+        '"${WAYDROID_AIO_PORTABLE:-}" "${GSETTINGS_BACKEND:-}" "${XDG_CONFIG_HOME:-}" '
+        '"${DBUS_SESSION_BUS_ADDRESS:-}" "${XDG_CURRENT_DESKTOP:-}"\n'
+    )
+    proc = subprocess.run(
+        ["/bin/sh", "-c", probe_script],
+        env=fake_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    kv = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines() if "=" in line)
+    assert kv["PORTABLE"] == "0"
+    assert kv["GSETTINGS"] == ""
+    assert kv["CFG"] == str(host_cfg)
+    assert kv["DBUS"] == "unix:path=/run/user/1000/bus"
+    assert kv["DESKTOP"] == "GNOME"
+
+    # 3. InstanceStore.build_instance_env preserves non-portable mode for child EmulatorWindow
+    aio_home = tmp_path / "normal-aio"
+    store = InstanceStore(aio_home=aio_home)
+    cfg = store.create_instance("Default")
+    monkeypatch.delenv("WAYDROID_AIO_PORTABLE", raising=False)
+    monkeypatch.delenv("WAYDROID_AIO_HOME", raising=False)
+    monkeypatch.delenv("APPIMAGE", raising=False)
+    monkeypatch.delenv("GSETTINGS_BACKEND", raising=False)
+
+    child_env = store.build_instance_env(cfg.id)
+    assert child_env["WAYDROID_AIO_PORTABLE"] == "0"
+    assert child_env["WAYDROID_AIO_HOME"] == str(aio_home.resolve())
+    monkeypatch.setenv("WAYDROID_AIO_PORTABLE", child_env["WAYDROID_AIO_PORTABLE"])
+    monkeypatch.setenv("WAYDROID_AIO_HOME", child_env["WAYDROID_AIO_HOME"])
+    assert configure_portable_env() is False
+    assert "GSETTINGS_BACKEND" not in os.environ
