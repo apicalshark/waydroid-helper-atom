@@ -1305,6 +1305,262 @@ PY
         "$inst_dir/rootfs" 2>/dev/null || true
 }
 
+_is_lxc_container_running() {
+    local appdir="$1"
+    local slot="$2"
+    local runtime_dir
+    runtime_dir="$(get_slot_runtime_dir "$slot")"
+    local lxc_dir="$runtime_dir/lxc"
+    local cname="waydroid-slot${slot}"
+    [[ -d "$lxc_dir/$cname" ]] || return 1
+    PATH="$PATH:$appdir/bin" lxc-info -P "$lxc_dir" -n "$cname" -s 2>/dev/null | grep -q "RUNNING"
+}
+
+# Detect and quarantine Android /data directories whose internal Android UIDs/GIDs were
+# wiped by legacy builds (<= 556f0a7) that recursively chowned $inst_dir/data/ to host
+# uid:gid on stop. When Android boots against a host-chowned /data/, SystemUI/keystore2/
+# adbd/apps hit EACCES and soft-reboot in a continuous ~20s loop.
+# Caller MUST ensure the LXC container for this instance is NOT running.
+repair_corrupted_android_data() {
+    local inst_dir="$1"
+    local uid="$2"
+    local gid="$3"
+    local appdir="${4:-}"
+
+    [[ -d "$inst_dir" && ! -L "$inst_dir" ]] || return 0
+    [[ -n "$uid" && -n "$gid" ]] || return 0
+    [[ "$uid" =~ ^[0-9]+$ && "$gid" =~ ^[0-9]+$ ]] || return 0
+    (( uid > 0 )) || return 0
+
+    local py_bin=""
+    if [[ -n "$appdir" && -x "$appdir/bin/python3" ]]; then
+        py_bin="$appdir/bin/python3"
+    else
+        py_bin="$(command -v python3 2>/dev/null || true)"
+    fi
+    [[ -n "$py_bin" ]] || return 0
+
+    "$py_bin" -B - "$inst_dir" "$uid" "$gid" <<'PY' || true
+import datetime
+import os
+import stat
+import sys
+
+inst_dir = sys.argv[1]
+uid = int(sys.argv[2])
+gid = int(sys.argv[3])
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+
+
+def open_dirfd_abs(abs_path: str) -> int:
+    if not abs_path.startswith("/"):
+        raise ValueError(f"Expected absolute path: {abs_path}")
+    cur_fd = os.open("/", DIR_FLAGS)
+    try:
+        for part in abs_path.split("/"):
+            if not part or part == ".":
+                continue
+            if part == "..":
+                raise ValueError(f"Path traversal rejected: {abs_path}")
+            nxt_fd = os.open(part, DIR_FLAGS, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def open_rel_dir(base_fd: int, rel_parts: tuple[str, ...]) -> int | None:
+    cur_fd = base_fd
+    owned = False
+    try:
+        for part in rel_parts:
+            nxt_fd = os.open(part, DIR_FLAGS, dir_fd=cur_fd)
+            if owned:
+                os.close(cur_fd)
+            cur_fd = nxt_fd
+            owned = True
+        return cur_fd
+    except OSError:
+        if owned:
+            os.close(cur_fd)
+        return None
+
+
+def stat_rel_dir(base_fd: int, rel_parts: tuple[str, ...]) -> os.stat_result | None:
+    fd = open_rel_dir(base_fd, rel_parts)
+    if fd is None:
+        return None
+    try:
+        return os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
+def repair_overlay_tree_to_root(dfd: int, root_dev: int) -> int:
+    repaired = 0
+    try:
+        st = os.fstat(dfd)
+    except OSError:
+        return 0
+    if st.st_dev != root_dev:
+        return 0
+    if st.st_uid == uid and st.st_gid == gid:
+        try:
+            os.fchown(dfd, 0, 0)
+            repaired += 1
+        except OSError:
+            pass
+    try:
+        entries = list(os.scandir(dfd))
+    except OSError:
+        return repaired
+    for entry in entries:
+        name = entry.name
+        try:
+            cst = os.lstat(name, dir_fd=dfd)
+        except OSError:
+            continue
+        if stat.S_ISDIR(cst.st_mode) and not stat.S_ISLNK(cst.st_mode):
+            if cst.st_dev != root_dev:
+                continue
+            try:
+                cfd = os.open(name, DIR_FLAGS, dir_fd=dfd)
+            except OSError:
+                continue
+            try:
+                repaired += repair_overlay_tree_to_root(cfd, root_dev)
+            finally:
+                os.close(cfd)
+        elif cst.st_uid == uid and cst.st_gid == gid:
+            try:
+                os.chown(name, 0, 0, dir_fd=dfd, follow_symlinks=False)
+                repaired += 1
+            except OSError:
+                pass
+    return repaired
+
+
+inst_fd = open_dirfd_abs(inst_dir)
+try:
+    inst_st = os.fstat(inst_fd)
+    data_fd = open_rel_dir(inst_fd, ("data",))
+    if data_fd is None:
+        sys.exit(0)
+
+    corrupted_reasons: list[str] = []
+    try:
+        data_st = os.fstat(data_fd)
+        if data_st.st_dev != inst_st.st_dev:
+            sys.exit(0)
+
+        # Signal A: App data directories (/data/data and /data/user_de/0) have >= 5 packages,
+        # zero Android app UIDs (>= 10000), and >= 80% owned by host uid:gid.
+        for rel in (("data",), ("user_de", "0")):
+            app_root_fd = open_rel_dir(data_fd, rel)
+            if app_root_fd is None:
+                continue
+            try:
+                total_dirs = 0
+                app_uid_dirs = 0
+                host_owned_dirs = 0
+                try:
+                    entries = list(os.scandir(app_root_fd))
+                except OSError:
+                    entries = []
+                for entry in entries:
+                    try:
+                        cst = os.lstat(entry.name, dir_fd=app_root_fd)
+                    except OSError:
+                        continue
+                    if not stat.S_ISDIR(cst.st_mode) or stat.S_ISLNK(cst.st_mode):
+                        continue
+                    total_dirs += 1
+                    if cst.st_uid >= 10000:
+                        app_uid_dirs += 1
+                    if cst.st_uid == uid and cst.st_gid == gid:
+                        host_owned_dirs += 1
+                if (
+                    total_dirs >= 5
+                    and app_uid_dirs == 0
+                    and host_owned_dirs * 5 >= total_dirs * 4
+                ):
+                    corrupted_reasons.append(
+                        f"/data/{'/'.join(rel)} ({host_owned_dirs}/{total_dirs} dirs owned by {uid}:{gid}, 0 app UIDs)"
+                    )
+            finally:
+                os.close(app_root_fd)
+
+        # Signal B: Well-known non-host Android sentinel directories owned by host uid:gid.
+        # Healthy Android always sets:
+        #   /data/property -> 0:0, /data/local/tmp -> 2000:2000, /data/misc/adb -> 1000:2000,
+        #   /data/misc/keystore -> 1017:1017, /data/media -> 1023:1023.
+        sentinel_hits: list[str] = []
+        sentinel_specs: list[tuple[tuple[str, ...], bool]] = [
+            (("property",), True),
+            (("local", "tmp"), uid != 2000),
+            (("misc", "adb"), gid != 2000),
+            (("misc", "keystore"), uid != 1017),
+            (("media",), uid != 1023),
+        ]
+        for rel, applicable in sentinel_specs:
+            if not applicable:
+                continue
+            sst = stat_rel_dir(data_fd, rel)
+            if sst is not None and sst.st_uid == uid and sst.st_gid == gid:
+                sentinel_hits.append("/data/" + "/".join(rel))
+        if len(sentinel_hits) >= 2:
+            corrupted_reasons.append(
+                f"sentinels owned by {uid}:{gid}: {', '.join(sentinel_hits)}"
+            )
+    finally:
+        os.close(data_fd)
+
+    if not corrupted_reasons:
+        sys.exit(0)
+
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    backup_name = f"data.corrupted-uid-{stamp}"
+    suffix = 1
+    while True:
+        try:
+            os.lstat(backup_name, dir_fd=inst_fd)
+            backup_name = f"data.corrupted-uid-{stamp}-{suffix}"
+            suffix += 1
+        except FileNotFoundError:
+            break
+
+    os.rename("data", backup_name, src_dir_fd=inst_fd, dst_dir_fd=inst_fd)
+    os.mkdir("data", 0o755, dir_fd=inst_fd)
+
+    repaired_overlay = 0
+    if os.geteuid() == 0:
+        for rel in (
+            ("overlay_rw", "system"),
+            ("overlay_rw", "vendor"),
+            ("overlay_work", "system"),
+            ("overlay_work", "vendor"),
+        ):
+            ov_fd = open_rel_dir(inst_fd, rel)
+            if ov_fd is None:
+                continue
+            try:
+                repaired_overlay += repair_overlay_tree_to_root(ov_fd, inst_st.st_dev)
+            finally:
+                os.close(ov_fd)
+
+    sys.stderr.write(
+        f"[waydroid-aio-bridge] WARNING: Detected corrupted Android /data ownership "
+        f"({'; '.join(corrupted_reasons)}); quarantined to {inst_dir}/{backup_name} "
+        f"and created a fresh /data directory so Android can boot cleanly"
+        f"{f' (repaired {repaired_overlay} overlay_rw/overlay_work entries to root:root)' if repaired_overlay else ''}.\n"
+    )
+finally:
+    os.close(inst_fd)
+PY
+}
+
 ensure_binderfs_mount() {
     local appdir="$1"
     local inst_dir="$2"
@@ -2273,15 +2529,6 @@ finally:
 PY
 }
 
-restore_instance_ownership() {
-    local inst_dir="$1"
-    local uid="$2"
-    local gid="$3"
-    local appdir="${4:-}"
-    # Preserve root-owned seccomp_allow.json so unprivileged processes cannot weaken seccomp policy.
-    _dirfd_chown_tree "$appdir" "$inst_dir" "$uid" "$gid" "seccomp_allow.json"
-}
-
 # Lightweight ownership fix after initialization: touches config files and recursively
 # reclaims small config subtrees without walking 30k+ files under data/ and while
 # preserving root-owned seccomp_allow.json.
@@ -2718,6 +2965,7 @@ start_container_service() {
     local slot="$5"
     local target_images="${6:-$aio_home/images}"
     local owner_uid="${7:-}"
+    local owner_gid="${8:-}"
 
     local runtime_dir
     runtime_dir="$(ensure_slot_runtime_dir "$slot")"
@@ -2740,6 +2988,10 @@ start_container_service() {
         fi
         log "Stale container service detected for '$instance_id' (slot $slot); restarting with current appdir $appdir."
         stop_container_daemon "$appdir" "$inst_dir" "$slot"
+    fi
+
+    if [[ -n "$owner_uid" && -n "$owner_gid" ]] && ! _is_lxc_container_running "$appdir" "$slot"; then
+        repair_corrupted_android_data "$inst_dir" "$owner_uid" "$owner_gid" "$appdir"
     fi
 
     local log_file="$runtime_dir/waydroid-container.log"
@@ -2918,10 +3170,13 @@ ensure_single_instance() {
     trap '_ensure_single_instance_trap' ERR RETURN EXIT
 
     prepare_instance_dirs "$inst_dir" "$uid" "$gid" "$appdir"
+    if ! _is_lxc_container_running "$appdir" "$slot"; then
+        repair_corrupted_android_data "$inst_dir" "$uid" "$gid" "$appdir"
+    fi
     ensure_binderfs_mount "$appdir" "$inst_dir" "$slot" "$uid" "$gid"
     ensure_instance_initialized "$appdir" "$aio_home" "$instance_id" "$inst_dir" "$slot" "$target_images" "$uid" "$gid"
     setup_instance_network "$appdir" "$inst_dir" "$slot"
-    start_container_service "$appdir" "$aio_home" "$instance_id" "$inst_dir" "$slot" "$target_images" "$uid"
+    start_container_service "$appdir" "$aio_home" "$instance_id" "$inst_dir" "$slot" "$target_images" "$uid" "$gid"
     _ENSURE_START_OK=1
     trap - ERR RETURN EXIT
 }

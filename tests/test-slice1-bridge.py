@@ -2084,3 +2084,119 @@ def test_bridge_umask_repair_stale_serve_detection_and_waydroid_log_tail(tmp_pat
     finally:
         session.launcher = None
         session.release_display()
+
+
+def test_repair_corrupted_android_data_quarantines_host_uid_wipeout(tmp_path: Path) -> None:
+    """Verify legacy host-UID-corrupted Android /data is detected, quarantined, and never false-positives."""
+    import os
+    import subprocess
+
+    bridge_path = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+    bridge_text = bridge_path.read_text(encoding="utf-8")
+
+    # 1. Footgun function restore_instance_ownership() must be removed, and recovery must be guarded.
+    assert "restore_instance_ownership()" not in bridge_text
+    assert 'if ! _is_lxc_container_running "$appdir" "$slot"; then' in bridge_text
+    assert 'repair_corrupted_android_data "$inst_dir" "$uid" "$gid" "$appdir"' in bridge_text
+    assert (
+        'repair_corrupted_android_data "$inst_dir" "$owner_uid" "$owner_gid" "$appdir"'
+        in bridge_text
+    )
+
+    uid = os.getuid()
+    gid = os.getgid()
+    assert uid > 0, "Test expects non-root execution"
+
+    def _run_repair(
+        inst_dir: Path, target_uid: int, target_gid: int
+    ) -> subprocess.CompletedProcess:
+        script = (
+            f"source <(sed '/^main /,$d' {bridge_path})\n"
+            f'repair_corrupted_android_data "{inst_dir}" "{target_uid}" "{target_gid}" ""\n'
+        )
+        return subprocess.run(
+            ["bash", "-c", script],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 2. Signal A: /data/data has >= 5 packages all owned by host uid:gid (0 app UIDs >= 10000).
+    inst_a = tmp_path / "inst-signal-a"
+    for pkg in (
+        "com.android.systemui",
+        "com.android.launcher3",
+        "com.android.settings",
+        "com.android.providers.media",
+        "com.android.documentsui",
+    ):
+        (inst_a / "data" / "data" / pkg).mkdir(parents=True)
+    (inst_a / "data" / "media" / "0" / "Download").mkdir(parents=True)
+    (inst_a / "data" / "media" / "0" / "Download" / "keep.txt").write_text("user-file")
+
+    res_a = _run_repair(inst_a, uid, gid)
+    assert res_a.returncode == 0, res_a.stderr
+    assert "Detected corrupted Android /data ownership" in res_a.stderr
+    assert (inst_a / "data").is_dir()
+    assert list((inst_a / "data").iterdir()) == []
+    backups_a = sorted(inst_a.glob("data.corrupted-uid-*"))
+    assert len(backups_a) == 1
+    assert (backups_a[0] / "media" / "0" / "Download" / "keep.txt").read_text() == "user-file"
+
+    # 3. Signal B: non-host Android sentinel dirs (/data/property, /data/misc/adb, /data/misc/keystore)
+    # owned by host uid:gid.
+    inst_b = tmp_path / "inst-signal-b"
+    for rel in ("property", "misc/adb", "misc/keystore"):
+        (inst_b / "data" / rel).mkdir(parents=True)
+
+    res_b = _run_repair(inst_b, uid, gid)
+    assert res_b.returncode == 0, res_b.stderr
+    assert "sentinels owned by" in res_b.stderr
+    assert (inst_b / "data").is_dir()
+    assert list((inst_b / "data").iterdir()) == []
+    assert len(list(inst_b.glob("data.corrupted-uid-*"))) == 1
+
+    # 4. Zero false positives when files are NOT owned by target host uid:gid (simulating healthy Android UIDs).
+    inst_ok = tmp_path / "inst-healthy"
+    for pkg in (
+        "com.android.systemui",
+        "com.android.launcher3",
+        "com.android.settings",
+        "com.android.providers.media",
+        "com.android.documentsui",
+    ):
+        (inst_ok / "data" / "data" / pkg).mkdir(parents=True)
+    for rel in ("property", "misc/adb", "misc/keystore"):
+        (inst_ok / "data" / rel).mkdir(parents=True)
+
+    res_ok = _run_repair(inst_ok, 99999, 99999)
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert "Detected corrupted Android /data ownership" not in res_ok.stderr
+    assert (inst_ok / "data" / "data" / "com.android.systemui").is_dir()
+    assert list(inst_ok.glob("data.corrupted-uid-*")) == []
+
+    # 5. Zero false positives on fresh empty /data, uid=0, or symlinked /data.
+    inst_empty = tmp_path / "inst-empty"
+    (inst_empty / "data").mkdir(parents=True)
+    res_empty = _run_repair(inst_empty, uid, gid)
+    assert res_empty.returncode == 0
+    assert list(inst_empty.glob("data.corrupted-uid-*")) == []
+
+    inst_root = tmp_path / "inst-root"
+    for rel in ("property", "misc/adb"):
+        (inst_root / "data" / rel).mkdir(parents=True)
+    res_root = _run_repair(inst_root, 0, 0)
+    assert res_root.returncode == 0
+    assert (inst_root / "data" / "property").is_dir()
+    assert list(inst_root.glob("data.corrupted-uid-*")) == []
+
+    inst_sym = tmp_path / "inst-symlink"
+    inst_sym.mkdir(parents=True)
+    real_target = tmp_path / "real-data"
+    for rel in ("property", "misc/adb"):
+        (real_target / rel).mkdir(parents=True)
+    (inst_sym / "data").symlink_to(real_target)
+    res_sym = _run_repair(inst_sym, uid, gid)
+    assert res_sym.returncode == 0
+    assert (inst_sym / "data").is_symlink()
+    assert list(inst_sym.glob("data.corrupted-uid-*")) == []
