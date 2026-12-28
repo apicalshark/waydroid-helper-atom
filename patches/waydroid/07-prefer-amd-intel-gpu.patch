@@ -1,7 +1,7 @@
 diff --git a/tools/helpers/gpu.py b/tools/helpers/gpu.py
 --- a/tools/helpers/gpu.py
 +++ b/tools/helpers/gpu.py
-@@ -18,6 +18,28 @@ def getCardFromRender(args, dev):
+@@ -18,20 +18,55 @@ def getCardFromRender(args, dev):
          return ""
  
  def getDriNode(args):
@@ -30,7 +30,10 @@ diff --git a/tools/helpers/gpu.py b/tools/helpers/gpu.py
      node = cfg["waydroid"].get("drm_device")
      if node:
 +        _validate_dri_render_node(node)
-@@ -28,10 +50,23 @@ def getDriNode(args):
+         if not os.path.exists(node):
+             raise OSError("The specified drm_device {} does not exist".format(node))
+         renderDev = os.path.basename(node)
+         if getKernelDriver(args, renderDev) not in unsupported:
              return node, getCardFromRender(args, renderDev)
          return "", ""
  
