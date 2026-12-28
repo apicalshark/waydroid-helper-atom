@@ -234,9 +234,10 @@ def test_modern_gtk4_adwaita_apis_used_in_engine_and_ui() -> None:
 def test_emulator_window_has_no_blocking_screen_overlay() -> None:
     src = (UI_DIR / "emulator" / "emulator_window.py").read_text(encoding="utf-8")
     assert "status_box" not in src
+    assert "status_banner" not in src
+    assert "_on_status_banner_action" not in src
     assert "Adw.StatusPage" not in src
     assert "blocks_display" not in src
-    assert "toolbar_view.add_top_bar(self.status_banner)" in src
 
     sm = BootStateMachine()
     assert not hasattr(sm.state, "blocks_display")
@@ -250,13 +251,11 @@ def test_emulator_window_has_no_blocking_screen_overlay() -> None:
             for item in node.body:
                 if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name in {
                     "_on_boot_state_changed",
-                    "_on_status_banner_action",
                     "_wait_for_adb_authorization",
                 }:
                     methods[item.name] = item
     assert set(methods) == {
         "_on_boot_state_changed",
-        "_on_status_banner_action",
         "_wait_for_adb_authorization",
     }
 
@@ -270,21 +269,6 @@ def test_emulator_window_has_no_blocking_screen_overlay() -> None:
         ast.fix_missing_locations(mod)
         exec(compile(mod, str(UI_DIR / "emulator" / "emulator_window.py"), "exec"), ns)
 
-    class _FakeBanner:
-        def __init__(self) -> None:
-            self.title = ""
-            self.button_label = ""
-            self.revealed = False
-
-        def set_title(self, title: str) -> None:
-            self.title = title
-
-        def set_button_label(self, label: str) -> None:
-            self.button_label = label
-
-        def set_revealed(self, revealed: bool) -> None:
-            self.revealed = revealed
-
     class _FakeViewport:
         def __init__(self) -> None:
             self.mapping_input_calls: list[bool] = []
@@ -294,16 +278,13 @@ def test_emulator_window_has_no_blocking_screen_overlay() -> None:
 
     class _FakeWindow:
         _on_boot_state_changed = ns["_on_boot_state_changed"]
-        _on_status_banner_action = ns["_on_status_banner_action"]
         _wait_for_adb_authorization = ns["_wait_for_adb_authorization"]
 
         def __init__(self) -> None:
             self.boot_state = BootStateMachine()
-            self.status_banner = _FakeBanner()
             self.viewport = _FakeViewport()
-            self.notifications: list[tuple[str, str | None]] = []
+            self.notifications: list[tuple[str, str | None, Any]] = []
             self.dismissed: list[str] = []
-            self.start_android_calls = 0
             self.diagnostics_calls = 0
             self.boot_state.on_change(self._on_boot_state_changed)
 
@@ -315,14 +296,11 @@ def test_emulator_window_has_no_blocking_screen_overlay() -> None:
             action_label: str | None = None,
             on_action=None,
         ) -> None:
-            del duration_ms, on_action
-            self.notifications.append((text, action_label))
+            del duration_ms
+            self.notifications.append((text, action_label, on_action))
 
         def dismiss_notification(self, text: str) -> None:
             self.dismissed.append(text)
-
-        def start_android(self) -> None:
-            self.start_android_calls += 1
 
         def open_diagnostics(self) -> None:
             self.diagnostics_calls += 1
@@ -330,8 +308,7 @@ def test_emulator_window_has_no_blocking_screen_overlay() -> None:
     async def _exercise() -> None:
         win = _FakeWindow()
         win.boot_state.transition(BootPhase.CONNECTING_DISPLAY)
-        assert win.status_banner.revealed is True
-        assert win.status_banner.button_label == ""
+        assert win.notifications == []
 
         allow_clicked = asyncio.Event()
         received_check_alive: list[object] = []
@@ -356,27 +333,25 @@ def test_emulator_window_has_no_blocking_screen_overlay() -> None:
 
         assert received_check_alive == [win.session.check_running]
         assert win.boot_state.state.phase == BootPhase.AWAITING_ADB_AUTH
-        assert win.status_banner.revealed is True
-        assert "Allow" in win.status_banner.title
         assert win.viewport.mapping_input_calls == [False]
         assert len(win.notifications) == 1
+        assert "Allow" in win.notifications[0][0]
 
         allow_clicked.set()
         await wait_task
-        assert win.status_banner.revealed is False
         assert len(win.dismissed) == 1
 
         win.boot_state.transition(BootPhase.READY)
-        assert win.status_banner.revealed is False
+        assert len(win.notifications) == 1
 
-        # ERROR uses non-blocking top banner with Retry action + Diagnostics toast, never a blocker.
+        # ERROR uses a non-blocking Diagnostics toast with no banner or blocking overlay.
         win.boot_state.fail("ADB timed out", title="Timed Out")
-        assert win.status_banner.revealed is True
-        assert "ADB timed out" in win.status_banner.title
-        assert win.status_banner.button_label == "Retry"
-        assert win.notifications[-1][1] == "Diagnostics…"
-
-        win._on_status_banner_action()
-        assert win.start_android_calls == 1
+        assert len(win.notifications) == 2
+        text, action_label, on_action = win.notifications[-1]
+        assert "ADB timed out" in text
+        assert action_label == "Diagnostics…"
+        assert callable(on_action)
+        on_action()
+        assert win.diagnostics_calls == 1
 
     asyncio.run(_exercise())

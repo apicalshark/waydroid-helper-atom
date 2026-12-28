@@ -315,8 +315,6 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         motion.connect("motion", self._reveal_fullscreen_control)
         frame.add_controller(motion)
 
-        self.status_banner = Adw.Banner(revealed=False)
-        self.status_banner.connect("button-clicked", self._on_status_banner_action)
         self.transfer_banner = Adw.Banner(revealed=False)
         self.transfer_banner.connect("button-clicked", self._on_transfer_banner_action)
 
@@ -350,7 +348,6 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
         toolbar_view = Adw.ToolbarView()
         toolbar_view.add_top_bar(self.toolbar.widget)
-        toolbar_view.add_top_bar(self.status_banner)
         toolbar_view.add_top_bar(self.transfer_banner)
         toolbar_view.set_content(self.toast_overlay)
         toolbar_view.add_bottom_bar(self.compact_nav_bar)
@@ -549,8 +546,6 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
     def start_android(self) -> None:
         if self.startup is None or self.startup.done():
-            if hasattr(self, "status_banner"):
-                self.status_banner.set_revealed(False)
             self.viewport.set_mapping_input(False)
             self.startup = asyncio.create_task(self._start())
 
@@ -628,39 +623,13 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             else:
                 await adb.wait_for_authorization(on_unauthorized=_on_unauthorized)
         finally:
-            if (
-                hasattr(self, "status_banner")
-                and self.boot_state.state.phase == BootPhase.AWAITING_ADB_AUTH
-            ):
-                self.status_banner.set_revealed(False)
             self.dismiss_notification(message)
 
-    def _on_status_banner_action(self, *_args) -> None:
-        if self.boot_state.state.phase == BootPhase.ERROR:
-            self.start_android()
-
     def _on_boot_state_changed(self, state: BootState) -> None:
-        banner = getattr(self, "status_banner", None)
-        if state.phase in (BootPhase.IDLE, BootPhase.READY):
-            if banner is not None:
-                banner.set_button_label("")
-                banner.set_revealed(False)
-            return
         if state.phase == BootPhase.AWAITING_ADB_AUTH:
             if hasattr(self, "viewport") and self.viewport is not None:
                 self.viewport.set_mapping_input(False)
-        if banner is not None:
-            if state.phase == BootPhase.ERROR:
-                banner_text = state.description or state.title
-                if state.title and state.description and state.title not in state.description:
-                    banner_text = f"{state.title}: {state.description}"
-                banner.set_title(banner_text)
-                banner.set_button_label(_("Retry"))
-            else:
-                banner.set_title(state.description or state.title)
-                banner.set_button_label("")
-            banner.set_revealed(True)
-        if state.phase == BootPhase.ERROR:
+        elif state.phase == BootPhase.ERROR:
             self.show_notification(
                 state.description or state.title,
                 duration_ms=6000,
