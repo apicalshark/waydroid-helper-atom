@@ -659,8 +659,8 @@ class VirtualLocationWindow(Adw.Dialog):
                 present_toast(
                     self.toasts,
                     _("Some map tiles could not be loaded."),
-                    action_label=_("Retry"),
-                    on_action=layer.retry_failed,
+                    button_label=_("Retry"),
+                    on_button=layer.retry_failed,
                 )
             else:
                 present_toast(self.toasts, _("Some map tiles could not be loaded."))

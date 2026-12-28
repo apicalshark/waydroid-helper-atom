@@ -1390,16 +1390,20 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
     def _on_transfer_failed(self, task) -> None:
         detail = getattr(task, "error_detail", "") or ""
         if detail:
+
+            def _show_details() -> None:
+                show_error_dialog(
+                    self,
+                    heading=_("{label} Failed").format(label=task.label),
+                    body=task.error,
+                    detail=detail,
+                )
+
             self.show_notification(
                 _("{label} failed: {err}").format(label=task.label, err=task.error),
                 duration_ms=5000,
                 action_label=_("Details"),
-                on_action=lambda t=task, d=detail: show_error_dialog(
-                    self,
-                    heading=_("{label} Failed").format(label=t.label),
-                    body=t.error,
-                    detail=d,
-                ),
+                on_action=_show_details,
             )
 
     def _persist_display_mode_to_store(self, mode) -> None:

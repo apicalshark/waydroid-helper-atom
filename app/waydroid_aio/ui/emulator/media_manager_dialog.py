@@ -799,7 +799,7 @@ class MediaManagerDialog(Adw.Dialog):
         )
 
         def _add_item(
-            label: str, callback: Callable[[], None], *, destructive: bool = False
+            label: str, callback: Callable[[], object], *, destructive: bool = False
         ) -> None:
             btn = Gtk.Button(label=label, halign=Gtk.Align.FILL)
             btn.add_css_class("flat")
@@ -816,22 +816,22 @@ class MediaManagerDialog(Adw.Dialog):
             btn.connect("clicked", _on_click)
             menu_box.append(btn)
 
-        _add_item(_("Force Stop"), lambda a=app: asyncio.create_task(self._force_stop_app(a)))
+        _add_item(_("Force Stop"), lambda: asyncio.create_task(self._force_stop_app(app)))
         _add_item(
             _("Clear Cache"),
-            lambda a=app: asyncio.create_task(self._clear_app_cache(a)),
+            lambda: asyncio.create_task(self._clear_app_cache(app)),
         )
-        _add_item(_("Export Desktop Shortcut"), lambda a=app: self._export_shortcut(a))
+        _add_item(_("Export Desktop Shortcut"), lambda: self._export_shortcut(app))
         menu_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
         _add_item(
             _("Clear Data…"),
-            lambda a=app: self._confirm_clear_app_data(a),
+            lambda: self._confirm_clear_app_data(app),
             destructive=True,
         )
         if not app.is_system:
             _add_item(
                 _("Uninstall…"),
-                lambda a=app: self._confirm_uninstall_app(a),
+                lambda: self._confirm_uninstall_app(app),
                 destructive=True,
             )
 

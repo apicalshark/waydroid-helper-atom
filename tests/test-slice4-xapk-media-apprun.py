@@ -473,6 +473,7 @@ def test_cold_launch_open_files_hooks_present():
 def test_slice2_portable_detection_display_server_bwrap_shortcuts_and_cli_tab(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from waydroid_aio.core import host as host_mod
     from waydroid_aio.core.app_manager_service import AppManagerService
     from waydroid_aio.core.extensions import manager as ext_mgr
     from waydroid_aio.core.host import (
@@ -527,6 +528,7 @@ def test_slice2_portable_detection_display_server_bwrap_shortcuts_and_cli_tab(
     monkeypatch.setenv("APPDIR", str(fake_appdir))
     monkeypatch.setenv("PATH", f"{fake_appdir / 'bin'}:{host_bin}")
     monkeypatch.delenv("HOSTPATH", raising=False)
+    monkeypatch.setattr(host_mod, "_SYSTEM_PATH", "")
     resolved, err = ext_mgr.probe_bwrap_binary(appdir=fake_appdir, verify_live=False)
     assert err == ""
     assert resolved == str(host_bwrap)
@@ -664,6 +666,7 @@ def test_live_appimage_bwrap_probe_sanitizes_env_and_normal_launch_preserves_hos
     """Verify _probe_bwrap_live strips AppImage LD_* env and normal launches preserve host theme/portal."""
     import os
 
+    from waydroid_aio.core import host as host_mod
     from waydroid_aio.core.extensions import manager as ext_mgr
     from waydroid_aio.core.instance_store import InstanceStore
     from waydroid_aio.entrypoint import configure_portable_env
@@ -684,6 +687,7 @@ def test_live_appimage_bwrap_probe_sanitizes_env_and_normal_launch_preserves_hos
     monkeypatch.setenv("LD_LIBRARY_PATH", str(fake_appdir / "lib"))
     monkeypatch.setenv("LD_PRELOAD", str(fake_appdir / "lib" / "libfake.so"))
     monkeypatch.delenv("HOSTPATH", raising=False)
+    monkeypatch.setattr(host_mod, "_SYSTEM_PATH", "")
 
     captured_env: dict[str, str] = {}
 
