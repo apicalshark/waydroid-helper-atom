@@ -571,3 +571,96 @@ def test_slice1_hardened_bridge_and_patch_contracts(
     with pytest.raises(BridgeError):
         asyncio.run(client._run(["pkexec", "waydroid-aio-bridge", "stop-all"]))
     assert asyncio.run(client.ensure_running()) is True
+
+
+def test_slice1_and_slice2_security_hardening_invariants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify manifest staging, Polkit digest parity, slot regex, seccomp, and socket bind hardening."""
+    import subprocess
+
+    # 1. Packaging manifest + APPIMAGE_EXTRACT_AND_RUN=1 invariant
+    packager = (REPO_ROOT / "packaging" / "make-aio-appimage.sh").read_text(encoding="utf-8")
+    assert "runtime-manifest.sha256" in packager
+    assert "APPIMAGE_EXTRACT_AND_RUN=1" in packager
+    assert "fakeroot-tools" in packager
+
+    # 2. AppRun and BridgeClient.resolve_bridge_bin enforce manifest + SHA-256 digest parity
+    apprun = (REPO_ROOT / "runtime" / "AppRun").read_text(encoding="utf-8")
+    assert "waydroid-aio-runtime.sha256" in apprun
+    assert "resolve_bridge_bin" in apprun
+    assert "sha256sum" in apprun
+
+    appdir = tmp_path / "appdir"
+    (appdir / "bin").mkdir(parents=True)
+    bundled_bridge = appdir / "bin" / "waydroid-aio-bridge"
+    bundled_bridge.write_text("#!/bin/bash\necho v1\n", encoding="utf-8")
+    bundled_bridge.chmod(0o755)
+
+    installed_bridge = tmp_path / "installed-bridge"
+    installed_policy = tmp_path / "installed.policy"
+    installed_manifest = tmp_path / "installed.sha256"
+    installed_bridge.write_text("#!/bin/bash\necho v1\n", encoding="utf-8")
+    installed_bridge.chmod(0o755)
+    installed_policy.write_text("<policyconfig/>", encoding="utf-8")
+    installed_manifest.write_text("0" * 64 + "  bin/waydroid-aio-bridge\n", encoding="utf-8")
+
+    monkeypatch.setattr(BridgeClient, "_POLKIT_BRIDGE_BIN", installed_bridge)
+    monkeypatch.setattr(BridgeClient, "_POLKIT_POLICY_FILE", installed_policy)
+    monkeypatch.setattr(BridgeClient, "_POLKIT_MANIFEST_FILE", installed_manifest)
+    monkeypatch.setattr(
+        BridgeClient,
+        "_is_verified_root_file",
+        classmethod(lambda cls, p, **_kw: p.is_file()),
+    )
+
+    client = BridgeClient(appdir=appdir, aio_home=tmp_path / "aio")
+    # Matching digest -> uses installed Polkit bridge
+    assert client.resolve_bridge_bin() == str(installed_bridge)
+
+    # Mismatched digest (stale installed bridge) -> falls back to bundled bridge
+    installed_bridge.write_text("#!/bin/bash\necho stale\n", encoding="utf-8")
+    assert client.resolve_bridge_bin() == str(bundled_bridge)
+
+    # Missing manifest -> falls back to bundled bridge even if digest matches
+    installed_bridge.write_text("#!/bin/bash\necho v1\n", encoding="utf-8")
+    installed_manifest.unlink()
+    assert client.resolve_bridge_bin() == str(bundled_bridge)
+
+    # 3. validate_slot rejects leading-zero octal forms and out-of-range slots
+    bridge_script = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+    for valid_slot in ("0", "1", "9", "14"):
+        proc = subprocess.run(
+            ["bash", "-c", f'source "{bridge_script}"; validate_slot "{valid_slot}"'],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Slot {valid_slot} should be valid: {proc.stderr}"
+    for bad_slot in ("00", "08", "09", "010", "15", "-1", "abc", ""):
+        proc = subprocess.run(
+            ["bash", "-c", f'source "{bridge_script}"; validate_slot "{bad_slot}"'],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"Slot {bad_slot!r} should be rejected"
+
+    # 4. Bridge script invariants: staging, atomic install, seccomp root ownership, socket bind
+    bridge = bridge_script.read_text(encoding="utf-8")
+    assert "set -Eeuo pipefail" in bridge
+    assert "_stage_verified_appdir()" in bridge
+    assert "_atomic_install_root_file()" in bridge
+    assert "SAFE_SECCOMP_ALLOWLIST" in bridge
+    assert "os.fchdir(dir_fd)" in bridge
+    assert "srv.bind(sock_name)" in bridge
+    assert "preserve_root" in bridge
+
+    # 5. D-Bus patch session validation rejects UID 0, foreign GID, and symlinked runtime dir
+    p4 = (REPO_ROOT / "patches" / "waydroid" / "04-multi-instance-dbus-lxc.patch").read_text(
+        encoding="utf-8"
+    )
+    assert "os.getgrouplist" in p4
+    assert "Symlink component rejected" in p4
+    assert "target_uid == 0" in p4
+    assert 'clean["waydroid_data"] = tools.config.defaults["data"]' in p4

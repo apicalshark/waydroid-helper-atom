@@ -10,6 +10,7 @@ import re
 import shutil
 import threading
 import urllib.request
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlparse
@@ -234,7 +235,9 @@ class ExtensionDownloader:
         loop = asyncio.get_running_loop()
         last_err: Exception | None = None
         for attempt in range(1, retries + 1):
-            part_path = dest_path.with_name(f"{dest_path.name}.part")
+            part_path = dest_path.with_name(
+                f".{dest_path.name}.{os.getpid()}.{uuid.uuid4().hex}.part"
+            )
             try:
                 if client is not None and httpx is not None:
                     sha_hasher = hashlib.sha256() if sha256 else None

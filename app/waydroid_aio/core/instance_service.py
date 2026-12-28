@@ -299,6 +299,7 @@ class ConfigManager:
                 self.slot = 0
         self._config_cache: configparser.ConfigParser | None = None
         self._config_path: str | None = None
+        self._dirty: dict[tuple[str, str], str] = {}
 
     def _aio_instance_dir(self) -> str | None:
         inst_dir = os.environ.get("WAYDROID_AIO_INSTANCE_DIR")
@@ -349,6 +350,7 @@ class ConfigManager:
                 self._ensure_sections(parser)
                 parser.set("waydroid", "images_path", self._default_images_path())
             self._config_cache = parser
+            self._dirty.clear()
             return True
         except Exception as exc:
             logger.error("Failed to load config %s: %s", path, exc)
@@ -357,6 +359,7 @@ class ConfigManager:
             self._ensure_sections(fallback)
             fallback.set("waydroid", "images_path", self._default_images_path())
             self._config_cache = fallback
+            self._dirty.clear()
             return True
 
     def save_config(self, config_path: str | None = None) -> bool:
@@ -365,14 +368,32 @@ class ConfigManager:
                 return False
         assert self._config_cache is not None
         target = Path(config_path or self._config_path or self._default_config_path())
+        lock_path = target.with_name(f"{target.name}.lock")
         try:
             import io
 
-            from .atomic_fs import atomic_write_text
+            from .atomic_fs import atomic_write_text, file_lock
 
-            buf = io.StringIO()
-            self._config_cache.write(buf)
-            atomic_write_text(target, buf.getvalue())
+            with file_lock(lock_path):
+                parser = self._config_cache
+                if self._dirty and target.is_file():
+                    merged = configparser.ConfigParser(interpolation=None)
+                    merged.optionxform = str  # type: ignore[assignment]
+                    merged.read(target, encoding="utf-8")
+                    self._ensure_sections(merged)
+                    for (section, key), value in self._dirty.items():
+                        if not merged.has_section(section):
+                            merged.add_section(section)
+                        if value == "":
+                            merged.remove_option(section, key)
+                        else:
+                            merged.set(section, key, value)
+                    parser = merged
+                    self._config_cache = merged
+                buf = io.StringIO()
+                parser.write(buf)
+                atomic_write_text(target, buf.getvalue())
+                self._dirty.clear()
             return True
         except OSError as exc:
             logger.error("Failed to save config to %s: %s", target, exc)
@@ -394,6 +415,7 @@ class ConfigManager:
             self._config_cache.remove_option(section, key)
         else:
             self._config_cache.set(section, key, value)
+        self._dirty[(section, key)] = value
 
     async def detect_images_path(self) -> str:
         """Probe AIO Base Image Pool / override and host directories for Waydroid images."""

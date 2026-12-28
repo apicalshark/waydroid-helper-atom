@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .atomic_fs import atomic_write_json, backup_corrupt_file
+from .atomic_fs import atomic_write_json, backup_corrupt_file, locked_update
 from .log import logger
 
 
@@ -113,22 +113,24 @@ class LocationFavoritesStore:
             speed=place.speed,
             bearing=place.bearing,
         )
-        existing = [
-            f
-            for f in self.list_favorites()
-            if f.name.casefold() != label.casefold()
-            and (round(f.latitude, 6), round(f.longitude, 6))
-            != (round(entry.latitude, 6), round(entry.longitude, 6))
-        ]
-        updated = [entry, *existing]
-        atomic_write_json(self.path, [p.to_dict() for p in updated])
-        return updated
+        with locked_update(self.path):
+            existing = [
+                f
+                for f in self.list_favorites()
+                if f.name.casefold() != label.casefold()
+                and (round(f.latitude, 6), round(f.longitude, 6))
+                != (round(entry.latitude, 6), round(entry.longitude, 6))
+            ]
+            updated = [entry, *existing]
+            atomic_write_json(self.path, [p.to_dict() for p in updated])
+            return updated
 
     def remove_favorite(self, name: str) -> list[StoredPlace]:
         target = name.strip().casefold()
-        updated = [f for f in self.list_favorites() if f.name.strip().casefold() != target]
-        atomic_write_json(self.path, [p.to_dict() for p in updated])
-        return updated
+        with locked_update(self.path):
+            updated = [f for f in self.list_favorites() if f.name.strip().casefold() != target]
+            atomic_write_json(self.path, [p.to_dict() for p in updated])
+            return updated
 
 
 @dataclass(frozen=True)

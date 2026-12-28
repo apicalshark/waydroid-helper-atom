@@ -578,3 +578,112 @@ def test_apk_package_name_validation_in_manager_and_bridge(tmp_path):
             check=False,
         )
         assert proc_bad.returncode != 0, f"Bridge unexpectedly accepted {bad_step!r}"
+
+
+def test_seccomp_allowlist_and_cp_to_data_symlink_rejection(tmp_path: Path) -> None:
+    """Verify dangerous syscalls and escaping symlinks in cp_to_data are rejected by both layers."""
+    from waydroid_aio.core.extensions.manager import validate_tx_plan_paths
+
+    appdir = tmp_path / "appdir"
+    (appdir / "bin").mkdir(parents=True)
+    aio_home = tmp_path / "aio"
+    inst_dir = aio_home / "instances" / "default"
+    for sub in ("overlay", "overlay_rw", "data", "lxc"):
+        (inst_dir / sub).mkdir(parents=True)
+    cache_dir = aio_home / "cache" / "ext-stage"
+    cache_dir.mkdir(parents=True)
+
+    # 1. Dangerous syscalls rejected by both local validator and bridge --dry-run
+    for dangerous in ("kexec_load", "init_module", "bpf", "mount", "ptrace"):
+        plan = {"steps": [{"action": "update_seccomp", "allow": [dangerous]}]}
+        with pytest.raises(ValueError, match="disallowed syscall"):
+            validate_tx_plan_paths(plan, inst_dir, cache_dir=aio_home / "cache")
+
+        plan_file = tmp_path / f"bad_seccomp_{dangerous}.json"
+        plan_file.write_text(json.dumps(plan), encoding="utf-8")
+        proc = subprocess.run(
+            [
+                "bash",
+                str(BRIDGE_SCRIPT),
+                "run-ext-tx",
+                "--appdir",
+                str(appdir),
+                "--aio-home",
+                str(aio_home),
+                "--instance",
+                "default",
+                "--slot",
+                "0",
+                "--plan",
+                str(plan_file),
+                "--dry-run",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode != 0, f"Bridge unexpectedly allowed dangerous syscall {dangerous}"
+
+    # 2. Allowlisted syscalls pass both local validator and bridge --dry-run
+    good_seccomp = {
+        "steps": [{"action": "update_seccomp", "allow": ["add_key", "keyctl", "statx"]}]
+    }
+    validate_tx_plan_paths(good_seccomp, inst_dir, cache_dir=aio_home / "cache")
+    good_plan_file = tmp_path / "good_seccomp.json"
+    good_plan_file.write_text(json.dumps(good_seccomp), encoding="utf-8")
+    proc_ok = subprocess.run(
+        [
+            "bash",
+            str(BRIDGE_SCRIPT),
+            "run-ext-tx",
+            "--appdir",
+            str(appdir),
+            "--aio-home",
+            str(aio_home),
+            "--instance",
+            "default",
+            "--slot",
+            "0",
+            "--plan",
+            str(good_plan_file),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr
+
+    # 3. cp_to_data directory containing an escaping symlink is rejected by bridge --dry-run
+    evil_dir = cache_dir / "payload_dir"
+    evil_dir.mkdir()
+    (evil_dir / "escape").symlink_to("/etc/passwd")
+    bad_cp_plan = tmp_path / "bad_cp.json"
+    bad_cp_plan.write_text(
+        json.dumps(
+            {"steps": [{"action": "cp_to_data", "src": str(evil_dir), "dest": "media/out"}]}
+        ),
+        encoding="utf-8",
+    )
+    proc_cp = subprocess.run(
+        [
+            "bash",
+            str(BRIDGE_SCRIPT),
+            "run-ext-tx",
+            "--appdir",
+            str(appdir),
+            "--aio-home",
+            str(aio_home),
+            "--instance",
+            "default",
+            "--slot",
+            "0",
+            "--plan",
+            str(bad_cp_plan),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_cp.returncode != 0, "Bridge unexpectedly accepted cp_to_data with escaping symlink"

@@ -84,22 +84,16 @@ def configure_portable_env() -> bool:
         "ANDROID_USER_HOME": xdg_root / "android",
     }
     for key, target in mapping.items():
-        current = os.environ.get(key, "").strip()
-        if not current:
-            os.environ[key] = str(target)
-        else:
-            target = Path(current)
+        os.environ[key] = str(target)
         try:
             target.mkdir(parents=True, exist_ok=True)
         except OSError:
             pass
     try:
-        (Path(os.environ["XDG_CONFIG_HOME"]) / "glib-2.0" / "settings").mkdir(
-            parents=True, exist_ok=True
-        )
+        (mapping["XDG_CONFIG_HOME"] / "glib-2.0" / "settings").mkdir(parents=True, exist_ok=True)
     except OSError:
         pass
-    os.environ.setdefault("GSETTINGS_BACKEND", "keyfile")
+    os.environ["GSETTINGS_BACKEND"] = "keyfile"
     return True
 
 

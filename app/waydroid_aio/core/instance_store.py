@@ -726,14 +726,30 @@ class InstanceStore:
         if top_level not in _BACKUP_ALLOWED_TOP_LEVEL:
             raise ValueError(f"Refusing disallowed top-level entry in backup archive: {m.name}")
         if m.issym() or m.islnk():
-            link_target = os.path.normpath(
-                os.path.join(os.path.dirname(norm), m.linkname)
-                if not os.path.isabs(m.linkname)
-                else m.linkname
-            )
-            if os.path.isabs(m.linkname) or link_target.startswith(".."):
+            if not m.linkname or "\x00" in m.linkname:
+                raise ValueError(
+                    f"Refusing invalid link target in backup archive: {m.name} -> {m.linkname!r}"
+                )
+            if os.path.isabs(m.linkname) or m.linkname.startswith("/"):
+                raise ValueError(
+                    f"Refusing absolute link target in backup archive: {m.name} -> {m.linkname}"
+                )
+            if m.islnk():
+                link_target = os.path.normpath(m.linkname)
+            else:
+                link_target = os.path.normpath(os.path.join(os.path.dirname(norm), m.linkname))
+            if (
+                link_target in (".", "")
+                or link_target.startswith("..")
+                or os.path.isabs(link_target)
+            ):
                 raise ValueError(
                     f"Refusing unsafe link target in backup archive: {m.name} -> {m.linkname}"
+                )
+            link_top = link_target.split("/", 1)[0]
+            if link_top not in _BACKUP_ALLOWED_TOP_LEVEL or link_target == "backup-meta.json":
+                raise ValueError(
+                    f"Refusing disallowed link target in backup archive: {m.name} -> {m.linkname}"
                 )
         return norm
 
@@ -818,7 +834,7 @@ class InstanceStore:
                     custom_brand=str(meta_inst.get("custom_brand") or ""),
                     custom_model=str(meta_inst.get("custom_model") or ""),
                     clipboard_sync=bool(meta_inst.get("clipboard_sync", True)),
-                    capture_dir=str(meta_inst.get("capture_dir") or ""),
+                    capture_dir="",
                 )
                 self._write_instance_waydroid_cfg(restored, target_dir=staging_dir)
                 dst_dir = restored.instance_dir(self.aio_home)

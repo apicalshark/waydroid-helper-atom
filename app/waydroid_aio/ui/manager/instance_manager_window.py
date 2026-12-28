@@ -18,7 +18,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk
 
 from waydroid_aio.build_features import APP_ID, VERSION
-from waydroid_aio.core.atomic_fs import atomic_write_json, backup_corrupt_file
+from waydroid_aio.core.atomic_fs import atomic_write_json, backup_corrupt_file, locked_update
 from waydroid_aio.core.bridge_client import BridgeClient, BridgeError
 from waydroid_aio.core.host import bundled_tool_path
 from waydroid_aio.core.instance_service import InstanceService, SessionState
@@ -95,10 +95,11 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
 
     def _save_window_geometry(self) -> None:
         w, h = self.get_default_size()
+        updates: dict[str, object] = {"window_maximized": bool(self.is_maximized())}
         if w >= 480 and h >= 360:
-            self._write_pref("window_width", int(w))
-            self._write_pref("window_height", int(h))
-        self._write_pref("window_maximized", bool(self.is_maximized()))
+            updates["window_width"] = int(w)
+            updates["window_height"] = int(h)
+        self._write_prefs(updates)
 
     # --- Lightweight local preferences (SELinux banner dismissal) ---
 
@@ -122,13 +123,17 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         except OSError:
             return {}
 
-    def _write_pref(self, key: str, value: object) -> None:
-        prefs = self._read_prefs()
-        prefs[key] = value
+    def _write_prefs(self, updates: dict[str, object]) -> None:
         try:
-            atomic_write_json(self._prefs_path, prefs)
+            with locked_update(self._prefs_path):
+                prefs = self._read_prefs()
+                prefs.update(updates)
+                atomic_write_json(self._prefs_path, prefs)
         except OSError as exc:
-            logger.warning("Could not persist manager preference %s: %s", key, exc)
+            logger.warning("Could not persist manager preferences %s: %s", list(updates), exc)
+
+    def _write_pref(self, key: str, value: object) -> None:
+        self._write_prefs({key: value})
 
     # --- Actions ---
 

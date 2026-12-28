@@ -348,98 +348,102 @@ class BaseImageService:
     ) -> None:
         part_path = resume_part_path or dest_zip.with_suffix(dest_zip.suffix + ".part")
         part_path.parent.mkdir(parents=True, exist_ok=True)
+        part_lock = part_path.with_name(f"{part_path.name}.lock")
 
-        existing_size = part_path.stat().st_size if part_path.is_file() else 0
-        if entry.size > 0 and existing_size > entry.size:
-            part_path.unlink(missing_ok=True)
-            existing_size = 0
+        with file_lock(part_lock):
+            existing_size = part_path.stat().st_size if part_path.is_file() else 0
+            if entry.size > 0 and existing_size > entry.size:
+                part_path.unlink(missing_ok=True)
+                existing_size = 0
 
-        # If a full `.part` file already exists from a prior interrupted run, verify it directly.
-        if entry.size > 0 and existing_size == entry.size:
-            existing_hasher, _ = self._hash_existing_file(part_path)
-            if existing_hasher.hexdigest().lower() == entry.sha256:
+            # If a full `.part` file already exists from a prior interrupted run, verify it directly.
+            if entry.size > 0 and existing_size == entry.size:
+                existing_hasher, _ = self._hash_existing_file(part_path)
+                if existing_hasher.hexdigest().lower() == entry.sha256:
+                    if log_cb:
+                        log_cb(f"Resumed completed {label} from cache ({entry.sha256[:12]}…)\n")
+                    os.replace(part_path, dest_zip)
+                    return
+                part_path.unlink(missing_ok=True)
+                existing_size = 0
+
+            remaining_estimate = max(0, entry.size - existing_size) if entry.size > 0 else 0
+            self._check_free_disk_space(part_path.parent, remaining_estimate, label)
+
+            headers = {"User-Agent": "WaydroidAIO/1.0"}
+            if existing_size > 0:
+                headers["Range"] = f"bytes={existing_size}-"
                 if log_cb:
-                    log_cb(f"Resumed completed {label} from cache ({entry.sha256[:12]}…)\n")
-                os.replace(part_path, dest_zip)
-                return
-            part_path.unlink(missing_ok=True)
-            existing_size = 0
+                    log_cb(
+                        f"Resuming {label}: {entry.filename} from {existing_size / (1024 * 1024):.1f} MiB\n"
+                    )
+            elif log_cb:
+                log_cb(f"Downloading {label}: {entry.filename}\n")
 
-        remaining_estimate = max(0, entry.size - existing_size) if entry.size > 0 else 0
-        self._check_free_disk_space(part_path.parent, remaining_estimate, label)
+            req = urllib.request.Request(entry.url, headers=headers)
+            last_progress_ts = 0.0
+            try:
+                with _open_https_url(req, timeout=self.timeout) as resp:
+                    status = getattr(resp, "status", None) or getattr(resp, "code", 200)
+                    if existing_size > 0 and status == 206:
+                        hasher, downloaded = self._hash_existing_file(part_path)
+                        open_mode = "ab"
+                        content_len = int(resp.headers.get("Content-Length") or 0)
+                        total = entry.size or (downloaded + content_len if content_len > 0 else 0)
+                    else:
+                        if existing_size > 0:
+                            part_path.unlink(missing_ok=True)
+                        hasher = hashlib.sha256()
+                        downloaded = 0
+                        open_mode = "wb"
+                        total = entry.size or int(resp.headers.get("Content-Length") or 0)
+                        if total > 0:
+                            self._check_free_disk_space(part_path.parent, total, label)
 
-        headers = {"User-Agent": "WaydroidAIO/1.0"}
-        if existing_size > 0:
-            headers["Range"] = f"bytes={existing_size}-"
-            if log_cb:
-                log_cb(
-                    f"Resuming {label}: {entry.filename} from {existing_size / (1024 * 1024):.1f} MiB\n"
-                )
-        elif log_cb:
-            log_cb(f"Downloading {label}: {entry.filename}\n")
-
-        req = urllib.request.Request(entry.url, headers=headers)
-        last_progress_ts = 0.0
-        try:
-            with _open_https_url(req, timeout=self.timeout) as resp:
-                status = getattr(resp, "status", None) or getattr(resp, "code", 200)
-                if existing_size > 0 and status == 206:
-                    hasher, downloaded = self._hash_existing_file(part_path)
-                    open_mode = "ab"
-                    content_len = int(resp.headers.get("Content-Length") or 0)
-                    total = entry.size or (downloaded + content_len if content_len > 0 else 0)
-                else:
-                    if existing_size > 0:
-                        part_path.unlink(missing_ok=True)
-                    hasher = hashlib.sha256()
-                    downloaded = 0
-                    open_mode = "wb"
-                    total = entry.size or int(resp.headers.get("Content-Length") or 0)
-                    if total > 0:
-                        self._check_free_disk_space(part_path.parent, total, label)
-
-                with part_path.open(open_mode) as fh:
-                    while True:
-                        if cancel_event is not None and cancel_event.is_set():
-                            fh.flush()
-                            raise BaseImageCancelledError("Image download cancelled.")
-                        chunk = resp.read(_CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        fh.write(chunk)
-                        hasher.update(chunk)
-                        downloaded += len(chunk)
-                        if progress_cb and total > 0:
-                            now = time.monotonic()
-                            done = downloaded >= total
-                            if done or (now - last_progress_ts) >= _PROGRESS_MIN_INTERVAL_S:
-                                last_progress_ts = now
-                                frac = base_fraction + span_fraction * min(1.0, downloaded / total)
-                                mb_done = downloaded / (1024 * 1024)
-                                mb_total = total / (1024 * 1024)
-                                progress_cb(
-                                    ImageProgress(
-                                        phase="download",
-                                        fraction=frac,
-                                        message=f"Downloading {label} ({mb_done:.0f} / {mb_total:.0f} MiB)…",
+                    with part_path.open(open_mode) as fh:
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                fh.flush()
+                                raise BaseImageCancelledError("Image download cancelled.")
+                            chunk = resp.read(_CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            fh.write(chunk)
+                            hasher.update(chunk)
+                            downloaded += len(chunk)
+                            if progress_cb and total > 0:
+                                now = time.monotonic()
+                                done = downloaded >= total
+                                if done or (now - last_progress_ts) >= _PROGRESS_MIN_INTERVAL_S:
+                                    last_progress_ts = now
+                                    frac = base_fraction + span_fraction * min(
+                                        1.0, downloaded / total
                                     )
-                                )
-                    fh.flush()
-                    os.fsync(fh.fileno())
-        except BaseImageError:
-            raise
-        except Exception as exc:
-            raise BaseImageError(f"Failed downloading {label}: {exc}") from exc
+                                    mb_done = downloaded / (1024 * 1024)
+                                    mb_total = total / (1024 * 1024)
+                                    progress_cb(
+                                        ImageProgress(
+                                            phase="download",
+                                            fraction=frac,
+                                            message=f"Downloading {label} ({mb_done:.0f} / {mb_total:.0f} MiB)…",
+                                        )
+                                    )
+                        fh.flush()
+                        os.fsync(fh.fileno())
+            except BaseImageError:
+                raise
+            except Exception as exc:
+                raise BaseImageError(f"Failed downloading {label}: {exc}") from exc
 
-        actual = hasher.hexdigest().lower()
-        if actual != entry.sha256:
-            part_path.unlink(missing_ok=True)
-            raise BaseImageError(
-                f"SHA-256 checksum mismatch for {label}: expected {entry.sha256}, got {actual}"
-            )
-        os.replace(part_path, dest_zip)
-        if log_cb:
-            log_cb(f"Verified SHA-256 for {label} ({actual[:12]}…)\n")
+            actual = hasher.hexdigest().lower()
+            if actual != entry.sha256:
+                part_path.unlink(missing_ok=True)
+                raise BaseImageError(
+                    f"SHA-256 checksum mismatch for {label}: expected {entry.sha256}, got {actual}"
+                )
+            os.replace(part_path, dest_zip)
+            if log_cb:
+                log_cb(f"Verified SHA-256 for {label} ({actual[:12]}…)\n")
 
     @staticmethod
     def _extract_img_from_zip(

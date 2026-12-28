@@ -2,7 +2,7 @@ diff --git a/tools/actions/container_manager.py b/tools/actions/container_manage
 index 6e088bb..c276e10 100644
 --- a/tools/actions/container_manager.py
 +++ b/tools/actions/container_manager.py
-@@ -22,9 +22,88 @@ class DbusContainerManager(dbus.service.Object):
+@@ -22,9 +22,167 @@ class DbusContainerManager(dbus.service.Object):
          self.looper = looper
          dbus.service.Object.__init__(self, bus, object_path)
  
@@ -38,9 +38,26 @@ index 6e088bb..c276e10 100644
 +                "id.waydro.ContainerManager.AccessDenied",
 +                f"UID {caller_uid} is not authorized for this Android Instance",
 +            )
++        return caller_uid, owner_uid
 +
-+    def _validate_session(self, session):
++    def _validate_session(self, session, caller_uid, owner_uid):
++        import pwd
 +        import re
++        import stat
++        allowed_keys = {
++            "user_name",
++            "user_id",
++            "group_id",
++            "host_user",
++            "xdg_runtime_dir",
++            "wayland_display",
++            "pulse_runtime_path",
++            "state",
++            "lcd_density",
++            "background_start",
++            "waydroid_user_state",
++            "waydroid_data",
++        }
 +        if not hasattr(session, "items"):
 +            raise dbus.exceptions.DBusException(
 +                "id.waydro.ContainerManager.InvalidArgs",
@@ -50,7 +67,17 @@ index 6e088bb..c276e10 100644
 +        for raw_k, raw_v in session.items():
 +            k = str(raw_k)
 +            v = str(raw_v)
-+            if any(ch in k or ch in v for ch in ("\n", "\r", "\x00")):
++            if k not in allowed_keys:
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"Disallowed session field: {k!r}",
++                )
++            if any(ord(ch) < 32 or ch == "\x7f" or ch in (" ", "\t") for ch in k):
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"Session key {k!r} contains forbidden whitespace or control characters",
++                )
++            if any(ord(ch) < 32 or ch == "\x7f" for ch in v):
 +                raise dbus.exceptions.DBusException(
 +                    "id.waydro.ContainerManager.InvalidArgs",
 +                    f"Session field {k!r} contains forbidden control characters",
@@ -62,6 +89,26 @@ index 6e088bb..c276e10 100644
 +                    "id.waydro.ContainerManager.InvalidArgs",
 +                    f"Invalid numeric session field: {num_key}",
 +                )
++        target_uid = int(clean["user_id"])
++        target_gid = int(clean["group_id"])
++        if target_uid == 0 or (caller_uid != 0 and target_uid != caller_uid) or target_uid != owner_uid:
++            raise dbus.exceptions.DBusException(
++                "id.waydro.ContainerManager.InvalidArgs",
++                f"Session user_id {target_uid} is not permitted for caller UID {caller_uid}",
++            )
++        try:
++            pw = pwd.getpwuid(target_uid)
++            allowed_gids = set(os.getgrouplist(pw.pw_name, pw.pw_gid))
++        except (KeyError, OSError) as exc:
++            raise dbus.exceptions.DBusException(
++                "id.waydro.ContainerManager.InvalidArgs",
++                f"Unable to verify group membership for UID {target_uid}: {exc}",
++            ) from exc
++        if (caller_uid != 0 and target_gid == 0) or target_gid not in allowed_gids:
++            raise dbus.exceptions.DBusException(
++                "id.waydro.ContainerManager.InvalidArgs",
++                f"Session group_id {target_gid} is not a valid group for UID {target_uid}",
++            )
 +        if clean.get("lcd_density") and not clean["lcd_density"].isdigit():
 +            raise dbus.exceptions.DBusException(
 +                "id.waydro.ContainerManager.InvalidArgs",
@@ -73,25 +120,57 @@ index 6e088bb..c276e10 100644
 +                "id.waydro.ContainerManager.InvalidArgs",
 +                "Invalid wayland_display",
 +            )
++        runtime_root = f"/run/user/{target_uid}"
 +        for path_key in ("xdg_runtime_dir", "pulse_runtime_path"):
 +            pval = clean.get(path_key, "")
-+            if pval and (not pval.startswith("/") or ".." in pval.split("/")):
++            if not pval:
++                continue
++            if any(ch in pval for ch in (" ", "\t", "\n", "\r", "\x00")) or not pval.startswith("/") or ".." in pval.split("/"):
 +                raise dbus.exceptions.DBusException(
 +                    "id.waydro.ContainerManager.InvalidArgs",
 +                    f"Invalid path for {path_key}",
 +                )
++            cur = ""
++            for part in pval.split("/"):
++                if not part:
++                    continue
++                cur = f"{cur}/{part}"
++                if os.path.islink(cur):
++                    raise dbus.exceptions.DBusException(
++                        "id.waydro.ContainerManager.InvalidArgs",
++                        f"Symlink component rejected for {path_key}: {cur}",
++                    )
++            resolved = os.path.realpath(pval)
++            if resolved != runtime_root and not resolved.startswith(runtime_root + "/"):
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"{path_key} must reside within {runtime_root}",
++                )
++            try:
++                st = os.lstat(resolved)
++            except OSError as exc:
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"{path_key} does not exist: {exc}",
++                ) from exc
++            if not stat.S_ISDIR(st.st_mode) or st.st_uid != target_uid:
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"{path_key} must be a real directory owned by UID {target_uid}",
++                )
++            clean[path_key] = resolved
 +        clean["waydroid_data"] = tools.config.defaults["data"]
 +        return clean
 +
      @helpers.logging.log_exceptions
      @dbus.service.method("id.waydro.ContainerManager", in_signature='a{ss}', out_signature='', sender_keyword="sender", connection_keyword="conn")
      def Start(self, session, sender, conn):
-+        self._authorize_sender(sender, conn)
-+        session = self._validate_session(session)
++        caller_uid, owner_uid = self._authorize_sender(sender, conn)
++        session = self._validate_session(session, caller_uid, owner_uid)
          dbus_info = dbus.Interface(conn.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus/Bus", False), "org.freedesktop.DBus")
          uid = dbus_info.GetConnectionUnixUser(sender)
          if str(uid) not in ["0", session["user_id"]]:
-@@ -35,27 +114,31 @@ class DbusContainerManager(dbus.service.Object):
+@@ -35,27 +193,31 @@ class DbusContainerManager(dbus.service.Object):
          do_start(self.args, session)
  
      @helpers.logging.log_exceptions
@@ -131,7 +210,7 @@ index 6e088bb..c276e10 100644
          if not actions.initializer.is_initialized(self.args):
              raise RuntimeError("Waydroid is not initialized")
          try:
-@@ -119,7 +202,7 @@ def start(args):
+@@ -119,7 +281,7 @@ def start(args):
      _container_manager = DbusContainerManager(mainloop, dbus.SystemBus(), '/ContainerManager', args)
  
      try:
@@ -140,7 +219,7 @@ index 6e088bb..c276e10 100644
      except dbus.exceptions.NameExistsException:
          logging.error("Container service is already running")
          return
-@@ -204,7 +287,7 @@ def do_start(args, session):
+@@ -204,7 +366,7 @@ def do_start(args, session):
      # Create session-specific LXC config file
      helpers.lxc.generate_session_lxc_config(args, session)
      # Backwards compatibility

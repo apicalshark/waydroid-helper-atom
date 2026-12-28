@@ -33,6 +33,11 @@ def _fsync_dir(directory: Path) -> None:
 fsync_dir = _fsync_dir
 
 
+def sibling_lock_path(path: Path) -> Path:
+    """Return the advisory sibling lockfile path for `path`."""
+    return path.parent / f".{path.name}.lock"
+
+
 @contextlib.contextmanager
 def file_lock(lock_path: Path) -> Iterator[None]:
     """Acquire an exclusive advisory `fcntl.flock` lock on `lock_path`."""
@@ -46,6 +51,13 @@ def file_lock(lock_path: Path) -> Iterator[None]:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             except OSError:
                 pass
+
+
+@contextlib.contextmanager
+def locked_update(path: Path, *, lock_path: Path | None = None) -> Iterator[None]:
+    """Serialize a read-modify-write cycle on `path` using a sibling advisory lockfile."""
+    with file_lock(lock_path or sibling_lock_path(path)):
+        yield
 
 
 @contextlib.contextmanager

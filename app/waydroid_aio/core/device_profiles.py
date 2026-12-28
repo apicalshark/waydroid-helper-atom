@@ -9,7 +9,7 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from .atomic_fs import atomic_write_text
+from .atomic_fs import atomic_write_text, file_lock
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,37 +73,39 @@ def apply_device_profile_to_cfg(
     model_override: str = "",
 ) -> dict[str, str]:
     """Atomically apply device spoofing properties and custom brand/model overrides to `waydroid.cfg`."""
-    cfg = configparser.ConfigParser(interpolation=None)
-    cfg.optionxform = str  # type: ignore[assignment]
-    if waydroid_cfg.is_file():
-        cfg.read(waydroid_cfg, encoding="utf-8")
-    if not cfg.has_section("properties"):
-        cfg.add_section("properties")
+    lock_path = waydroid_cfg.with_name(f"{waydroid_cfg.name}.lock")
+    with file_lock(lock_path):
+        cfg = configparser.ConfigParser(interpolation=None)
+        cfg.optionxform = str  # type: ignore[assignment]
+        if waydroid_cfg.is_file():
+            cfg.read(waydroid_cfg, encoding="utf-8")
+        if not cfg.has_section("properties"):
+            cfg.add_section("properties")
 
-    applied: dict[str, str] = {}
-    for key, val in properties.items():
-        clean_key = key.strip()
-        clean_val = val.strip()
-        if not clean_key or "\n" in clean_key or "\n" in clean_val:
-            continue
-        if clean_val:
-            cfg.set("properties", clean_key, clean_val)
-            applied[clean_key] = clean_val
-        elif cfg.has_option("properties", clean_key):
-            cfg.remove_option("properties", clean_key)
+        applied: dict[str, str] = {}
+        for key, val in properties.items():
+            clean_key = key.strip()
+            clean_val = val.strip()
+            if not clean_key or "\n" in clean_key or "\n" in clean_val:
+                continue
+            if clean_val:
+                cfg.set("properties", clean_key, clean_val)
+                applied[clean_key] = clean_val
+            elif cfg.has_option("properties", clean_key):
+                cfg.remove_option("properties", clean_key)
 
-    brand = brand_override.strip()
-    model = model_override.strip()
-    if brand and "\n" not in brand:
-        cfg.set("properties", "ro.product.brand", brand)
-        cfg.set("properties", "ro.product.manufacturer", brand)
-        applied["ro.product.brand"] = brand
-        applied["ro.product.manufacturer"] = brand
-    if model and "\n" not in model:
-        cfg.set("properties", "ro.product.model", model)
-        applied["ro.product.model"] = model
+        brand = brand_override.strip()
+        model = model_override.strip()
+        if brand and "\n" not in brand:
+            cfg.set("properties", "ro.product.brand", brand)
+            cfg.set("properties", "ro.product.manufacturer", brand)
+            applied["ro.product.brand"] = brand
+            applied["ro.product.manufacturer"] = brand
+        if model and "\n" not in model:
+            cfg.set("properties", "ro.product.model", model)
+            applied["ro.product.model"] = model
 
-    buf = io.StringIO()
-    cfg.write(buf)
-    atomic_write_text(waydroid_cfg, buf.getvalue())
-    return applied
+        buf = io.StringIO()
+        cfg.write(buf)
+        atomic_write_text(waydroid_cfg, buf.getvalue())
+        return applied

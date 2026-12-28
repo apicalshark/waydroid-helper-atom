@@ -251,7 +251,8 @@ def test_instance_service_get_android_version(tmp_path):
 
 def test_bridge_run_ext_tx_uses_single_fd_and_tar_filter():
     text = BRIDGE_SCRIPT.read_text(encoding="utf-8")
-    assert 'filter="tar"' in text
+    assert "_extract_tar_member_dirfd(" in text
+    assert "tf.extractall(" not in text
     assert 'getattr(os, "O_NOFOLLOW", 0)' in text
     assert "Copy source escapes staging cache" in text
     assert "extract_overlay: archive escapes staging cache" in text
@@ -453,3 +454,174 @@ def test_downloader_propagates_cancellation_without_wrapping(tmp_path, monkeypat
                 delay=0.0,
             )
         )
+
+
+def test_slice3_bwrap_hardening_host_tar_pack_and_hooks_sha256(tmp_path, monkeypatch):
+    import hashlib
+    import tarfile
+
+    from waydroid_aio.core.extensions import manager as ext_mgr
+    from waydroid_aio.core.extensions import repository as repo_mod
+    from waydroid_aio.core.extensions.models import Release
+    from waydroid_aio.core.extensions.repository import ExtensionRepository
+
+    # 1. Verify _probe_bwrap_live includes --unshare-user and --unshare-cgroup-try
+    seen_probe_cmd: list[str] = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = ""
+        stderr = ""
+
+    def _fake_run(cmd, **_kwargs):
+        seen_probe_cmd.extend(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr(ext_mgr.subprocess, "run", _fake_run)
+    ok, _err = ext_mgr._probe_bwrap_live("/usr/bin/bwrap")
+    assert ok is True
+    assert "--unshare-user" in seen_probe_cmd
+    assert "--unshare-cgroup-try" in seen_probe_cmd
+
+    # 2. Verify _build_package_fakeroot uses --tmpfs /etc + synthetic passwd/group,
+    #    and packs pkgdir in host Python even if EXTENSION shadows `tar`.
+    mgr, _inst_dir = _make_ext_manager(tmp_path)
+    fake_bwrap = tmp_path / "fake-bwrap"
+    captured_argv_file = tmp_path / "bwrap-argv.txt"
+    fake_bwrap.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, subprocess, sys\n"
+        f"open({str(captured_argv_file)!r}, 'w').write('\\n'.join(sys.argv[1:]))\n"
+        "idx = sys.argv.index('--')\n"
+        "inner = sys.argv[idx + 1:]\n"
+        "# Skip fakeroot wrapper in unit test\n"
+        "if inner and 'fakeroot' in os.path.basename(inner[0]):\n"
+        "    inner = inner[1:]\n"
+        "raise SystemExit(subprocess.call(inner))\n",
+        encoding="utf-8",
+    )
+    fake_bwrap.chmod(0o755)
+    monkeypatch.setattr(ext_mgr, "probe_bwrap_binary", lambda *_a, **_k: (str(fake_bwrap), ""))
+
+    startdir = tmp_path / "build-ok"
+    startdir.mkdir()
+    (startdir / "EXTENSION").write_text(
+        "tar() { echo 'shadowed tar should never be called' >&2; return 99; }\n"
+        "package() {\n"
+        '  mkdir -p "$pkgdir/system/lib64"\n'
+        '  printf "hello" > "$pkgdir/system/lib64/libdemo.so"\n'
+        '  chmod 0755 "$pkgdir/system/lib64/libdemo.so"\n'
+        '  ln -s libdemo.so "$pkgdir/system/lib64/libdemo.so.1"\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    archive_path, installed_files = asyncio.run(
+        mgr._build_package_fakeroot("demo", startdir, "demo", "1.0")
+    )
+    bwrap_args = captured_argv_file.read_text(encoding="utf-8").splitlines()
+    assert "--unshare-user" in bwrap_args
+    assert "--unshare-cgroup-try" in bwrap_args
+    assert "--tmpfs" in bwrap_args and "/etc" in bwrap_args
+    assert "/etc/passwd" in bwrap_args and "/etc/group" in bwrap_args
+    # Ensure full host /etc is NOT ro-bound
+    for i in range(len(bwrap_args) - 2):
+        assert not (bwrap_args[i] == "--ro-bind" and bwrap_args[i + 1] == "/etc")
+
+    assert archive_path.is_file()
+    assert installed_files == ["system/lib64/libdemo.so", "system/lib64/libdemo.so.1"]
+    with tarfile.open(archive_path, "r:") as tf:
+        members = {m.name: m for m in tf.getmembers()}
+        assert members["system/lib64/libdemo.so"].uid == 0
+        assert members["system/lib64/libdemo.so"].gid == 0
+        assert members["system/lib64/libdemo.so"].uname == "root"
+        assert members["system/lib64/libdemo.so"].gname == "root"
+        assert (members["system/lib64/libdemo.so"].mode & 0o777) == 0o755
+        assert members["system/lib64/libdemo.so.1"].issym()
+
+    # 3. Host tar packer rejects FIFOs, hardlinks, and escaping symlinks
+    for case_name, pkg_body in (
+        ("fifo", 'mkfifo "$pkgdir/evil.fifo"'),
+        ("hardlink", 'echo x > "$pkgdir/a"; ln "$pkgdir/a" "$pkgdir/b"'),
+        ("escape-sym", 'ln -s ../../etc/passwd "$pkgdir/escape"'),
+    ):
+        bad_dir = tmp_path / f"build-{case_name}"
+        bad_dir.mkdir()
+        (bad_dir / "EXTENSION").write_text(f"package() {{\n  {pkg_body}\n}}\n", encoding="utf-8")
+        with pytest.raises(ValueError):
+            asyncio.run(mgr._build_package_fakeroot("demo", bad_dir, "demo", "1.0"))
+
+    # 4. fetch_release_hooks verifies SHA-256 before YAML parsing
+    hooks_yaml = b"props:\n  ro.demo.flag: '1'\n"
+    good_sha = hashlib.sha256(hooks_yaml).hexdigest()
+    bad_sha = "f" * 64
+    parse_calls = 0
+
+    def _fake_parse_yaml(_contents: str) -> dict[str, object]:
+        nonlocal parse_calls
+        parse_calls += 1
+        return {"props": {"ro.demo.flag": "1"}}
+
+    monkeypatch.setattr(repo_mod, "httpx", None)
+    monkeypatch.setattr(repo_mod, "_urllib_get_bytes", lambda _url, _t: (200, hooks_yaml))
+    monkeypatch.setattr(repo_mod, "_parse_yaml", _fake_parse_yaml)
+
+    remote_repo = ExtensionRepository(
+        tmp_path / "repo-remote", remote_base="https://example.com/cat/"
+    )
+    rel_missing_hash = Release(
+        id="demo:1.0",
+        version="1.0",
+        variant="default",
+        package_name="demo",
+        path="ext/demo/1.0",
+        files=("hooks.yaml",),
+        file_hashes={},
+    )
+    with pytest.raises(ValueError, match="SHA-256"):
+        asyncio.run(remote_repo.fetch_release_hooks(rel_missing_hash))
+    assert parse_calls == 0
+
+    rel_bad_hash = Release(
+        id="demo:1.0",
+        version="1.0",
+        variant="default",
+        package_name="demo",
+        path="ext/demo/1.0",
+        files=("hooks.yaml",),
+        file_hashes={"hooks.yaml": bad_sha},
+    )
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        asyncio.run(remote_repo.fetch_release_hooks(rel_bad_hash))
+    assert parse_calls == 0
+
+    rel_good_hash = Release(
+        id="demo:1.0",
+        version="1.0",
+        variant="default",
+        package_name="demo",
+        path="ext/demo/1.0",
+        files=("hooks.yaml",),
+        file_hashes={"hooks.yaml": good_sha},
+    )
+    parsed_hooks = asyncio.run(remote_repo.fetch_release_hooks(rel_good_hash))
+    assert parsed_hooks.props == {"ro.demo.flag": "1"}
+    assert parse_calls == 1
+
+    # Local file:// catalog allows absent hooks.yaml when undeclared, and verifies when hash is provided
+    local_cat = tmp_path / "local-cat"
+    (local_cat / "ext" / "demo" / "1.0").mkdir(parents=True)
+    local_repo = ExtensionRepository(tmp_path / "repo-local", remote_base=local_cat.as_uri())
+    rel_local_absent = Release(
+        id="demo:1.0",
+        version="1.0",
+        variant="default",
+        package_name="demo",
+        path="ext/demo/1.0",
+        files=(),
+        file_hashes={},
+    )
+    assert asyncio.run(local_repo.fetch_release_hooks(rel_local_absent)).props == {}
+    (local_cat / "ext" / "demo" / "1.0" / "hooks.yaml").write_bytes(hooks_yaml)
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        asyncio.run(local_repo.fetch_release_hooks(rel_bad_hash))
+    assert asyncio.run(local_repo.fetch_release_hooks(rel_good_hash)).props == {"ro.demo.flag": "1"}
