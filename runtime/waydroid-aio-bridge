@@ -1197,7 +1197,14 @@ try:
             sfd = os.open(sub, DIR_FLAGS, dir_fd=inst_fd)
         try:
             sst = os.fstat(sfd)
-            if sst.st_uid != uid or sst.st_gid != gid:
+            if sub == "rootfs":
+                # Keep rootfs mountpoint owned by root:root (0:0) so Android's / is never non-root.
+                if os.geteuid() == 0 and (sst.st_uid != 0 or sst.st_gid != 0):
+                    try:
+                        os.fchown(sfd, 0, 0)
+                    except OSError:
+                        pass
+            elif sub != "data" and (sst.st_uid != uid or sst.st_gid != gid):
                 try:
                     os.fchown(sfd, uid, gid)
                 except OSError:
@@ -1230,7 +1237,15 @@ try:
                 cfd = os.open(child_sub, DIR_FLAGS, dir_fd=pfd)
             try:
                 cst = os.fstat(cfd)
-                if cst.st_uid != uid or cst.st_gid != gid:
+                if parent_sub in ("overlay_rw", "overlay_work"):
+                    # Linux overlayfs inherits '/' and '/vendor' inode ownership from upperdir;
+                    # keep upperdir/workdir owned by root:root (0:0) so Android's '/' and '/vendor' stay root-owned.
+                    if os.geteuid() == 0 and (cst.st_uid != 0 or cst.st_gid != 0):
+                        try:
+                            os.fchown(cfd, 0, 0)
+                        except OSError:
+                            pass
+                elif cst.st_uid != uid or cst.st_gid != gid:
                     try:
                         os.fchown(cfd, uid, gid)
                     except OSError:
@@ -1279,15 +1294,15 @@ PY
         "$inst_dir/overlay" \
         "$inst_dir/overlay/vendor" \
         "$inst_dir/overlay_rw" \
-        "$inst_dir/overlay_rw/system" \
-        "$inst_dir/overlay_rw/vendor" \
         "$inst_dir/overlay_work" \
-        "$inst_dir/overlay_work/system" \
-        "$inst_dir/overlay_work/vendor" \
-        "$inst_dir/rootfs" \
-        "$inst_dir/data" \
         "$inst_dir/host-permissions" \
         "$inst_dir/helper-config" 2>/dev/null || true
+    chown -h 0:0 \
+        "$inst_dir/overlay_rw/system" \
+        "$inst_dir/overlay_rw/vendor" \
+        "$inst_dir/overlay_work/system" \
+        "$inst_dir/overlay_work/vendor" \
+        "$inst_dir/rootfs" 2>/dev/null || true
 }
 
 ensure_binderfs_mount() {
@@ -2390,16 +2405,10 @@ try:
         ("waydroid_base.prop",),
         ("waydroid.prop",),
         ("waydroid.log",),
-        ("rootfs",),
         ("overlay",),
         ("overlay", "vendor"),
         ("overlay_rw",),
-        ("overlay_rw", "system"),
-        ("overlay_rw", "vendor"),
         ("overlay_work",),
-        ("overlay_work", "system"),
-        ("overlay_work", "vendor"),
-        ("data",),
     ):
         chown_single_rel(inst_fd, rel)
     # Only walk host-managed config subtrees; never recursively chown data/, overlay/,
@@ -2426,16 +2435,10 @@ PY
         "$inst_dir/waydroid_base.prop" \
         "$inst_dir/waydroid.prop" \
         "$inst_dir/waydroid.log" \
-        "$inst_dir/rootfs" \
         "$inst_dir/overlay" \
         "$inst_dir/overlay/vendor" \
         "$inst_dir/overlay_rw" \
-        "$inst_dir/overlay_rw/system" \
-        "$inst_dir/overlay_rw/vendor" \
-        "$inst_dir/overlay_work" \
-        "$inst_dir/overlay_work/system" \
-        "$inst_dir/overlay_work/vendor" \
-        "$inst_dir/data"; do
+        "$inst_dir/overlay_work"; do
         if [[ -e "$item" && ! -L "$item" ]]; then
             chown -h "$uid:$gid" "$item" 2>/dev/null || true
         fi

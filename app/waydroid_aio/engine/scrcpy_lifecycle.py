@@ -8,7 +8,7 @@ import os
 import re
 import secrets
 import shlex
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from waydroid_aio.core.adb_client import AdbClient
@@ -57,9 +57,14 @@ class ScrcpyAdbTransport:
         self,
         *,
         on_unauthorized: Callable[[], None] | None = None,
+        check_alive: Callable[[], Awaitable[None]] | None = None,
         timeout: float = 120,
     ) -> None:
-        await self.client.wait_for_device(timeout=timeout, on_unauthorized=on_unauthorized)
+        await self.client.wait_for_device(
+            timeout=timeout,
+            on_unauthorized=on_unauthorized,
+            check_alive=check_alive,
+        )
 
     async def read_input_windows(self) -> str:
         out = await self.client.device_command("shell", "dumpsys", "-t", "1", "input", timeout=2)

@@ -249,6 +249,49 @@ class EmbeddedSession:
                 _("Timed out waiting for Waydroid to finish booting (%s).") % detail
             ) from exc
 
+    async def check_running(self) -> None:
+        """Raise RuntimeError with container/launcher diagnostics if the embedded session died."""
+        if self.launcher is not None and self.launcher.process.returncode is not None:
+            detail = self._startup_failure_detail()
+            logger.warning(
+                "Embedded launcher exited on %s (status %s): %s",
+                self.socket,
+                self.launcher.process.returncode,
+                detail,
+            )
+            if detail:
+                raise RuntimeError(
+                    _("Waydroid exited unexpectedly (status %s): %s")
+                    % (self.launcher.process.returncode, detail)
+                )
+            raise RuntimeError(
+                _("Waydroid exited unexpectedly (status %s).") % self.launcher.process.returncode
+            )
+        try:
+            status = await self.status()
+        except TimeoutError:
+            return
+        if status.container_service_state == "STOPPED":
+            detail = self._startup_failure_detail()
+            logger.warning(
+                "Waydroid container service stopped on %s (%s)",
+                self.socket,
+                detail,
+            )
+            if detail:
+                raise RuntimeError(_("Waydroid container service stopped (%s).") % detail)
+            raise RuntimeError(_("Waydroid container service stopped."))
+        if status.state == SessionState.STOPPED or status.container_state == "STOPPED":
+            detail = self._startup_failure_detail()
+            logger.warning(
+                "Waydroid container stopped on %s (%s)",
+                self.socket,
+                detail,
+            )
+            if detail:
+                raise RuntimeError(_("Waydroid container stopped (%s).") % detail)
+            raise RuntimeError(_("Waydroid container stopped."))
+
     async def close(self):
         if self.launcher is None:
             return

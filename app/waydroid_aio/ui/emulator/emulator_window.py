@@ -669,8 +669,16 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             self.boot_state.transition(BootPhase.AWAITING_ADB_AUTH)
             self.show_notification(message, duration_ms=8000)
 
+        session = getattr(self, "session", None)
+        check_alive = getattr(session, "check_running", None)
         try:
-            await adb.wait_for_authorization(on_unauthorized=_on_unauthorized)
+            if callable(check_alive):
+                await adb.wait_for_authorization(
+                    on_unauthorized=_on_unauthorized,
+                    check_alive=check_alive,
+                )
+            else:
+                await adb.wait_for_authorization(on_unauthorized=_on_unauthorized)
         finally:
             if hasattr(self, "adb_auth_banner"):
                 self.adb_auth_banner.set_revealed(False)

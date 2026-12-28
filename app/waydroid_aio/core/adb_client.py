@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import shlex
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from .host import adb_environment, system_command
 from .log import logger
@@ -71,6 +71,7 @@ class AdbClient:
         timeout: float = 30,
         *,
         on_unauthorized: Callable[[], None] | None = None,
+        check_alive: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         """Wait for `self.serial` to become `device`, recovering offline transports safely."""
         loop = asyncio.get_running_loop()
@@ -120,6 +121,8 @@ class AdbClient:
             elif loop.time() >= deadline:
                 raise TimeoutError(f"ADB {self.serial}: {state}")
             elif state == "offline":
+                if check_alive is not None:
+                    await check_alive()
                 if offline_count >= 3 and not server_reset_done and not other_online:
                     server_reset_done = True
                     logger.warning(
@@ -142,6 +145,8 @@ class AdbClient:
                     await asyncio.sleep(0.3)
                     await self.connect()
             else:
+                if check_alive is not None:
+                    await check_alive()
                 await self.connect()
 
             await asyncio.sleep(1)

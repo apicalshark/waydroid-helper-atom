@@ -1950,9 +1950,13 @@ def test_bridge_umask_repair_stale_serve_detection_and_waydroid_log_tail(tmp_pat
         assert mode == 0o755, f"{rel} should be repaired to 0755, got {oct(mode)}"
 
     # 2b. Verify Android-owned subtrees are NOT recursively chowned on stop/init,
+    # rootfs / overlayfs upperdir/workdir stay root-owned (never chowned to host uid:gid),
     # AppRun is included in runtime-manifest.sha256, cmd_serve restores cwd to '/',
     # and firewalld configures waydroid-aio-egress for outbound internet access.
     assert 'for sub in ("host-permissions", "helper-config"):' in bridge_text
+    assert 'if parent_sub in ("overlay_rw", "overlay_work"):' in bridge_text
+    assert 'if sub == "rootfs":' in bridge_text
+    assert 'elif sub != "data" and (sst.st_uid != uid or sst.st_gid != gid):' in bridge_text
     assert 'restore_instance_ownership "$inst_dir"' not in bridge_text
     assert 'restore_instance_ownership "$legacy_dir"' not in bridge_text
     assert 'srv.bind(sock_name)\n    os.chdir("/")' in bridge_text
@@ -2032,16 +2036,51 @@ def test_bridge_umask_repair_stale_serve_detection_and_waydroid_log_tail(tmp_pat
         assert "lxc-start: waydroid-slot0: failed to mount rootfs" in tail
 
         class _FakeLauncher:
+            def __init__(self, rc=None) -> None:
+                self.process = type("_Proc", (), {"returncode": rc})()
+
             def stderr_text(self) -> str:
                 return "[23:54:57] Starting waydroid session"
 
             def stdout_text(self) -> str:
                 return ""
 
-        session.launcher = _FakeLauncher()
+        session.launcher = _FakeLauncher(rc=None)
         combined_detail = session._startup_failure_detail()
         assert "[waydroid.log]" in combined_detail
         assert "Starting waydroid session" in combined_detail
+
+        # check_running() passes when launcher & container are running, and fails fast with logs when stopped.
+        from waydroid_aio.core.instance_service import SessionInfo
+
+        async def _status_running():
+            return SessionInfo(
+                state=es_mod.SessionState.RUNNING,
+                wayland_display=session.socket,
+                ip_address="192.168.240.112",
+                container_state="RUNNING",
+                container_service_state="RUNNING",
+            )
+
+        async def _status_stopped():
+            return SessionInfo(
+                state=es_mod.SessionState.RUNNING,
+                wayland_display=session.socket,
+                ip_address="192.168.240.112",
+                container_state="STOPPED",
+                container_service_state="RUNNING",
+            )
+
+        monkeypatch.setattr(session, "status", _status_running)
+        asyncio.run(session.check_running())
+
+        monkeypatch.setattr(session, "status", _status_stopped)
+        with pytest.raises(RuntimeError, match="failed to mount rootfs"):
+            asyncio.run(session.check_running())
+
+        session.launcher = _FakeLauncher(rc=1)
+        with pytest.raises(RuntimeError, match="Starting waydroid session"):
+            asyncio.run(session.check_running())
     finally:
         session.launcher = None
         session.release_display()

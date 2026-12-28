@@ -355,15 +355,27 @@ def test_emulator_window_unblocks_overlay_during_unauthorized_adb() -> None:
         assert win.adb_auth_banner.revealed is False
 
         allow_clicked = asyncio.Event()
+        received_check_alive: list[object] = []
+
+        class _FakeSession:
+            async def check_running(self) -> None:
+                return None
+
+        win.session = _FakeSession()
 
         class _FakeAdb:
-            async def wait_for_authorization(self, *, on_unauthorized=None) -> None:
+            async def wait_for_authorization(
+                self, *, on_unauthorized=None, check_alive=None
+            ) -> None:
+                received_check_alive.append(check_alive)
                 if on_unauthorized is not None:
                     on_unauthorized()
                 await allow_clicked.wait()
 
         wait_task = asyncio.create_task(win._wait_for_adb_authorization(_FakeAdb()))
         await asyncio.sleep(0)
+
+        assert received_check_alive == [win.session.check_running]
 
         # While waiting for user to click "Allow" on Android's USB debugging prompt,
         # the blocking overlay MUST be hidden and non-targetable while the banner is shown.
