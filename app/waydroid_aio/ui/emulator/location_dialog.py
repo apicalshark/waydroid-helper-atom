@@ -8,9 +8,10 @@ import urllib.parse
 import urllib.request
 from dataclasses import replace
 from gettext import gettext as _
+from pathlib import Path
 
 import gi
-from gi.repository import Adw, GObject, Gtk, Pango
+from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
 from waydroid_aio.engine.emulator_location import Place, coordinate_pair
 from waydroid_aio.engine.emulator_preferences import add_spin
@@ -120,6 +121,24 @@ class VirtualLocationWindow(Adw.Dialog):
         )
         header.pack_end(history_button)
         self.history_popover.connect("show", self._show_history)
+
+        self.favorites_popover = Gtk.Popover()
+        favorites_button = Gtk.MenuButton(
+            icon_name="starred-symbolic",
+            tooltip_text=_("Favorite Locations"),
+            popover=self.favorites_popover,
+        )
+        header.pack_end(favorites_button)
+        self.favorites_popover.connect("show", self._show_favorites)
+
+        self.route_popover = Gtk.Popover()
+        self._build_route_popover()
+        route_button = Gtk.MenuButton(
+            icon_name="media-playlist-repeat-symbolic",
+            tooltip_text=_("GPX / KML Route Playback"),
+            popover=self.route_popover,
+        )
+        header.pack_end(route_button)
 
         self.loading = Adw.Spinner(visible=False)
         if Shumate is not None:
@@ -264,6 +283,185 @@ class VirtualLocationWindow(Adw.Dialog):
 
     def _show_history(self, _popover: Gtk.Popover) -> None:
         self._choices(self.history_popover, self.service.history, _("No recent locations"))
+
+    def _show_favorites(self, _popover: Gtk.Popover) -> None:
+        box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=6,
+            margin_top=8,
+            margin_bottom=8,
+            margin_start=8,
+            margin_end=8,
+        )
+        box.set_size_request(280, -1)
+
+        save_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        name_entry = Gtk.Entry(
+            placeholder_text=_("Favorite name…"),
+            hexpand=True,
+        )
+        if self.selection and self.selection.name:
+            name_entry.set_text(self.selection.name)
+        save_btn = Gtk.Button(label=_("Save"))
+        save_btn.add_css_class("suggested-action")
+        save_btn.set_sensitive(self.selection is not None)
+
+        def _on_save_fav(*_a) -> None:
+            if self.selection is None:
+                return
+            label = name_entry.get_text().strip() or self._coordinates(self.selection)
+            self.service.add_favorite(replace(self.selection, name=label))
+            self._toast(_("Saved favorite '{name}'").format(name=label))
+            self._show_favorites(self.favorites_popover)
+
+        save_btn.connect("clicked", _on_save_fav)
+        name_entry.connect("activate", _on_save_fav)
+        save_row.append(name_entry)
+        save_row.append(save_btn)
+        box.append(save_row)
+
+        favs = self.service.favorites
+        if not favs:
+            empty_lbl = Gtk.Label(label=_("No saved favorites yet."), margin_top=6, margin_bottom=6)
+            empty_lbl.add_css_class("dimmed")
+            box.append(empty_lbl)
+        else:
+            for fav in favs:
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+                lbl = Gtk.Label(
+                    label=fav.name or self._coordinates(fav),
+                    xalign=0,
+                    hexpand=True,
+                    max_width_chars=28,
+                    ellipsize=Pango.EllipsizeMode.END,
+                )
+                pick_btn = Gtk.Button(child=lbl, hexpand=True)
+                pick_btn.add_css_class("flat")
+                pick_btn.connect(
+                    "clicked",
+                    lambda _, p=fav: (
+                        self._select(p, center=True),
+                        self.favorites_popover.popdown(),
+                    ),
+                )
+                del_btn = Gtk.Button(
+                    icon_name="user-trash-symbolic",
+                    tooltip_text=_("Remove Favorite"),
+                )
+                del_btn.add_css_class("flat")
+                del_btn.connect(
+                    "clicked",
+                    lambda _, n=fav.name: (
+                        self.service.remove_favorite(n),
+                        self._show_favorites(self.favorites_popover),
+                    ),
+                )
+                row.append(pick_btn)
+                row.append(del_btn)
+                box.append(row)
+
+        scroll = Gtk.ScrolledWindow(
+            max_content_height=320,
+            propagate_natural_height=True,
+            propagate_natural_width=True,
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+        )
+        scroll.set_child(box)
+        self.favorites_popover.set_child(scroll)
+
+    def _build_route_popover(self) -> None:
+        group = Adw.PreferencesGroup(title=_("GPX / KML Route Playback"))
+        group.set_size_request(300, -1)
+
+        load_row = Adw.ActionRow(
+            title=_("Route File"),
+            subtitle=_("No route loaded"),
+        )
+        self._route_file_row = load_row
+        load_btn = Gtk.Button(label=_("Load…"), valign=Gtk.Align.CENTER)
+        load_btn.connect("clicked", lambda *_: self._pick_route_file())
+        load_row.add_suffix(load_btn)
+        group.add(load_row)
+
+        self._route_speed_row = add_spin(group, _("Speed (m/s)"), 5.0, 0.5, 200.0, 0.5, 1)
+        self._route_loop_row = Adw.SwitchRow(title=_("Loop Route"), active=False)
+        group.add(self._route_loop_row)
+
+        ctrl_row = Adw.ActionRow(title=_("Playback"), subtitle=_("Idle"))
+        self._route_status_row = ctrl_row
+        self._route_play_btn = Gtk.Button(label=_("Play Route"), valign=Gtk.Align.CENTER)
+        self._route_play_btn.add_css_class("suggested-action")
+        self._route_play_btn.set_sensitive(False)
+        self._route_play_btn.connect("clicked", self._on_toggle_route_playback)
+        ctrl_row.add_suffix(self._route_play_btn)
+        group.add(ctrl_row)
+
+        self.route_popover.set_child(group)
+        self.service.route_player._on_progress = self._on_route_progress
+
+    def _pick_route_file(self) -> None:
+        dialog = Gtk.FileDialog(title=_("Load GPX or KML Route"))
+        filt = Gtk.FileFilter()
+        filt.set_name(_("GPS Routes (*.gpx, *.kml)"))
+        filt.add_pattern("*.gpx")
+        filt.add_pattern("*.kml")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(filt)
+        dialog.set_filters(filters)
+        dialog.set_default_filter(filt)
+
+        def _on_picked(dlg: Gtk.FileDialog, res) -> None:
+            try:
+                gfile = dlg.open_finish(res)
+                if not gfile or not gfile.get_path():
+                    return
+                path = Path(gfile.get_path())
+            except GLib.Error:
+                return
+            try:
+                pts = self.service.route_player.load_file(path)
+            except ValueError as err:
+                self._toast(str(err))
+                return
+            self._route_file_row.set_subtitle(
+                _("{name} ({n} waypoints)").format(name=path.name, n=len(pts))
+            )
+            self._route_play_btn.set_sensitive(True)
+            self._select(
+                Place(path.stem, pts[0].latitude, pts[0].longitude, pts[0].altitude), center=True
+            )
+            self._toast(_("Loaded {n} waypoints from {name}").format(n=len(pts), name=path.name))
+
+        dialog.open(self._parent, None, _on_picked)
+
+    def _on_toggle_route_playback(self, _btn: Gtk.Button) -> None:
+        player = self.service.route_player
+        if player.is_playing:
+            player.stop()
+            self._route_play_btn.set_label(_("Play Route"))
+            self._route_status_row.set_subtitle(_("Stopped"))
+            return
+        try:
+            player.start(
+                speed_mps=self._route_speed_row.get_value(),
+                loop=self._route_loop_row.get_active(),
+            )
+            self._route_play_btn.set_label(_("Stop Route"))
+            self._route_status_row.set_subtitle(_("Playing…"))
+        except ValueError as err:
+            self._toast(str(err))
+
+    def _on_route_progress(self, current: int, total: int, playing: bool) -> None:
+        if self.closed:
+            return
+        if playing:
+            self._route_play_btn.set_label(_("Stop Route"))
+            self._route_status_row.set_subtitle(
+                _("Waypoint {cur} / {tot}").format(cur=current, tot=total)
+            )
+        else:
+            self._route_play_btn.set_label(_("Play Route"))
+            self._route_status_row.set_subtitle(_("Idle"))
 
     def _choices(self, popover: Gtk.Popover, places: list[Place], empty: str) -> None:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)

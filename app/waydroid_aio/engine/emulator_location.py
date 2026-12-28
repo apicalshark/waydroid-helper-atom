@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import math
-from dataclasses import astuple, dataclass
+from dataclasses import dataclass
 from gettext import gettext as _
-
-from gi.repository import GLib
+from pathlib import Path
 
 from waydroid_aio.core.instance_service import PropertyManager
+from waydroid_aio.core.instance_store import resolve_aio_home
+from waydroid_aio.core.location_store import (
+    InstanceLocationStore,
+    LocationFavoritesStore,
+    RoutePlaybackController,
+    StoredPlace,
+)
 from waydroid_aio.engine.emulator_display import device_command
 
 
@@ -63,31 +69,113 @@ _CHECK_HAL = (
 
 
 class VirtualLocation:
-    def __init__(self, settings, *, instance_id: str | None = None, slot: int | None = None):
+    def __init__(
+        self,
+        settings,
+        *,
+        instance_id: str | None = None,
+        slot: int | None = None,
+        instance_dir: Path | None = None,
+        aio_home: Path | None = None,
+    ):
         self.properties = PropertyManager(instance_id=instance_id, slot=slot)
         self.settings = settings
+        self.instance_id = instance_id or "default"
+        resolved_home = (aio_home or resolve_aio_home()).expanduser().resolve()
+        inst_root = (
+            Path(instance_dir)
+            if instance_dir is not None
+            else (resolved_home / "instances" / self.instance_id)
+        )
+        self._store = InstanceLocationStore(inst_root / "helper-config" / "location.json")
+        self.favorites_store = LocationFavoritesStore(resolved_home / "location-favorites.json")
+        self.route_player = RoutePlaybackController(self._apply_route_point)
         self.serial = None
         self._native = None
         self._lock = asyncio.Lock()
+        self._enabled, self._history = self._load_initial_state()
 
-    @property
-    def history(self):
-        return [
-            Place(*row) for row in self.settings.get_value("emulator-location-history").unpack()
+    def _load_initial_state(self) -> tuple[bool, list[Place]]:
+        if self._store.path.is_file():
+            enabled, stored = self._store.load()
+            places: list[Place] = []
+            for item in stored:
+                try:
+                    places.append(
+                        Place(
+                            item.name,
+                            item.latitude,
+                            item.longitude,
+                            item.altitude,
+                            item.speed,
+                            item.bearing,
+                        )
+                    )
+                except ValueError:
+                    continue
+            return enabled, places
+        return False, []
+
+    def _persist_state(self) -> None:
+        stored = [
+            StoredPlace(p.name, p.latitude, p.longitude, p.altitude, p.speed, p.bearing)
+            for p in self._history[:20]
         ]
+        self._store.save(self._enabled, stored)
 
     @property
-    def enabled(self):
-        return self.settings.get_boolean("emulator-location-enabled")
+    def history(self) -> list[Place]:
+        return list(self._history)
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @property
+    def favorites(self) -> list[Place]:
+        result: list[Place] = []
+        for item in self.favorites_store.list_favorites():
+            try:
+                result.append(
+                    Place(
+                        item.name,
+                        item.latitude,
+                        item.longitude,
+                        item.altitude,
+                        item.speed,
+                        item.bearing,
+                    )
+                )
+            except ValueError:
+                continue
+        return result
+
+    def add_favorite(self, place: Place) -> list[Place]:
+        self.favorites_store.add_favorite(
+            StoredPlace(
+                place.name,
+                place.latitude,
+                place.longitude,
+                place.altitude,
+                place.speed,
+                place.bearing,
+            )
+        )
+        return self.favorites
+
+    def remove_favorite(self, name: str) -> list[Place]:
+        self.favorites_store.remove_favorite(name)
+        return self.favorites
 
     async def attach(self, serial):
         async with self._lock:
             self.serial = serial
             self._native = None
-            if self.enabled and self.history:
-                await self._apply(self.history[0])
+            if self._enabled and self._history:
+                await self._apply(self._history[0])
 
     async def detach(self):
+        self.route_player.stop()
         async with self._lock:
             self.serial = None
             self._native = None
@@ -95,16 +183,31 @@ class VirtualLocation:
     async def set(self, place):
         async with self._lock:
             await self._apply(place)
-            history = [p for p in self.history if p.coordinates[:2] != place.coordinates[:2]]
-            rows = [astuple(p) for p in [place, *history[:19]]]
-            self.settings.set_value("emulator-location-history", GLib.Variant("a(sddddd)", rows))
-            self.settings.set_boolean("emulator-location-enabled", True)
+            history = [p for p in self._history if p.coordinates[:2] != place.coordinates[:2]]
+            self._history = [place, *history[:19]]
+            self._enabled = True
+            self._persist_state()
+
+    async def _apply_route_point(self, stored: StoredPlace) -> None:
+        place = Place(
+            stored.name,
+            stored.latitude,
+            stored.longitude,
+            stored.altitude,
+            stored.speed,
+            stored.bearing,
+        )
+        async with self._lock:
+            await self._apply(place)
+            self._enabled = True
 
     async def clear(self):
+        self.route_player.stop()
         async with self._lock:
             if await self.has_driver():
                 await self._write_property("")
-            self.settings.set_boolean("emulator-location-enabled", False)
+            self._enabled = False
+            self._persist_state()
 
     async def has_driver(self):
         if self.serial is None:

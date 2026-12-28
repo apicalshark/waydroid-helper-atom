@@ -22,6 +22,7 @@ class DropZoneOverlay(Gtk.Box):
         get_serial: Callable[[], str | None],
         notify: Callable[[str], None],
         coordinator: TransferCoordinator | None = None,
+        owns_toasts: bool | None = None,
     ) -> None:
         super().__init__(
             orientation=Gtk.Orientation.VERTICAL,
@@ -33,9 +34,11 @@ class DropZoneOverlay(Gtk.Box):
         )
         self._get_serial = get_serial
         self._notify = notify
+        self._owns_toasts = (coordinator is None) if owns_toasts is None else bool(owns_toasts)
         self.coordinator = coordinator or TransferCoordinator(get_serial)
-        self.coordinator.on("completed", self._on_transfer_completed)
-        self.coordinator.on("failed", self._on_transfer_failed)
+        if self._owns_toasts:
+            self.coordinator.on("completed", self._on_transfer_completed)
+            self.coordinator.on("failed", self._on_transfer_failed)
 
         card = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
@@ -102,13 +105,18 @@ class DropZoneOverlay(Gtk.Box):
         if not files:
             return False
 
-        packages = [p for p in files if is_supported_package(p)]
-        media_files = [p for p in files if not is_supported_package(p) and p.is_file()]
+        folders = [p for p in files if p.is_dir()]
+        packages = [p for p in files if p.is_file() and is_supported_package(p)]
+        media_files = [p for p in files if p.is_file() and not is_supported_package(p)]
+        if folders:
+            self._notify(
+                _("Folders cannot be dropped directly — open Media Manager to transfer folders.")
+            )
         if packages:
             asyncio.create_task(self.install_packages(packages))
         if media_files:
             asyncio.create_task(self.push_media_files(media_files))
-        return bool(packages or media_files)
+        return bool(packages or media_files or folders)
 
     def _on_transfer_completed(self, task: TransferTask) -> None:
         if task.kind == "install_pkg":

@@ -7,6 +7,7 @@ from enum import Enum
 from typing import Any
 
 from .instance_service import InstanceService, SessionState
+from .instance_store import InstanceConfig
 
 GOOGLE_SERVICE_PACKAGES: list[str] = [
     "com.google.android.gms",
@@ -25,13 +26,60 @@ class GsfErrorKind(str, Enum):
     UNKNOWN = "unknown"
 
 
+class GsfRecoveryAction(str, Enum):
+    """Headless contextual recovery actions rendered by `GsfDialog`."""
+
+    RETRY = "retry"
+    START_INSTANCE = "start_instance"
+    OPEN_EMULATOR = "open_emulator"
+    OPEN_EXTENSIONS = "open_extensions"
+    OPEN_DIAGNOSTICS = "open_diagnostics"
+
+
+def recovery_actions_for_error(kind: GsfErrorKind) -> tuple[GsfRecoveryAction, ...]:
+    """Return ordered contextual recovery actions for a classified GSF failure."""
+    mapping: dict[GsfErrorKind, tuple[GsfRecoveryAction, ...]] = {
+        GsfErrorKind.BRIDGE_UNAVAILABLE: (
+            GsfRecoveryAction.RETRY,
+            GsfRecoveryAction.OPEN_DIAGNOSTICS,
+        ),
+        GsfErrorKind.SESSION_START_FAILED: (
+            GsfRecoveryAction.START_INSTANCE,
+            GsfRecoveryAction.OPEN_DIAGNOSTICS,
+        ),
+        GsfErrorKind.BOOT_TIMEOUT: (
+            GsfRecoveryAction.OPEN_EMULATOR,
+            GsfRecoveryAction.RETRY,
+            GsfRecoveryAction.OPEN_DIAGNOSTICS,
+        ),
+        GsfErrorKind.NO_GAPPS: (
+            GsfRecoveryAction.OPEN_EXTENSIONS,
+            GsfRecoveryAction.RETRY,
+        ),
+        GsfErrorKind.GSF_ID_EMPTY: (
+            GsfRecoveryAction.OPEN_EMULATOR,
+            GsfRecoveryAction.RETRY,
+        ),
+        GsfErrorKind.UNKNOWN: (
+            GsfRecoveryAction.RETRY,
+            GsfRecoveryAction.OPEN_DIAGNOSTICS,
+        ),
+    }
+    return mapping.get(kind, (GsfRecoveryAction.RETRY,))
+
+
 @dataclass(slots=True)
 class GsfError(RuntimeError):
-    """Structured GSF failure with typed kind and plain-language recovery guidance."""
+    """Structured GSF failure with typed kind, plain-language guidance, and recovery actions."""
 
     kind: GsfErrorKind
     summary: str
     remediation: str = ""
+    recovery_actions: tuple[GsfRecoveryAction, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.recovery_actions:
+            self.recovery_actions = recovery_actions_for_error(self.kind)
 
     def __str__(self) -> str:
         return self.summary
@@ -61,7 +109,7 @@ def classify_gsf_error(exc: Exception) -> GsfError:
             "Google Services Framework database was not found in this Android Instance.",
             "Install a GApps-enabled Base Image or GApps extension, then launch Android once.",
         )
-    if "empty" in lower or "no gsf" in lower:
+    if "no valid gsf" in lower or "empty" in lower or "no gsf" in lower:
         return GsfError(
             GsfErrorKind.GSF_ID_EMPTY,
             "GSF Android ID has not been generated yet.",
@@ -78,25 +126,34 @@ async def prepare_gsf_instance(
     service: InstanceService,
     *,
     bridge: Any | None = None,
+    instance_cfg: InstanceConfig | None = None,
     boot_timeout: int = 60,
     on_status: Any | None = None,
 ) -> None:
-    """Ensure Host Bridge and Android Instance session are booted and ready for GSF queries."""
+    """Ensure Android Instance is running and booted before querying GSF.
+
+    Only invokes `bridge.ensure_instance(cfg)` when the instance is currently stopped.
+    """
 
     def _report(msg: str) -> None:
         if callable(on_status):
             on_status(msg)
 
-    if bridge is not None:
-        _report("Ensuring Host Bridge is ready…")
-        try:
-            await bridge.ensure_running()
-        except Exception as exc:
-            raise classify_gsf_error(exc) from exc
-
     _report("Checking Android Instance session…")
     info = await service.get_session_info()
     if info.state != SessionState.RUNNING:
+        if bridge is not None:
+            _report("Starting Android Instance container via Host Bridge…")
+            cfg = instance_cfg or InstanceConfig(
+                id=service.instance_id,
+                name=service.instance_id,
+                slot=service.slot,
+            )
+            try:
+                await bridge.ensure_instance(cfg)
+            except Exception as exc:
+                raise classify_gsf_error(exc) from exc
+
         _report("Starting Android Instance session…")
         started = await service.start_session()
         if not started:

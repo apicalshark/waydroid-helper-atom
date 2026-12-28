@@ -1,20 +1,98 @@
-"""Pure-Libadwaita Device Settings dialog for the embedded emulator."""
+"""Unified Pure-Libadwaita Instance Settings dialog for both Manager (pre-boot) and Emulator."""
 
 from __future__ import annotations
 
 import asyncio
 import os
+from collections.abc import Callable
 from gettext import gettext as _
 from pathlib import Path
 
-from gi.repository import Adw, Gtk
+from gi.repository import Adw, GLib, Gtk
 
 from waydroid_aio.core.device_profiles import (
     DeviceProfile,
     apply_device_profile_to_cfg,
     load_device_profiles,
 )
+from waydroid_aio.core.eco_mode import apply_fps_limit
+from waydroid_aio.core.log import logger
 from waydroid_aio.engine.emulator_display import DisplaySettingsPage
+from waydroid_aio.ui.manager.new_instance_dialog import DISPLAY_PRESETS
+
+_LIMIT_DEBOUNCE_MS = 300
+
+
+def _build_preboot_display_page(
+    *,
+    instance_cfg,
+    store,
+    on_instance_updated: Callable[[object], None] | None = None,
+) -> Gtk.Widget:
+    page = Adw.PreferencesPage()
+    group = Adw.PreferencesGroup(
+        title=_("Display & Resolution"),
+        description=_("Configure screen resolution and density applied when this instance starts."),
+    )
+
+    name_row = Adw.EntryRow(title=_("Display Name"))
+    name_row.set_text(instance_cfg.name)
+    group.add(name_row)
+
+    preset_labels = [_("Custom"), *(label for label, _, _, _ in DISPLAY_PRESETS)]
+    preset_row = Adw.ComboRow(
+        title=_("Display Preset"),
+        model=Gtk.StringList.new(preset_labels),
+    )
+    group.add(preset_row)
+
+    width_row = Adw.SpinRow.new_with_range(360, 3840, 10)
+    width_row.set_title(_("Width (px)"))
+    width_row.set_value(int(instance_cfg.width))
+    group.add(width_row)
+
+    height_row = Adw.SpinRow.new_with_range(360, 3840, 10)
+    height_row.set_title(_("Height (px)"))
+    height_row.set_value(int(instance_cfg.height))
+    group.add(height_row)
+
+    dpi_row = Adw.SpinRow.new_with_range(120, 640, 20)
+    dpi_row.set_title(_("Screen Density (DPI)"))
+    dpi_row.set_value(int(instance_cfg.dpi))
+    group.add(dpi_row)
+
+    def _save_display(*_args) -> None:
+        try:
+            updated = store.update_instance(
+                instance_cfg.id,
+                name=name_row.get_text().strip() or instance_cfg.name,
+                width=int(width_row.get_value()),
+                height=int(height_row.get_value()),
+                dpi=int(dpi_row.get_value()),
+            )
+            if callable(on_instance_updated):
+                on_instance_updated(updated)
+        except Exception as exc:
+            logger.warning("Could not save display settings: %s", exc)
+
+    def _on_preset_changed(row: Adw.ComboRow, _pspec) -> None:
+        idx = int(row.get_selected())
+        if idx > 0 and idx - 1 < len(DISPLAY_PRESETS):
+            _lbl, pw, ph, pdpi = DISPLAY_PRESETS[idx - 1]
+            width_row.set_value(pw)
+            height_row.set_value(ph)
+            dpi_row.set_value(pdpi)
+            _save_display()
+
+    preset_row.connect("notify::selected", _on_preset_changed)
+    name_row.connect("apply", _save_display)
+    name_row.connect("notify::text", _save_display)
+    width_row.connect("notify::value", _save_display)
+    height_row.connect("notify::value", _save_display)
+    dpi_row.connect("notify::value", _save_display)
+
+    page.add(group)
+    return page
 
 
 def performance_page(
@@ -23,17 +101,23 @@ def performance_page(
     instance_cfg=None,
     store=None,
     bridge=None,
+    is_running: bool = True,
+    get_serial: Callable[[], str | None] | None = None,
     on_clipboard_sync_changed=None,
+    on_instance_updated: Callable[[object], None] | None = None,
+    register_flush: Callable[[Callable[[], None]], None] | None = None,
 ) -> Gtk.Widget:
     banner = Adw.Banner(
         title=_(
-            "Close and reopen the Emulator Window to apply renderer or presentation mode changes."
+            "Close and reopen the Emulator Window to apply graphics backend or frame pacing changes."
         ),
         revealed=False,
     )
+    status_banner = Adw.Banner(revealed=False)
     page = Adw.PreferencesPage()
     toolbar = Adw.ToolbarView()
     toolbar.add_top_bar(banner)
+    toolbar.add_top_bar(status_banner)
     toolbar.set_content(page)
 
     active_renderer = (
@@ -52,6 +136,9 @@ def performance_page(
     )
 
     def _update_restart_banner() -> None:
+        if not is_running or settings is None:
+            banner.set_revealed(False)
+            return
         pending_renderer = (
             (settings.get_string("emulator-window-renderer") or "auto").strip().lower()
         )
@@ -60,79 +147,87 @@ def performance_page(
             pending_renderer != active_renderer or pending_present != active_present
         )
 
-    group = Adw.PreferencesGroup(
-        title=_("Graphics & Compositor"),
-        description=_(
-            "Casilda embeds Android inside GTK4 and hands DMA-BUF frames to your Wayland compositor. "
-            "Direct DMA-BUF Offload applies immediately; renderer and presentation mode take effect "
-            "the next time you open the Emulator Window."
-        ),
-    )
-    page.add(group)
+    if settings is not None:
+        group = Adw.PreferencesGroup(
+            title=_("Graphics & Smoothness"),
+            description=_(
+                "Adjust how Android frames are drawn in the Emulator Window. "
+                "Direct Video Offload applies immediately; backend and frame pacing changes "
+                "apply the next time you open the Emulator Window."
+            ),
+        )
+        page.add(group)
 
-    renderer_values = ("auto", "gl", "vulkan")
-    renderer_row = Adw.ComboRow(
-        title=_("Window Renderer (GSK)"),
-        subtitle=_("OpenGL (ngl) or Vulkan for the GTK4 host window."),
-        model=Gtk.StringList.new([_("Automatic"), "OpenGL", "Vulkan"]),
-    )
-    current_renderer = settings.get_string("emulator-window-renderer")
-    renderer_row.set_selected(
-        renderer_values.index(current_renderer) if current_renderer in renderer_values else 0
-    )
+        renderer_values = ("auto", "gl", "vulkan")
+        renderer_row = Adw.ComboRow(
+            title=_("Graphics Backend"),
+            subtitle=_("Choose OpenGL or Vulkan rendering for the Emulator Window."),
+            model=Gtk.StringList.new([_("Automatic"), "OpenGL", "Vulkan"]),
+        )
+        current_renderer = settings.get_string("emulator-window-renderer")
+        renderer_row.set_selected(
+            renderer_values.index(current_renderer) if current_renderer in renderer_values else 0
+        )
 
-    def _on_renderer_selected(combo, _pspec) -> None:
-        settings.set_string("emulator-window-renderer", renderer_values[combo.get_selected()])
-        _update_restart_banner()
+        def _on_renderer_selected(combo, _pspec) -> None:
+            settings.set_string("emulator-window-renderer", renderer_values[combo.get_selected()])
+            _update_restart_banner()
 
-    renderer_row.connect("notify::selected", _on_renderer_selected)
-    group.add(renderer_row)
+        renderer_row.connect("notify::selected", _on_renderer_selected)
+        group.add(renderer_row)
 
-    present_values = ("auto", "mailbox", "fifo", "immediate")
-    present_row = Adw.ComboRow(
-        title=_("Presentation Mode (VSync)"),
-        subtitle=_(
-            "Controls Mesa Vulkan WSI present mode (Mailbox reduces FIFO stutter on AMD/Intel)."
-        ),
-        model=Gtk.StringList.new(
-            [
-                _("Automatic"),
-                _("Mailbox (Low-Latency, Tear-Free)"),
-                _("VSync (FIFO)"),
-                _("Immediate (Uncapped / No VSync)"),
-            ]
-        ),
-    )
-    current_present = settings.get_string("emulator-present-mode")
-    present_row.set_selected(
-        present_values.index(current_present) if current_present in present_values else 0
-    )
+        present_values = ("auto", "mailbox", "fifo", "immediate")
+        present_row = Adw.ComboRow(
+            title=_("Frame Pacing (VSync)"),
+            subtitle=_(
+                "Controls frame synchronization. Low-Latency reduces stutter without screen tearing."
+            ),
+            model=Gtk.StringList.new(
+                [
+                    _("Automatic"),
+                    _("Low-Latency, Tear-Free"),
+                    _("Standard VSync"),
+                    _("Uncapped (No VSync)"),
+                ]
+            ),
+        )
+        current_present = settings.get_string("emulator-present-mode")
+        present_row.set_selected(
+            present_values.index(current_present) if current_present in present_values else 0
+        )
 
-    def _on_present_selected(combo, _pspec) -> None:
-        settings.set_string("emulator-present-mode", present_values[combo.get_selected()])
-        _update_restart_banner()
+        def _on_present_selected(combo, _pspec) -> None:
+            settings.set_string("emulator-present-mode", present_values[combo.get_selected()])
+            _update_restart_banner()
 
-    present_row.connect("notify::selected", _on_present_selected)
-    group.add(present_row)
+        present_row.connect("notify::selected", _on_present_selected)
+        group.add(present_row)
 
-    offload_row = Adw.SwitchRow(
-        title=_("Direct DMA-BUF Offload"),
-        subtitle=_(
-            "Bypass GTK4 compositing via Gtk.GraphicsOffload. Turn off if overlays cause stutter."
-        ),
-        active=settings.get_boolean("emulator-graphics-offload"),
-    )
-    offload_row.connect(
-        "notify::active",
-        lambda sw, _: settings.set_boolean("emulator-graphics-offload", sw.get_active()),
-    )
-    group.add(offload_row)
+        offload_row = Adw.SwitchRow(
+            title=_("Direct Video Offload"),
+            subtitle=_(
+                "Send Android frames directly to the display compositor for lower latency. "
+                "Turn off if overlays cause stutter."
+            ),
+            active=settings.get_boolean("emulator-graphics-offload"),
+        )
+        offload_row.connect(
+            "notify::active",
+            lambda sw, _: settings.set_boolean("emulator-graphics-offload", sw.get_active()),
+        )
+        group.add(offload_row)
 
     if instance_cfg is not None and store is not None:
         limits_group = Adw.PreferencesGroup(
-            title=_("Instance Resource Limits & Sync"),
-            description=_(
-                "Apply per-instance cgroup CPU/RAM ceilings (0 = unlimited) and clipboard sync."
+            title=_("CPU, Memory, FPS & Clipboard"),
+            description=(
+                _(
+                    "Limit how much CPU, memory, and frame rate this Android Instance can use (0 = unlimited)."
+                )
+                if is_running
+                else _(
+                    "Limits are saved now and applied automatically the next time this Android Instance starts."
+                )
             ),
         )
         max_cpus = max(1, os.cpu_count() or 8)
@@ -142,50 +237,120 @@ def performance_page(
         cpu_row.set_value(int(instance_cfg.cpu_cores or 0))
 
         ram_row = Adw.SpinRow.new_with_range(0, 65536, 512)
-        ram_row.set_title(_("RAM Limit (MB)"))
+        ram_row.set_title(_("Memory Limit (MB)"))
         ram_row.set_subtitle(_("0 = unlimited host memory"))
         ram_row.set_value(int(instance_cfg.ram_limit_mb or 0))
 
         fps_row = Adw.SpinRow.new_with_range(0, 240, 15)
         fps_row.set_title(_("FPS Cap"))
-        fps_row.set_subtitle(_("0 = uncapped"))
+        fps_row.set_subtitle(_("0 = uncapped (uses Android display refresh-rate settings)"))
         fps_row.set_value(int(instance_cfg.fps_limit or 0))
 
-        def _persist_limits(*_args) -> None:
+        state: dict[str, object] = {
+            "timer_id": 0,
+            "last_limits": (
+                int(instance_cfg.cpu_cores or 0) or None,
+                int(instance_cfg.ram_limit_mb or 0) or None,
+            ),
+            "last_fps": int(instance_cfg.fps_limit or 0) or None,
+            "limits_task": None,
+            "fps_task": None,
+            "dirty": False,
+        }
+
+        async def _apply_bridge_limits(cpu_val: int | None, ram_val: int | None) -> None:
+            try:
+                await bridge.apply_limits(
+                    instance_cfg.slot,
+                    cpu_cores=cpu_val,
+                    ram_mb=ram_val,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Could not apply CPU/RAM limits: %s", exc)
+                status_banner.set_title(
+                    _("Could not apply CPU/memory limits: {err}").format(err=exc)
+                )
+                status_banner.set_revealed(True)
+
+        async def _apply_fps(fps_val: int | None) -> None:
+            serial = get_serial() if callable(get_serial) else None
+            ok, msg = await apply_fps_limit(serial, fps_val)
+            if not ok and fps_val:
+                status_banner.set_title(msg)
+                status_banner.set_revealed(True)
+            else:
+                status_banner.set_revealed(False)
+
+        def _flush_limits() -> None:
+            timer_id = int(state["timer_id"])  # type: ignore[arg-type]
+            if timer_id:
+                GLib.source_remove(timer_id)
+                state["timer_id"] = 0
+            if not state["dirty"]:
+                return
+            state["dirty"] = False
             cpu_val = int(cpu_row.get_value()) or None
             ram_val = int(ram_row.get_value()) or None
             fps_val = int(fps_row.get_value()) or None
-            store.update_instance(
+            updated = store.update_instance(
                 instance_cfg.id,
                 cpu_cores=cpu_val,
                 ram_limit_mb=ram_val,
                 fps_limit=fps_val,
             )
-            if bridge is not None:
-                asyncio.create_task(
-                    bridge.apply_limits(
-                        instance_cfg.slot,
-                        cpu_cores=cpu_val,
-                        ram_mb=ram_val,
-                    )
-                )
+            if callable(on_instance_updated):
+                on_instance_updated(updated)
 
-        cpu_row.connect("notify::value", _persist_limits)
-        ram_row.connect("notify::value", _persist_limits)
-        fps_row.connect("notify::value", _persist_limits)
+            limits_changed = (cpu_val, ram_val) != state["last_limits"]
+            fps_changed = fps_val != state["last_fps"]
+            state["last_limits"] = (cpu_val, ram_val)
+            state["last_fps"] = fps_val
+
+            if is_running and bridge is not None and limits_changed:
+                prev_task = state["limits_task"]
+                if isinstance(prev_task, asyncio.Task) and not prev_task.done():
+                    prev_task.cancel()
+                state["limits_task"] = asyncio.create_task(_apply_bridge_limits(cpu_val, ram_val))
+
+            if is_running and fps_changed and callable(get_serial):
+                prev_fps = state["fps_task"]
+                if isinstance(prev_fps, asyncio.Task) and not prev_fps.done():
+                    prev_fps.cancel()
+                state["fps_task"] = asyncio.create_task(_apply_fps(fps_val))
+
+        def _schedule_limits(*_args) -> None:
+            state["dirty"] = True
+            timer_id = int(state["timer_id"])  # type: ignore[arg-type]
+            if timer_id:
+                GLib.source_remove(timer_id)
+            state["timer_id"] = GLib.timeout_add(
+                _LIMIT_DEBOUNCE_MS,
+                lambda: (_flush_limits(), GLib.SOURCE_REMOVE)[1],
+            )
+
+        if callable(register_flush):
+            register_flush(_flush_limits)
+
+        cpu_row.connect("notify::value", _schedule_limits)
+        ram_row.connect("notify::value", _schedule_limits)
+        fps_row.connect("notify::value", _schedule_limits)
         limits_group.add(cpu_row)
         limits_group.add(ram_row)
         limits_group.add(fps_row)
 
         clip_row = Adw.SwitchRow(
-            title=_("Bidirectional Clipboard Sync"),
-            subtitle=_("Automatically synchronize text between host and Android Instance."),
+            title=_("Clipboard Sync"),
+            subtitle=_("Automatically share copied text between Linux and this Android Instance."),
             active=bool(instance_cfg.clipboard_sync),
         )
 
         def _on_clip_toggled(sw, _pspec) -> None:
             enabled = sw.get_active()
-            store.update_instance(instance_cfg.id, clipboard_sync=enabled)
+            updated = store.update_instance(instance_cfg.id, clipboard_sync=enabled)
+            if callable(on_instance_updated):
+                on_instance_updated(updated)
             if callable(on_clipboard_sync_changed):
                 on_clipboard_sync_changed(enabled)
 
@@ -197,24 +362,38 @@ def performance_page(
     return toolbar
 
 
-def device_profile_page(*, instance_cfg=None, store=None, restart=None) -> Gtk.Widget:
+def device_profile_page(
+    *,
+    instance_cfg=None,
+    store=None,
+    restart=None,
+    is_running: bool = True,
+    on_instance_updated: Callable[[object], None] | None = None,
+) -> Gtk.Widget:
     banner = Adw.Banner(
-        title=_("Restart Android to apply the new device profile."),
-        button_label=_("Restart Now"),
+        title=(
+            _("Restart this Android Instance to apply the new device profile.")
+            if is_running
+            else _("Device profile saved — it will apply the next time this instance starts.")
+        ),
+        button_label=_("Restart Now") if (is_running and callable(restart)) else "",
         revealed=False,
     )
-    if callable(restart):
+    if is_running and callable(restart):
         banner.connect("button-clicked", lambda *_: restart())
+    error_banner = Adw.Banner(revealed=False)
     page = Adw.PreferencesPage()
     toolbar = Adw.ToolbarView()
     toolbar.add_top_bar(banner)
+    toolbar.add_top_bar(error_banner)
     toolbar.set_content(page)
 
     profiles: list[DeviceProfile] = load_device_profiles()
     group = Adw.PreferencesGroup(
         title=_("Device Profile & Identity"),
         description=_(
-            "Spoof device brand and model properties in waydroid.cfg for app compatibility."
+            "Choose a phone or tablet identity for app compatibility. Changes are saved to this "
+            "Android Instance's configuration."
         ),
     )
     names = [p.name for p in profiles] or ["Waydroid"]
@@ -237,7 +416,7 @@ def device_profile_page(*, instance_cfg=None, store=None, restart=None) -> Gtk.W
 
     apply_row = Adw.ActionRow(
         title=_("Apply Device Profile"),
-        subtitle=_("Writes properties to this Android Instance's waydroid.cfg."),
+        subtitle=_("Saves device identity properties for this Android Instance."),
     )
     apply_btn = Gtk.Button(label=_("Apply"), valign=Gtk.Align.CENTER)
     apply_btn.add_css_class("suggested-action")
@@ -249,18 +428,27 @@ def device_profile_page(*, instance_cfg=None, store=None, restart=None) -> Gtk.W
         custom_model = model_row.get_text().strip()
         if instance_cfg is not None and store is not None:
             cfg_path: Path = instance_cfg.instance_dir(store.aio_home) / "waydroid.cfg"
-            apply_device_profile_to_cfg(
-                cfg_path,
-                selected.properties,
-                brand_override=custom_brand,
-                model_override=custom_model,
-            )
-            store.update_instance(
-                instance_cfg.id,
-                device_profile=selected.name,
-                custom_brand=custom_brand,
-                custom_model=custom_model,
-            )
+            try:
+                apply_device_profile_to_cfg(
+                    cfg_path,
+                    selected.properties,
+                    brand_override=custom_brand,
+                    model_override=custom_model,
+                )
+                updated = store.update_instance(
+                    instance_cfg.id,
+                    device_profile=selected.name,
+                    custom_brand=custom_brand,
+                    custom_model=custom_model,
+                )
+                if callable(on_instance_updated):
+                    on_instance_updated(updated)
+            except (OSError, ValueError) as exc:
+                logger.warning("Failed to save device profile to %s: %s", cfg_path, exc)
+                error_banner.set_title(_("Could not save device profile: {err}").format(err=exc))
+                error_banner.set_revealed(True)
+                return
+        error_banner.set_revealed(False)
         banner.set_revealed(True)
 
     apply_btn.connect("clicked", _on_apply)
@@ -271,74 +459,193 @@ def device_profile_page(*, instance_cfg=None, store=None, restart=None) -> Gtk.W
     return toolbar
 
 
+def storage_captures_page(
+    parent: Gtk.Window,
+    *,
+    instance_cfg=None,
+    store=None,
+    on_instance_updated: Callable[[object], None] | None = None,
+) -> Gtk.Widget:
+    page = Adw.PreferencesPage()
+    group = Adw.PreferencesGroup(
+        title=_("Capture Folder & Images"),
+        description=_(
+            "Choose where screenshots and recordings are saved and optional custom images."
+        ),
+    )
+    if instance_cfg is None or store is None:
+        page.add(group)
+        return page
+
+    capture_row = Adw.EntryRow(title=_("Capture Folder (blank = default Shared/Captures)"))
+    capture_row.set_text(instance_cfg.capture_dir or "")
+    browse_cap = Gtk.Button(
+        icon_name="folder-open-symbolic",
+        tooltip_text=_("Browse Capture Folder"),
+        valign=Gtk.Align.CENTER,
+    )
+    browse_cap.add_css_class("flat")
+
+    def _save_storage(*_args) -> None:
+        try:
+            updated = store.update_instance(
+                instance_cfg.id,
+                capture_dir=capture_row.get_text().strip(),
+                images_path=img_row.get_text().strip() or None,
+            )
+            if callable(on_instance_updated):
+                on_instance_updated(updated)
+        except Exception as exc:
+            logger.warning("Could not save storage settings: %s", exc)
+
+    def _pick_folder(title: str, entry: Adw.EntryRow) -> None:
+        fdlg = Gtk.FileDialog(title=title)
+
+        def _on_picked(d: Gtk.FileDialog, res) -> None:
+            try:
+                gf = d.select_folder_finish(res)
+                if gf and gf.get_path():
+                    entry.set_text(gf.get_path())
+                    _save_storage()
+            except GLib.Error:
+                return
+
+        fdlg.select_folder(parent, None, _on_picked)
+
+    browse_cap.connect("clicked", lambda *_: _pick_folder(_("Select Capture Folder"), capture_row))
+    capture_row.add_suffix(browse_cap)
+    capture_row.connect("notify::text", _save_storage)
+    group.add(capture_row)
+
+    img_row = Adw.EntryRow(title=_("Custom Base Images Folder (blank = Base Image Pool)"))
+    img_row.set_text(instance_cfg.images_path or "")
+    browse_img = Gtk.Button(
+        icon_name="folder-open-symbolic",
+        tooltip_text=_("Browse Base Images Folder"),
+        valign=Gtk.Align.CENTER,
+    )
+    browse_img.add_css_class("flat")
+    browse_img.connect("clicked", lambda *_: _pick_folder(_("Select Base Images Folder"), img_row))
+    img_row.add_suffix(browse_img)
+    img_row.connect("notify::text", _save_storage)
+    group.add(img_row)
+
+    page.add(group)
+    return page
+
+
 class DeviceSettingsDialog(Adw.Dialog):
-    """Native Libadwaita Device Settings dialog (Performance + Display + Device Profile)."""
+    """Unified multi-page Instance Settings dialog for pre-boot Manager and live Emulator."""
 
     def __init__(
         self,
         parent: Gtk.Window,
-        preferences,
+        preferences=None,
         *,
         restart=None,
         instance_cfg=None,
         store=None,
         bridge=None,
+        is_running: bool = True,
+        get_serial: Callable[[], str | None] | None = None,
         on_display_mode_saved=None,
         on_clipboard_sync_changed=None,
+        on_instance_updated: Callable[[object], None] | None = None,
     ) -> None:
+        title = (
+            _("Instance Settings — {name}").format(name=instance_cfg.name)
+            if instance_cfg is not None
+            else _("Instance Settings")
+        )
         super().__init__(
-            title=_("Device Settings"),
+            title=title,
             content_width=780,
-            content_height=540,
+            content_height=560,
         )
         self._parent = parent
         self.preferences = preferences
         self.restart = restart
+        self._flush_callbacks: list[Callable[[], None]] = []
+        self._handler = None
         self.connect("closed", self._on_closed)
 
         self.stack = Adw.ViewStack()
-        self.display = DisplaySettingsPage(
-            preferences, self._restart, on_mode_saved=on_display_mode_saved
+        if preferences is not None and is_running:
+            self.display = DisplaySettingsPage(
+                preferences, self._restart, on_mode_saved=on_display_mode_saved
+            )
+            self._handler = preferences.connect(
+                "changed::emulator-display-mode", self.display.settings_changed
+            )
+            display_widget: Gtk.Widget = self.display
+        elif instance_cfg is not None and store is not None:
+            self.display = None
+            display_widget = _build_preboot_display_page(
+                instance_cfg=instance_cfg,
+                store=store,
+                on_instance_updated=on_instance_updated,
+            )
+        else:
+            self.display = None
+            display_widget = Adw.PreferencesPage()
+
+        perf_widget = performance_page(
+            preferences,
+            instance_cfg=instance_cfg,
+            store=store,
+            bridge=bridge,
+            is_running=is_running,
+            get_serial=get_serial,
+            on_clipboard_sync_changed=on_clipboard_sync_changed,
+            on_instance_updated=on_instance_updated,
+            register_flush=self._flush_callbacks.append,
         )
-        self._handler = preferences.connect(
-            "changed::emulator-display-mode", self.display.settings_changed
+        profile_widget = device_profile_page(
+            instance_cfg=instance_cfg,
+            store=store,
+            restart=self._restart,
+            is_running=is_running,
+            on_instance_updated=on_instance_updated,
+        )
+        storage_widget = storage_captures_page(
+            parent,
+            instance_cfg=instance_cfg,
+            store=store,
+            on_instance_updated=on_instance_updated,
         )
 
         theme = Gtk.IconTheme.get_for_display(parent.get_display())
-        for child, name, title, symbolic, fallback in (
+        for child, name, page_title, symbolic, fallback in (
             (
-                performance_page(
-                    preferences,
-                    instance_cfg=instance_cfg,
-                    store=store,
-                    bridge=bridge,
-                    on_clipboard_sync_changed=on_clipboard_sync_changed,
-                ),
+                perf_widget,
                 "performance",
                 _("Performance"),
                 "power-profile-performance-symbolic",
                 "utilities-system-monitor-symbolic",
             ),
             (
-                self.display,
+                display_widget,
                 "display",
                 _("Display"),
                 "video-display-symbolic",
                 "video-display",
             ),
             (
-                device_profile_page(
-                    instance_cfg=instance_cfg,
-                    store=store,
-                    restart=self._restart,
-                ),
+                profile_widget,
                 "device",
                 _("Device Profile"),
                 "phone-symbolic",
                 "computer-symbolic",
             ),
+            (
+                storage_widget,
+                "storage",
+                _("Capture & Storage"),
+                "folder-symbolic",
+                "folder",
+            ),
         ):
-            page = self.stack.add_titled(child, name, title)
+            page = self.stack.add_titled(child, name, page_title)
             page.set_icon_name(symbolic if theme.has_icon(symbolic) else fallback)
 
         if hasattr(Adw, "ViewSwitcherSidebar"):
@@ -363,8 +670,8 @@ class DeviceSettingsDialog(Adw.Dialog):
         split = Adw.NavigationSplitView(
             sidebar=pane(sidebar, self.get_title()),
             content=content,
-            min_sidebar_width=160,
-            max_sidebar_width=220,
+            min_sidebar_width=170,
+            max_sidebar_width=230,
         )
 
         def update_title(stack, _pspec) -> None:
@@ -386,10 +693,19 @@ class DeviceSettingsDialog(Adw.Dialog):
         super().present(parent or self._parent)
 
     def _restart(self) -> None:
+        self._flush_all()
         if self.restart and self.restart():
             self.close()
 
+    def _flush_all(self) -> None:
+        for cb in list(self._flush_callbacks):
+            try:
+                cb()
+            except Exception:
+                logger.debug("Settings flush callback failed", exc_info=True)
+
     def _on_closed(self, *_args) -> None:
-        if self._handler:
+        self._flush_all()
+        if self._handler and self.preferences is not None:
             self.preferences.disconnect(self._handler)
             self._handler = None

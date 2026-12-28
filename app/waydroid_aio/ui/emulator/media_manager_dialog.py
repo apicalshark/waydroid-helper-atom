@@ -1,4 +1,4 @@
-"""Pure-Libadwaita ADB-backed two-way Media Manager dialog."""
+"""Pure-Libadwaita ADB-backed two-way Media & App Manager dialog."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from pathlib import Path
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
+from waydroid_aio.core.app_manager_service import AppManagerService, InstalledApp
 from waydroid_aio.core.host import aio_shared_dir
 from waydroid_aio.core.media_service import MediaService
 from waydroid_aio.core.transfer_coordinator import (
@@ -16,8 +17,10 @@ from waydroid_aio.core.transfer_coordinator import (
     TransferTask,
     build_breadcrumbs,
 )
+from waydroid_aio.core.xapk_service import SUPPORTED_EXTENSIONS
 
 ANDROID_LOCATIONS: list[tuple[str, str, str]] = [
+    ("sdcard", _("Android Storage (/sdcard)"), "/sdcard"),
     ("pictures", _("Android Pictures"), "/sdcard/Pictures"),
     ("movies", _("Android Movies"), "/sdcard/Movies"),
     ("downloads", _("Android Downloads"), "/sdcard/Download"),
@@ -25,13 +28,14 @@ ANDROID_LOCATIONS: list[tuple[str, str, str]] = [
 
 
 class MediaManagerDialog(Adw.Dialog):
-    """Two-way media browser between Linux host and Android `/sdcard/*` via `MediaService`."""
+    """Two-way `/sdcard` file manager + Installed Apps manager via `MediaService` & `AppManagerService`."""
 
     def __init__(
         self,
         parent: Gtk.Window,
         *,
         serial: str,
+        instance_id: str | None = None,
         instance_name: str | None = None,
         local_media_dir: Path | None = None,
         notify: Callable[[str], None] | None = None,
@@ -39,34 +43,77 @@ class MediaManagerDialog(Adw.Dialog):
     ) -> None:
         display_target = instance_name or serial
         super().__init__(
-            title=_("Media Manager — {target}").format(target=display_target),
-            content_width=760,
-            content_height=520,
+            title=_("Media & App Manager — {target}").format(target=display_target),
+            content_width=820,
+            content_height=560,
         )
         self._parent = parent
         self.serial = serial
+        self.instance_id = instance_id or "default"
         self.instance_name = display_target
         self.service = MediaService(serial)
+        self.app_service = AppManagerService(serial)
         self._notify = notify
+        self._owns_toasts = coordinator is None
         self.coordinator = coordinator or TransferCoordinator(lambda: self.serial)
         self.local_media_dir = local_media_dir or aio_shared_dir()
         self.local_media_dir.mkdir(parents=True, exist_ok=True)
-        self._current_key: str = "pictures"
-        self._current_root: str | None = "/sdcard/Pictures"
-        self._current_remote: str | None = "/sdcard/Pictures"
+        self._current_key: str = "sdcard"
+        self._current_root: str | None = "/sdcard"
+        self._current_remote: str | None = "/sdcard"
+        self._search_query: str = ""
+        self._selected_remote_paths: set[str] = set()
         self._refresh_gen: int = 0
+        self._apps_gen: int = 0
+        self._include_system_apps: bool = False
         self._banner_task_id: str | None = None
         self._banner_mode: str = "none"
 
         self.toast_overlay = Adw.ToastOverlay()
-        split = Adw.NavigationSplitView(min_sidebar_width=190, max_sidebar_width=260)
+        self._top_stack = Adw.ViewStack()
+
+        # Tab 1: Files
+        files_split = self._build_files_tab()
+        files_page = self._top_stack.add_titled(files_split, "files", _("Files"))
+        files_page.set_icon_name("folder-symbolic")
+
+        # Tab 2: Installed Apps
+        apps_tab = self._build_apps_tab()
+        apps_page = self._top_stack.add_titled(apps_tab, "apps", _("Installed Apps"))
+        apps_page.set_icon_name("application-x-executable-symbolic")
+
+        outer_tv = Adw.ToolbarView()
+        top_header = Adw.HeaderBar()
+        top_header.set_title_widget(Adw.ViewSwitcher(stack=self._top_stack))
+        outer_tv.add_top_bar(top_header)
+
+        # Persistent Libadwaita transfer progress / retry banner
+        self.transfer_banner = Adw.Banner()
+        self.transfer_banner.set_revealed(False)
+        self.transfer_banner.connect("button-clicked", self._on_banner_action)
+        outer_tv.add_top_bar(self.transfer_banner)
+
+        outer_tv.set_content(self._top_stack)
+        self.toast_overlay.set_child(outer_tv)
+        self.set_child(self.toast_overlay)
+
+        self._top_stack.connect("notify::visible-child-name", self._on_top_tab_changed)
+        self.coordinator.on("changed", self._sync_transfer_banner)
+        self.coordinator.on("completed", self._on_transfer_completed)
+        self.coordinator.on("failed", self._on_transfer_failed)
+        self.connect("closed", self._on_closed)
+
+        self._nav_list.select_row(self._nav_list.get_row_at_index(1))
+        self._sync_transfer_banner()
+
+    def _build_files_tab(self) -> Gtk.Widget:
+        split = Adw.NavigationSplitView(min_sidebar_width=190, max_sidebar_width=250)
 
         # Sidebar page
         sidebar_tv = Adw.ToolbarView()
-        sidebar_tv.add_top_bar(Adw.HeaderBar(show_end_title_buttons=False))
-
         nav_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.SINGLE)
         nav_list.add_css_class("navigation-sidebar")
+        self._nav_list = nav_list
         self._nav_entries: list[tuple[str, str | None]] = [
             ("local", None),
             *[(k, remote) for k, _title, remote in ANDROID_LOCATIONS],
@@ -97,37 +144,53 @@ class MediaManagerDialog(Adw.Dialog):
         # Content page
         tv = Adw.ToolbarView()
 
-        header = Adw.HeaderBar()
-        import_btn = Gtk.Button(label=_("Import to Android"))
+        action_row = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=6,
+            margin_top=8,
+            margin_bottom=4,
+            margin_start=12,
+            margin_end=12,
+        )
+        import_btn = Gtk.Button(label=_("Import Files…"))
         import_btn.add_css_class("suggested-action")
-        import_btn.connect("clicked", lambda *_: self._pick_import_file())
-        header.pack_start(import_btn)
+        import_btn.connect("clicked", lambda *_: self._pick_import_files())
+        action_row.append(import_btn)
+
+        mkdir_btn = Gtk.Button(
+            icon_name="folder-new-symbolic",
+            tooltip_text=_("New Folder"),
+        )
+        mkdir_btn.connect("clicked", lambda *_: self._prompt_mkdir())
+        action_row.append(mkdir_btn)
+
+        self._search_entry = Gtk.SearchEntry(
+            placeholder_text=_("Search /sdcard…"),
+            hexpand=True,
+        )
+        self._search_entry.connect("activate", self._on_search_submitted)
+        self._search_entry.connect("search-changed", self._on_search_cleared)
+        action_row.append(self._search_entry)
 
         open_host_btn = Gtk.Button(
             icon_name="folder-open-symbolic",
             tooltip_text=_("Open Host Shared Folder"),
         )
         open_host_btn.connect("clicked", lambda *_: self._open_host_shared_folder())
-        header.pack_end(open_host_btn)
+        action_row.append(open_host_btn)
 
         refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh"))
         refresh_btn.connect("clicked", lambda *_: asyncio.create_task(self.refresh()))
-        header.pack_end(refresh_btn)
-        tv.add_top_bar(header)
-
-        # Persistent Libadwaita transfer progress / retry banner
-        self.transfer_banner = Adw.Banner()
-        self.transfer_banner.set_revealed(False)
-        self.transfer_banner.connect("button-clicked", self._on_banner_action)
-        tv.add_top_bar(self.transfer_banner)
+        action_row.append(refresh_btn)
 
         content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0, hexpand=True)
+        content_box.append(action_row)
 
         # Breadcrumb bar for Android subfolder navigation
         self.breadcrumb_box = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=4,
-            margin_top=6,
+            margin_top=4,
             margin_bottom=2,
             margin_start=12,
             margin_end=12,
@@ -161,18 +224,83 @@ class MediaManagerDialog(Adw.Dialog):
 
         content_box.append(self._content_stack)
         tv.set_content(content_box)
+
+        # Multi-select batch action bar
+        self._batch_bar = Gtk.ActionBar(revealed=False)
+        self._batch_label = Gtk.Label(xalign=0)
+        self._batch_bar.pack_start(self._batch_label)
+        batch_export = Gtk.Button(label=_("Export Selected"))
+        batch_export.add_css_class("suggested-action")
+        batch_export.connect("clicked", lambda *_: self._pick_batch_export_folder())
+        batch_delete = Gtk.Button(label=_("Delete Selected"))
+        batch_delete.add_css_class("destructive-action")
+        batch_delete.connect("clicked", lambda *_: self._confirm_batch_delete())
+        self._batch_bar.pack_end(batch_delete)
+        self._batch_bar.pack_end(batch_export)
+        tv.add_bottom_bar(self._batch_bar)
+
         split.set_content(Adw.NavigationPage.new(tv, self.instance_name))
+        return split
 
-        self.toast_overlay.set_child(split)
-        self.set_child(self.toast_overlay)
+    def _build_apps_tab(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0, hexpand=True, vexpand=True)
 
-        self.coordinator.on("changed", self._sync_transfer_banner)
-        self.coordinator.on("completed", self._on_transfer_completed)
-        self.coordinator.on("failed", self._on_transfer_failed)
-        self.connect("closed", self._on_closed)
+        bar = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            margin_top=10,
+            margin_bottom=6,
+            margin_start=12,
+            margin_end=12,
+        )
+        install_btn = Gtk.Button(label=_("Install App Packages…"))
+        install_btn.add_css_class("suggested-action")
+        install_btn.connect("clicked", lambda *_: self._pick_install_packages())
+        bar.append(install_btn)
 
-        nav_list.select_row(nav_list.get_row_at_index(1))
-        self._sync_transfer_banner()
+        sys_check = Gtk.CheckButton(label=_("Show System Apps"))
+        sys_check.connect("toggled", self._on_system_apps_toggled)
+        bar.append(sys_check)
+
+        spacer = Gtk.Box(hexpand=True)
+        bar.append(spacer)
+
+        refresh_apps = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh Apps"))
+        refresh_apps.connect("clicked", lambda *_: asyncio.create_task(self.refresh_apps()))
+        bar.append(refresh_apps)
+        box.append(bar)
+
+        self._apps_stack = Gtk.Stack(hexpand=True, vexpand=True)
+        loading = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            halign=Gtk.Align.CENTER,
+            valign=Gtk.Align.CENTER,
+        )
+        loading.append(Adw.Spinner())
+        loading.append(Gtk.Label(label=_("Loading installed apps…")))
+        self._apps_stack.add_named(loading, "loading")
+
+        scroll = Gtk.ScrolledWindow(hexpand=True, vexpand=True)
+        self.apps_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.apps_list.add_css_class("boxed-list")
+        self.apps_list.set_margin_top(12)
+        self.apps_list.set_margin_bottom(12)
+        self.apps_list.set_margin_start(12)
+        self.apps_list.set_margin_end(12)
+        scroll.set_child(self.apps_list)
+        self._apps_stack.add_named(scroll, "list")
+
+        box.append(self._apps_stack)
+        return box
+
+    def _on_top_tab_changed(self, stack: Adw.ViewStack, _pspec) -> None:
+        if stack.get_visible_child_name() == "apps":
+            asyncio.create_task(self.refresh_apps())
+
+    def _on_system_apps_toggled(self, check: Gtk.CheckButton) -> None:
+        self._include_system_apps = check.get_active()
+        asyncio.create_task(self.refresh_apps())
 
     def _on_closed(self, *_args) -> None:
         self.coordinator.off("changed", self._sync_transfer_banner)
@@ -215,22 +343,33 @@ class MediaManagerDialog(Adw.Dialog):
 
     def _on_transfer_completed(self, task: TransferTask) -> None:
         if task.kind == "push":
-            self._toast(
-                _("Imported {src} to {dst}").format(
-                    src=Path(task.source).name, dst=task.destination
+            if self._owns_toasts:
+                self._toast(
+                    _("Imported {src} to {dst}").format(
+                        src=Path(task.source).name, dst=task.destination
+                    )
                 )
-            )
             asyncio.create_task(self.refresh())
         elif task.kind == "pull":
-            self._toast(_("Exported to {path}").format(path=task.destination))
+            if self._owns_toasts:
+                self._toast(_("Exported to {path}").format(path=task.destination))
+        elif task.kind == "install_pkg":
+            if self._top_stack.get_visible_child_name() == "apps":
+                asyncio.create_task(self.refresh_apps())
 
     def _on_transfer_failed(self, task: TransferTask) -> None:
-        self._toast(_("{label} failed: {err}").format(label=task.label, err=task.error))
+        if self._owns_toasts:
+            self._toast(_("{label} failed: {err}").format(label=task.label, err=task.error))
+
+    def _update_batch_bar(self) -> None:
+        count = len(self._selected_remote_paths)
+        self._batch_label.set_label(_("{n} selected").format(n=count))
+        self._batch_bar.set_revealed(count > 0)
 
     def _rebuild_breadcrumbs(self) -> None:
         while child := self.breadcrumb_box.get_first_child():
             self.breadcrumb_box.remove(child)
-        if not self._current_root or not self._current_remote:
+        if not self._current_root or not self._current_remote or self._search_query:
             self.breadcrumb_box.set_visible(False)
             return
         crumbs = build_breadcrumbs(self._current_root, self._current_remote)
@@ -249,8 +388,21 @@ class MediaManagerDialog(Adw.Dialog):
             self.breadcrumb_box.append(btn)
 
     def _navigate_remote(self, remote_path: str) -> None:
+        self._search_query = ""
+        self._search_entry.set_text("")
         self._current_remote = remote_path
+        self._selected_remote_paths.clear()
+        self._update_batch_bar()
         asyncio.create_task(self.refresh())
+
+    def _on_search_submitted(self, entry: Gtk.SearchEntry) -> None:
+        self._search_query = entry.get_text().strip()
+        asyncio.create_task(self.refresh())
+
+    def _on_search_cleared(self, entry: Gtk.SearchEntry) -> None:
+        if not entry.get_text().strip() and self._search_query:
+            self._search_query = ""
+            asyncio.create_task(self.refresh())
 
     def _toast(self, msg: str) -> None:
         self.toast_overlay.add_toast(Adw.Toast.new(msg))
@@ -268,6 +420,9 @@ class MediaManagerDialog(Adw.Dialog):
         if 0 <= idx < len(self._nav_entries):
             self._current_key, self._current_root = self._nav_entries[idx]
             self._current_remote = self._current_root
+            self._search_query = ""
+            self._selected_remote_paths.clear()
+            self._update_batch_bar()
             asyncio.create_task(self.refresh())
 
     async def refresh(self) -> None:
@@ -323,7 +478,10 @@ class MediaManagerDialog(Adw.Dialog):
 
         remote_dir = self._current_remote
         try:
-            all_entries = await self.service.list_dir(remote_dir)
+            if self._search_query:
+                all_entries = await self.service.search(self._search_query, root=remote_dir)
+            else:
+                all_entries = await self.service.list_dir(remote_dir)
         except Exception as exc:
             if gen != self._refresh_gen:
                 return
@@ -336,19 +494,38 @@ class MediaManagerDialog(Adw.Dialog):
             return
         self._clear_list()
         if not all_entries:
-            self._add_placeholder(_("Folder is empty: {dir}").format(dir=remote_dir))
+            msg = (
+                _("No matches for '{q}' in {dir}").format(q=self._search_query, dir=remote_dir)
+                if self._search_query
+                else _("Folder is empty: {dir}").format(dir=remote_dir)
+            )
+            self._add_placeholder(msg)
             self._content_stack.set_visible_child_name("list")
             return
 
-        # Directories first, then files alphabetically
         sorted_entries = sorted(all_entries, key=lambda e: (not e.is_dir, e.name.lower()))
         for entry in sorted_entries:
+            check = Gtk.CheckButton(
+                active=entry.path in self._selected_remote_paths,
+                valign=Gtk.Align.CENTER,
+            )
+
+            def _on_select(btn: Gtk.CheckButton, p: str = entry.path) -> None:
+                if btn.get_active():
+                    self._selected_remote_paths.add(p)
+                else:
+                    self._selected_remote_paths.discard(p)
+                self._update_batch_bar()
+
+            check.connect("toggled", _on_select)
+
             if entry.is_dir:
                 row = Adw.ActionRow(
                     title=GLib.markup_escape_text(entry.name),
                     subtitle=GLib.markup_escape_text(entry.path),
                     activatable=True,
                 )
+                row.add_prefix(check)
                 row.add_prefix(Gtk.Image(icon_name="folder-symbolic"))
                 open_btn = Gtk.Button(
                     icon_name="go-next-symbolic",
@@ -359,44 +536,340 @@ class MediaManagerDialog(Adw.Dialog):
                 open_btn.connect("clicked", lambda _b, p=entry.path: self._navigate_remote(p))
                 row.connect("activated", lambda _r, p=entry.path: self._navigate_remote(p))
                 row.add_suffix(open_btn)
-                self.file_list.append(row)
             else:
                 size_kb = entry.size // 1024
                 row = Adw.ActionRow(
                     title=GLib.markup_escape_text(entry.name),
                     subtitle=GLib.markup_escape_text(f"{entry.path} · {size_kb} KB"),
                 )
-                pull_btn = Gtk.Button(label=_("Export to Linux"), valign=Gtk.Align.CENTER)
+                row.add_prefix(check)
+                pull_btn = Gtk.Button(label=_("Export"), valign=Gtk.Align.CENTER)
                 pull_btn.connect(
                     "clicked",
                     lambda _b, rf=entry.path: self._pick_export_folder(rf),
                 )
                 row.add_suffix(pull_btn)
-                self.file_list.append(row)
+
+            ren_btn = Gtk.Button(
+                icon_name="document-edit-symbolic",
+                tooltip_text=_("Rename"),
+                valign=Gtk.Align.CENTER,
+            )
+            ren_btn.add_css_class("flat")
+            ren_btn.connect(
+                "clicked", lambda _b, p=entry.path, n=entry.name: self._prompt_rename(p, n)
+            )
+            row.add_suffix(ren_btn)
+
+            del_btn = Gtk.Button(
+                icon_name="user-trash-symbolic",
+                tooltip_text=_("Delete"),
+                valign=Gtk.Align.CENTER,
+            )
+            del_btn.add_css_class("flat")
+            del_btn.connect(
+                "clicked", lambda _b, p=entry.path, n=entry.name: self._confirm_delete(p, n)
+            )
+            row.add_suffix(del_btn)
+
+            self.file_list.append(row)
         self._content_stack.set_visible_child_name("list")
+
+    async def refresh_apps(self) -> None:
+        self._apps_gen += 1
+        gen = self._apps_gen
+        self._apps_stack.set_visible_child_name("loading")
+        try:
+            apps: list[InstalledApp] = await self.app_service.list_apps(
+                include_system=self._include_system_apps
+            )
+        except Exception as exc:
+            if gen != self._apps_gen:
+                return
+            self._clear_apps_list()
+            row = Adw.ActionRow(
+                title=GLib.markup_escape_text(_("Could not load apps: {err}").format(err=exc))
+            )
+            row.set_sensitive(False)
+            self.apps_list.append(row)
+            self._apps_stack.set_visible_child_name("list")
+            return
+
+        if gen != self._apps_gen:
+            return
+        self._clear_apps_list()
+        if not apps:
+            row = Adw.ActionRow(title=_("No installed apps found."))
+            row.set_sensitive(False)
+            self.apps_list.append(row)
+            self._apps_stack.set_visible_child_name("list")
+            return
+
+        for app in apps:
+            row = Adw.ActionRow(
+                title=GLib.markup_escape_text(app.display_name),
+                subtitle=GLib.markup_escape_text(app.package),
+            )
+            shortcut_btn = Gtk.Button(
+                icon_name="emblem-symbolic-link-symbolic",
+                tooltip_text=_("Export Desktop Shortcut"),
+                valign=Gtk.Align.CENTER,
+            )
+            shortcut_btn.add_css_class("flat")
+            shortcut_btn.connect("clicked", lambda _b, a=app: self._export_shortcut(a))
+            row.add_suffix(shortcut_btn)
+
+            clear_btn = Gtk.Button(
+                label=_("Clear Data"),
+                valign=Gtk.Align.CENTER,
+            )
+            clear_btn.connect("clicked", lambda _b, a=app: self._confirm_clear_app_data(a))
+            row.add_suffix(clear_btn)
+
+            if not app.is_system:
+                uninst_btn = Gtk.Button(
+                    icon_name="user-trash-symbolic",
+                    tooltip_text=_("Uninstall"),
+                    valign=Gtk.Align.CENTER,
+                )
+                uninst_btn.add_css_class("flat")
+                uninst_btn.connect("clicked", lambda _b, a=app: self._confirm_uninstall_app(a))
+                row.add_suffix(uninst_btn)
+
+            self.apps_list.append(row)
+        self._apps_stack.set_visible_child_name("list")
 
     def _clear_list(self) -> None:
         while child := self.file_list.get_first_child():
             self.file_list.remove(child)
+
+    def _clear_apps_list(self) -> None:
+        while child := self.apps_list.get_first_child():
+            self.apps_list.remove(child)
 
     def _add_placeholder(self, text: str) -> None:
         row = Adw.ActionRow(title=GLib.markup_escape_text(text))
         row.set_sensitive(False)
         self.file_list.append(row)
 
-    def _pick_import_file(self) -> None:
-        dialog = Gtk.FileDialog(title=_("Import File to Android"))
+    def _prompt_mkdir(self) -> None:
+        if not self._current_remote:
+            self._toast(_("Select an Android folder first."))
+            return
+        parent_dir = self._current_remote
+        dialog = Adw.AlertDialog(
+            heading=_("New Folder"),
+            body=_("Create a new folder inside {dir}").format(dir=parent_dir),
+        )
+        entry = Gtk.Entry(placeholder_text=_("Folder name"))
+        dialog.set_extra_child(entry)
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("create", _("Create"))
+        dialog.set_response_appearance("create", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("create")
+        dialog.set_close_response("cancel")
+
+        def _respond(_d, resp: str) -> None:
+            if resp == "create":
+                name = entry.get_text().strip()
+                if name:
+                    asyncio.create_task(self._do_mkdir(parent_dir, name))
+
+        dialog.connect("response", _respond)
+        dialog.present(self._parent)
+
+    async def _do_mkdir(self, parent_dir: str, name: str) -> None:
+        try:
+            await self.service.mkdir(parent_dir, name)
+            self._toast(_("Created folder '{name}'").format(name=name))
+            await self.refresh()
+        except Exception as exc:
+            self._toast(_("Could not create folder: {err}").format(err=exc))
+
+    def _prompt_rename(self, remote_path: str, current_name: str) -> None:
+        dialog = Adw.AlertDialog(
+            heading=_("Rename '{name}'").format(name=current_name),
+            body=_("Enter a new name:"),
+        )
+        entry = Gtk.Entry(text=current_name)
+        dialog.set_extra_child(entry)
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("rename", _("Rename"))
+        dialog.set_response_appearance("rename", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("rename")
+        dialog.set_close_response("cancel")
+
+        def _respond(_d, resp: str) -> None:
+            if resp == "rename":
+                new_name = entry.get_text().strip()
+                if new_name and new_name != current_name:
+                    asyncio.create_task(self._do_rename(remote_path, new_name))
+
+        dialog.connect("response", _respond)
+        dialog.present(self._parent)
+
+    async def _do_rename(self, remote_path: str, new_name: str) -> None:
+        try:
+            await self.service.rename(remote_path, new_name)
+            self._toast(_("Renamed to '{name}'").format(name=new_name))
+            await self.refresh()
+        except Exception as exc:
+            self._toast(_("Rename failed: {err}").format(err=exc))
+
+    def _confirm_delete(self, remote_path: str, name: str) -> None:
+        dialog = Adw.AlertDialog(
+            heading=_("Delete '{name}'?").format(name=name),
+            body=_("This permanently deletes {path} inside the Android Instance.").format(
+                path=remote_path
+            ),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("delete", _("Delete"))
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect(
+            "response",
+            lambda _d, r: (
+                asyncio.create_task(self._do_delete([remote_path])) if r == "delete" else None
+            ),
+        )
+        dialog.present(self._parent)
+
+    def _confirm_batch_delete(self) -> None:
+        targets = sorted(self._selected_remote_paths)
+        if not targets:
+            return
+        dialog = Adw.AlertDialog(
+            heading=_("Delete {n} Selected Items?").format(n=len(targets)),
+            body=_("This permanently deletes the selected items inside the Android Instance."),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("delete", _("Delete All"))
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect(
+            "response",
+            lambda _d, r: asyncio.create_task(self._do_delete(targets)) if r == "delete" else None,
+        )
+        dialog.present(self._parent)
+
+    async def _do_delete(self, paths: list[str]) -> None:
+        errors: list[str] = []
+        for path in paths:
+            try:
+                await self.service.delete(path)
+                self._selected_remote_paths.discard(path)
+            except Exception as exc:
+                errors.append(f"{Path(path).name}: {exc}")
+        self._update_batch_bar()
+        if errors:
+            self._toast(_("Some deletions failed: {err}").format(err="; ".join(errors[:2])))
+        else:
+            self._toast(_("Deleted {n} item(s)").format(n=len(paths)))
+        await self.refresh()
+
+    def _export_shortcut(self, app: InstalledApp) -> None:
+        try:
+            out = self.app_service.export_desktop_shortcut(
+                app.package,
+                instance_id=self.instance_id,
+                instance_name=self.instance_name,
+                app_label=app.display_name,
+            )
+            self._toast(_("Saved desktop shortcut: {name}").format(name=out.name))
+        except Exception as exc:
+            self._toast(_("Could not export shortcut: {err}").format(err=exc))
+
+    def _confirm_clear_app_data(self, app: InstalledApp) -> None:
+        dialog = Adw.AlertDialog(
+            heading=_("Clear Data for {name}?").format(name=app.display_name),
+            body=_("This resets {pkg} and removes its local cache and login state.").format(
+                pkg=app.package
+            ),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("clear", _("Clear Data"))
+        dialog.set_response_appearance("clear", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        async def _run() -> None:
+            try:
+                await self.app_service.clear_data(app.package)
+                self._toast(_("Cleared data for {name}").format(name=app.display_name))
+            except Exception as exc:
+                self._toast(_("Clear data failed: {err}").format(err=exc))
+
+        dialog.connect(
+            "response", lambda _d, r: asyncio.create_task(_run()) if r == "clear" else None
+        )
+        dialog.present(self._parent)
+
+    def _confirm_uninstall_app(self, app: InstalledApp) -> None:
+        dialog = Adw.AlertDialog(
+            heading=_("Uninstall {name}?").format(name=app.display_name),
+            body=_("Uninstall {pkg} from this Android Instance?").format(pkg=app.package),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("uninstall", _("Uninstall"))
+        dialog.set_response_appearance("uninstall", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+
+        async def _run() -> None:
+            try:
+                await self.app_service.uninstall(app.package)
+                self._toast(_("Uninstalled {name}").format(name=app.display_name))
+                await self.refresh_apps()
+            except Exception as exc:
+                self._toast(_("Uninstall failed: {err}").format(err=exc))
+
+        dialog.connect(
+            "response", lambda _d, r: asyncio.create_task(_run()) if r == "uninstall" else None
+        )
+        dialog.present(self._parent)
+
+    def _pick_import_files(self) -> None:
+        dialog = Gtk.FileDialog(title=_("Import Files to Android"))
         target_dir = self._current_remote or "/sdcard/Download"
 
         def on_open(dlg: Gtk.FileDialog, result) -> None:
             try:
-                gfile = dlg.open_finish(result)
-                if gfile and gfile.get_path():
-                    asyncio.create_task(self.import_file(Path(gfile.get_path()), target_dir))
+                files = dlg.open_multiple_finish(result)
+                for idx in range(files.get_n_items()):
+                    gf = files.get_item(idx)
+                    if gf and gf.get_path():
+                        asyncio.create_task(self.import_file(Path(gf.get_path()), target_dir))
             except GLib.Error:
                 pass
 
-        dialog.open(self._parent, None, on_open)
+        dialog.open_multiple(self._parent, None, on_open)
+
+    def _pick_install_packages(self) -> None:
+        dialog = Gtk.FileDialog(title=_("Install App Packages"))
+        filt = Gtk.FileFilter()
+        patterns = [f"*{ext}" for ext in SUPPORTED_EXTENSIONS]
+        filt.set_name(_("Android Packages ({pats})").format(pats=", ".join(patterns)))
+        for pat in patterns:
+            filt.add_pattern(pat)
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(filt)
+        dialog.set_filters(filters)
+        dialog.set_default_filter(filt)
+
+        def on_open(dlg: Gtk.FileDialog, result) -> None:
+            try:
+                files = dlg.open_multiple_finish(result)
+                for idx in range(files.get_n_items()):
+                    gf = files.get_item(idx)
+                    if gf and gf.get_path():
+                        self.coordinator.enqueue_install(Path(gf.get_path()))
+            except GLib.Error:
+                pass
+
+        dialog.open_multiple(self._parent, None, on_open)
 
     def _pick_export_folder(self, remote_file: str) -> None:
         dialog = Gtk.FileDialog(title=_("Select Export Folder"))
@@ -407,6 +880,29 @@ class MediaManagerDialog(Adw.Dialog):
                 gfile = dlg.select_folder_finish(result)
                 if gfile and gfile.get_path():
                     asyncio.create_task(self.export_file(remote_file, Path(gfile.get_path())))
+            except GLib.Error:
+                pass
+
+        dialog.select_folder(self._parent, None, on_folder)
+
+    def _pick_batch_export_folder(self) -> None:
+        targets = sorted(self._selected_remote_paths)
+        if not targets:
+            return
+        dialog = Gtk.FileDialog(
+            title=_("Select Export Folder for {n} Items").format(n=len(targets))
+        )
+        dialog.set_initial_folder(Gio.File.new_for_path(str(self.local_media_dir)))
+
+        def on_folder(dlg: Gtk.FileDialog, result) -> None:
+            try:
+                gfile = dlg.select_folder_finish(result)
+                if gfile and gfile.get_path():
+                    dest = Path(gfile.get_path())
+                    for rf in targets:
+                        self.coordinator.enqueue_pull(rf, dest)
+                    self._selected_remote_paths.clear()
+                    self._update_batch_bar()
             except GLib.Error:
                 pass
 
