@@ -272,8 +272,12 @@ def _make_ext_manager(tmp_path: Path):
     return ExtensionManager(cfg, aio_home, bridge, instance_service=inst_svc), inst_dir
 
 
-def test_bwrap_resolution_prefers_appdir_and_fails_closed(tmp_path, monkeypatch):
+def test_bwrap_resolution_prefers_host_live_probe_and_fails_closed(tmp_path, monkeypatch):
     from waydroid_aio.core.extensions import manager as ext_mgr
+
+    host_bwrap = tmp_path / "host-bwrap"
+    host_bwrap.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    host_bwrap.chmod(0o755)
 
     appdir = tmp_path / "appdir"
     bin_dir = appdir / "bin"
@@ -283,12 +287,26 @@ def test_bwrap_resolution_prefers_appdir_and_fails_closed(tmp_path, monkeypatch)
     bundled_bwrap.chmod(0o755)
 
     monkeypatch.setenv("APPDIR", str(appdir))
+    monkeypatch.setattr(ext_mgr.shutil, "which", lambda _name, **_kw: str(host_bwrap))
+    monkeypatch.setattr(ext_mgr, "_probe_bwrap_live", lambda path: (True, ""))
+    # Host bwrap is preferred when live probe passes
+    assert ext_mgr.resolve_bwrap_binary() == str(host_bwrap)
+
+    # Falls back to bundled bwrap when host bwrap fails live probe
+    monkeypatch.setattr(
+        ext_mgr,
+        "_probe_bwrap_live",
+        lambda path: (
+            path == str(bundled_bwrap),
+            "host blocked" if path != str(bundled_bwrap) else "",
+        ),
+    )
     assert ext_mgr.resolve_bwrap_binary() == str(bundled_bwrap)
 
     # Without APPDIR or PATH bwrap, resolve_bwrap_binary returns None and build fails closed
     monkeypatch.delenv("APPDIR", raising=False)
     monkeypatch.delenv("WAYDROID_AIO_APPDIR", raising=False)
-    monkeypatch.setattr(ext_mgr.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(ext_mgr.shutil, "which", lambda _name, **_kw: None)
     assert ext_mgr.resolve_bwrap_binary() is None
 
     mgr, _inst_dir = _make_ext_manager(tmp_path)
@@ -381,3 +399,57 @@ def test_extension_view_has_coalesced_rebuild_and_cancel_controls():
     assert "_set_row_buttons_sensitive" in text
     assert "op_cancel_btn" in text
     assert "_display_name" in text
+    assert "compat.is_compatible" in text
+    assert "compat.messages" in text
+    assert "compat.compatible" not in text
+    assert "compat.reasons" not in text
+    assert "set_search_query" in text
+    assert "bwrap_banner" in text
+    assert "clear_cache_btn" in text
+
+
+def test_downloader_no_hardlink_staging_and_clear_cache(tmp_path):
+    from waydroid_aio.core.extensions.downloader import ExtensionDownloader, _stage_cached_file
+    from waydroid_aio.core.extensions.repository import ExtensionRepository
+
+    dl = ExtensionDownloader(tmp_path / "cache", ExtensionRepository(tmp_path / "repo"))
+    dl.sources_dir.mkdir(parents=True, exist_ok=True)
+    src = dl.sources_dir / "sha256-abc123"
+    src.write_bytes(b"archive-data")
+    dest = tmp_path / "stage" / "archive.tar.gz"
+    _stage_cached_file(src, dest)
+
+    assert dest.read_bytes() == b"archive-data"
+    assert dest.stat().st_ino != src.stat().st_ino
+
+    reclaimed = asyncio.run(dl.clear_cache())
+    assert reclaimed == len(b"archive-data")
+    assert not src.exists()
+
+
+def test_downloader_propagates_cancellation_without_wrapping(tmp_path, monkeypatch):
+    from waydroid_aio.core.extensions import downloader as dl_mod
+    from waydroid_aio.core.extensions.downloader import ExtensionDownloader
+    from waydroid_aio.core.extensions.models import ExtensionCancelledError
+    from waydroid_aio.core.extensions.repository import ExtensionRepository
+
+    dl = ExtensionDownloader(tmp_path / "cache", ExtensionRepository(tmp_path / "repo"))
+    dest = tmp_path / "out.bin"
+
+    def _raise_cancel(*_args, **_kwargs):
+        raise ExtensionCancelledError("user cancelled")
+
+    monkeypatch.setattr(dl_mod, "_urllib_download_file", _raise_cancel)
+    monkeypatch.setattr(dl_mod, "validate_https_url", lambda url: url)
+
+    with pytest.raises(ExtensionCancelledError, match="user cancelled"):
+        asyncio.run(
+            dl.download_url(
+                None,
+                "https://example.com/archive.tar.gz",
+                dest,
+                sha256="a" * 64,
+                retries=3,
+                delay=0.0,
+            )
+        )

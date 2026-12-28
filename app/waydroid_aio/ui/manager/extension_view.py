@@ -14,7 +14,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk
 
 from waydroid_aio.core.bridge_client import BridgeClient
-from waydroid_aio.core.extensions.manager import ExtensionManager
+from waydroid_aio.core.extensions.manager import ExtensionManager, probe_bwrap_binary
 from waydroid_aio.core.extensions.models import Extension, ExtensionManagerState
 from waydroid_aio.core.instance_service import InstanceService
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
@@ -60,6 +60,24 @@ class ExtensionView(Adw.PreferencesPage):
         self._row_action_buttons: list[Gtk.Button] = []
         self._rebuild_idle_id: int = 0
         self._suppress_instance_signal: bool = False
+        self._suppress_filter_signal: bool = False
+        self._search_query: str = ""
+        self._selected_category: str = ""
+        self._category_ids: list[str] = [""]
+        self._compatible_only: bool = False
+        self._bwrap_available: bool = True
+        self._bwrap_error: str = ""
+
+        # Fail-fast bwrap preflight banner
+        self.bwrap_banner = Adw.Banner(
+            title=_("Bubblewrap (bwrap) sandbox unavailable — extension builds are disabled."),
+            button_label=_("Re-check"),
+            revealed=False,
+        )
+        self.bwrap_banner.connect("button-clicked", self._on_recheck_bwrap)
+        banner_group = Adw.PreferencesGroup()
+        banner_group.add(self.bwrap_banner)
+        self.add(banner_group)
 
         # Target Android Instance selector group
         selector_group = Adw.PreferencesGroup(
@@ -80,6 +98,15 @@ class ExtensionView(Adw.PreferencesPage):
             title=_("Extension Catalog"),
             subtitle=_("Not loaded"),
         )
+        self.clear_cache_btn = Gtk.Button(
+            icon_name="user-trash-symbolic",
+            tooltip_text=_("Clear Extension Download Cache"),
+            valign=Gtk.Align.CENTER,
+        )
+        self.clear_cache_btn.add_css_class("flat")
+        self.clear_cache_btn.connect("clicked", self._on_clear_cache_clicked)
+        self.catalog_row.add_suffix(self.clear_cache_btn)
+
         self.refresh_btn = Gtk.Button(
             icon_name="view-refresh-symbolic",
             tooltip_text=_("Refresh Extension Catalog"),
@@ -90,6 +117,21 @@ class ExtensionView(Adw.PreferencesPage):
         self.catalog_row.add_suffix(self.refresh_btn)
         selector_group.add(self.catalog_row)
         self.add(selector_group)
+
+        # Inline category & compatibility filters
+        filter_group = Adw.PreferencesGroup(title=_("Filter Catalog"))
+        self.category_combo = Adw.ComboRow(title=_("Category"))
+        self.category_combo.set_model(Gtk.StringList.new([_("All Categories")]))
+        self.category_combo.connect("notify::selected", self._on_category_filter_changed)
+        filter_group.add(self.category_combo)
+
+        self.compat_switch = Adw.SwitchRow(
+            title=_("Compatible Only"),
+            subtitle=_("Hide extensions without a compatible release for this Android Instance"),
+        )
+        self.compat_switch.connect("notify::active", self._on_compat_filter_changed)
+        filter_group.add(self.compat_switch)
+        self.add(filter_group)
 
         # Inline operation progress and expandable log group
         self.progress_group = Adw.PreferencesGroup(title=_("Operation Progress"), visible=False)
@@ -144,6 +186,94 @@ class ExtensionView(Adw.PreferencesPage):
         self.add(self.ext_group)
 
         self.refresh_instances()
+        self._refresh_bwrap_preflight()
+
+    def _refresh_bwrap_preflight(self) -> bool:
+        path, detail = probe_bwrap_binary()
+        self._bwrap_available = path is not None
+        self._bwrap_error = detail or ""
+        if self._bwrap_available:
+            self.bwrap_banner.set_revealed(False)
+        else:
+            msg = _(
+                "Bubblewrap (bwrap) sandbox is unavailable ({detail}). "
+                "Install bubblewrap on the host to install extensions."
+            ).format(detail=self._bwrap_error or _("not found"))
+            self.bwrap_banner.set_title(msg)
+            self.bwrap_banner.set_revealed(True)
+        return self._bwrap_available
+
+    def _on_recheck_bwrap(self, _banner: Adw.Banner) -> None:
+        if self._refresh_bwrap_preflight():
+            self._emit_toast(_("Bubblewrap sandbox is ready."))
+        else:
+            self._emit_toast(
+                _("Bubblewrap sandbox is still unavailable: {detail}").format(
+                    detail=self._bwrap_error or _("not found")
+                )
+            )
+
+    def set_search_query(self, query: str) -> None:
+        normalized = query.strip().casefold()
+        if normalized == self._search_query:
+            return
+        self._search_query = normalized
+        self._schedule_rebuild()
+
+    def _on_category_filter_changed(self, combo: Adw.ComboRow, _pspec) -> None:
+        if self._suppress_filter_signal:
+            return
+        idx = int(combo.get_selected())
+        if 0 <= idx < len(self._category_ids):
+            self._selected_category = self._category_ids[idx]
+            self._schedule_rebuild()
+
+    def _on_compat_filter_changed(self, switch: Adw.SwitchRow, _pspec) -> None:
+        if self._suppress_filter_signal:
+            return
+        self._compatible_only = bool(switch.get_active())
+        self._schedule_rebuild()
+
+    def _sync_category_options(self, mgr: ExtensionManager) -> None:
+        categories = mgr.get_categories()
+        new_ids = [""] + [cat.id for cat in categories]
+        if new_ids == self._category_ids:
+            return
+        labels = [_("All Categories")] + [cat.name for cat in categories]
+        self._category_ids = new_ids
+        self._suppress_filter_signal = True
+        try:
+            self.category_combo.set_model(Gtk.StringList.new(labels))
+            if self._selected_category in self._category_ids:
+                self.category_combo.set_selected(self._category_ids.index(self._selected_category))
+            else:
+                self._selected_category = ""
+                self.category_combo.set_selected(0)
+        finally:
+            self._suppress_filter_signal = False
+
+    def _on_clear_cache_clicked(self, _button: Gtk.Button) -> None:
+        mgr = self._active_manager
+        if mgr is None or mgr.is_busy():
+            return
+        asyncio.create_task(self._run_clear_cache(mgr))
+
+    async def _run_clear_cache(self, mgr: ExtensionManager) -> None:
+        self.clear_cache_btn.set_sensitive(False)
+        try:
+            reclaimed = await mgr.clear_cache()
+            if reclaimed == 0:
+                self._emit_toast(_("Extension download cache is already empty."))
+            else:
+                mb = reclaimed / (1024 * 1024)
+                self._emit_toast(
+                    _("Cleared extension download cache ({mb:.1f} MiB reclaimed).").format(mb=mb)
+                )
+        except Exception as exc:
+            logger.error("Failed clearing extension cache: %s", exc)
+            self._emit_toast(_("Could not clear extension cache: {error}").format(error=exc))
+        finally:
+            self.clear_cache_btn.set_sensitive(True)
 
     def _emit_toast(self, message: str) -> None:
         if self._on_toast:
@@ -427,16 +557,50 @@ class ExtensionView(Adw.PreferencesPage):
 
         extensions = mgr.get_extensions()
         if mgr.state == ExtensionManagerState.READY and extensions:
+            self._sync_category_options(mgr)
             installed_count = len(mgr.list_installed())
+            ordered = self._sort_featured_first(extensions)
+            filtered: list[Extension] = []
+            for ext in ordered:
+                if self._selected_category and ext.category_id != self._selected_category:
+                    continue
+                if self._search_query:
+                    haystack = f"{ext.name} {ext.id} {ext.summary}".casefold()
+                    if self._search_query not in haystack:
+                        continue
+                if self._compatible_only:
+                    rec = mgr.recommend_release(ext)
+                    if rec is None:
+                        continue
+                filtered.append(ext)
+
             self.catalog_row.set_subtitle(
-                _("{total} extensions available · {installed} installed").format(
+                _("{shown} of {total} extensions · {installed} installed").format(
+                    shown=len(filtered),
                     total=len(extensions),
                     installed=installed_count,
                 )
             )
-            ordered = self._sort_featured_first(extensions)
-            for ext in ordered:
-                row = self._build_catalog_row(mgr, ext)
+            if not filtered:
+                empty_row = Adw.ActionRow(
+                    title=_("No matching extensions"),
+                    subtitle=_("Adjust the search query or catalog filters."),
+                    use_markup=False,
+                )
+                self.ext_group.add(empty_row)
+                self._ext_rows.append(empty_row)
+                return
+
+            for ext in filtered:
+                try:
+                    row = self._build_catalog_row(mgr, ext)
+                except Exception as exc:
+                    logger.warning("Failed to render extension row '%s': %s", ext.id, exc)
+                    row = Adw.ActionRow(
+                        title=ext.name or ext.id,
+                        subtitle=_("Unable to display release details: {error}").format(error=exc),
+                        use_markup=False,
+                    )
                 self.ext_group.add(row)
                 self._ext_rows.append(row)
             return
@@ -473,6 +637,7 @@ class ExtensionView(Adw.PreferencesPage):
                 lambda _b, eid=inst_pkg.extension_id: self._confirm_uninstall(eid),
             )
             row.add_suffix(rm_btn)
+            self._row_action_buttons.append(rm_btn)
             self.ext_group.add(row)
             self._ext_rows.append(row)
 
@@ -491,6 +656,7 @@ class ExtensionView(Adw.PreferencesPage):
             )
             btn.connect("clicked", self._on_refresh_clicked)
             row.add_suffix(btn)
+            self._row_action_buttons.append(btn)
             self.ext_group.add(row)
             self._ext_rows.append(row)
 
@@ -516,9 +682,9 @@ class ExtensionView(Adw.PreferencesPage):
             subtitle_parts.append(_("Installed v{ver}").format(ver=installed.version))
         elif recommended:
             subtitle_parts.append(f"v{recommended.version}")
-        elif compat is not None and not compat.compatible and compat.reasons:
+        elif compat is not None and not compat.is_compatible and compat.messages:
             subtitle_parts.append(
-                _("Incompatible: {reason}").format(reason="; ".join(compat.reasons))
+                _("Incompatible: {reason}").format(reason="; ".join(compat.messages))
             )
 
         row = Adw.ActionRow(
@@ -552,7 +718,7 @@ class ExtensionView(Adw.PreferencesPage):
             self._row_action_buttons.append(rm_btn)
         else:
             target_rel = fallback_rel
-            can_install = target_rel is not None and (compat is None or compat.compatible)
+            can_install = target_rel is not None and (compat is None or compat.is_compatible)
             inst_btn = Gtk.Button(
                 label=_("Install"),
                 sensitive=(can_install and not busy),
@@ -560,8 +726,8 @@ class ExtensionView(Adw.PreferencesPage):
             inst_btn.add_css_class("suggested-action")
             if not can_install:
                 inst_btn._ext_always_disabled = True  # type: ignore[attr-defined]
-                if compat is not None and compat.reasons:
-                    inst_btn.set_tooltip_text("; ".join(compat.reasons))
+                if compat is not None and compat.messages:
+                    inst_btn.set_tooltip_text("; ".join(compat.messages))
                 else:
                     inst_btn.set_tooltip_text(_("No compatible release available."))
             if target_rel is not None and can_install:
@@ -579,7 +745,15 @@ class ExtensionView(Adw.PreferencesPage):
         mgr = self._active_manager
         if mgr is None or mgr.is_busy():
             return
+        if not self._refresh_bwrap_preflight():
+            self._emit_toast(
+                _(
+                    "Cannot install extensions: bubblewrap (bwrap) sandbox is unavailable ({detail})."
+                ).format(detail=self._bwrap_error or _("not found"))
+            )
+            return
         ext = mgr.get_extension(extension_id)
+        ext_name = self._display_name(mgr, extension_id)
         conflicts = mgr.detect_conflicts(ext) if ext is not None else []
         if conflicts:
             names = ", ".join(c.display_name for c in conflicts)
@@ -588,7 +762,7 @@ class ExtensionView(Adw.PreferencesPage):
                 _(
                     "Installing '{ext}' conflicts with currently installed extension(s): {names}. "
                     "Continue and replace them?"
-                ).format(ext=ext.name if ext else extension_id, names=names),
+                ).format(ext=ext_name, names=names),
             )
             dialog.add_response("cancel", _("Cancel"))
             dialog.add_response("replace", _("Replace"))
@@ -598,17 +772,18 @@ class ExtensionView(Adw.PreferencesPage):
 
             def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
                 if resp == "replace":
-                    self._emit_toast(_("Installing extension '{ext}'…").format(ext=extension_id))
+                    self._emit_toast(_("Installing extension '{ext}'…").format(ext=ext_name))
                     asyncio.create_task(self._run_install(mgr, extension_id, release_id))
 
             dialog.connect("response", _on_resp)
             dialog.present(self._present_parent())
             return
 
-        self._emit_toast(_("Installing extension '{ext}'…").format(ext=extension_id))
+        self._emit_toast(_("Installing extension '{ext}'…").format(ext=ext_name))
         asyncio.create_task(self._run_install(mgr, extension_id, release_id))
 
     async def _run_install(self, mgr: ExtensionManager, extension_id: str, release_id: str) -> None:
+        ext_name = self._display_name(mgr, extension_id)
         try:
             await mgr.install_release(extension_id, release_id)
         except Exception as exc:
@@ -616,15 +791,16 @@ class ExtensionView(Adw.PreferencesPage):
             last = mgr.get_last_progress(extension_id)
             if not last or last[0] != "failed":
                 self._emit_toast(
-                    _("Extension '{ext}' failed: {error}").format(ext=extension_id, error=exc)
+                    _("Extension '{ext}' failed: {error}").format(ext=ext_name, error=exc)
                 )
 
     def _confirm_uninstall(self, extension_id: str) -> None:
         mgr = self._active_manager
         if mgr is None or mgr.is_busy():
             return
+        ext_name = self._display_name(mgr, extension_id)
         dialog = Adw.AlertDialog.new(
-            _("Uninstall '{ext}'?").format(ext=extension_id),
+            _("Uninstall '{ext}'?").format(ext=ext_name),
             _(
                 "This removes the extension's overlay files and properties from the selected "
                 "Android Instance."
@@ -647,10 +823,12 @@ class ExtensionView(Adw.PreferencesPage):
         mgr = self._active_manager
         if mgr is None or mgr.is_busy():
             return
-        self._emit_toast(_("Uninstalling extension '{ext}'…").format(ext=extension_id))
+        ext_name = self._display_name(mgr, extension_id)
+        self._emit_toast(_("Uninstalling extension '{ext}'…").format(ext=ext_name))
         asyncio.create_task(self._run_uninstall(mgr, extension_id))
 
     async def _run_uninstall(self, mgr: ExtensionManager, extension_id: str) -> None:
+        ext_name = self._display_name(mgr, extension_id)
         try:
             await mgr.uninstall_extension(extension_id)
         except Exception as exc:
@@ -658,5 +836,5 @@ class ExtensionView(Adw.PreferencesPage):
             last = mgr.get_last_progress(extension_id)
             if not last or last[0] != "failed":
                 self._emit_toast(
-                    _("Extension '{ext}' failed: {error}").format(ext=extension_id, error=exc)
+                    _("Extension '{ext}' failed: {error}").format(ext=ext_name, error=exc)
                 )

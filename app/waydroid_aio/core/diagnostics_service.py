@@ -113,12 +113,9 @@ def _check_binder() -> DiagnosticCheck:
 
 
 def _resolve_bwrap() -> str | None:
-    appdir = os.environ.get("WAYDROID_AIO_APPDIR") or os.environ.get("APPDIR")
-    if appdir:
-        candidate = Path(appdir) / "bin" / "bwrap"
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return shutil.which("bwrap")
+    from .extensions.manager import resolve_bwrap_binary
+
+    return resolve_bwrap_binary()
 
 
 def _check_bwrap() -> DiagnosticCheck:
@@ -133,9 +130,9 @@ def _check_bwrap() -> DiagnosticCheck:
     return DiagnosticCheck(
         "Extension Sandbox (bwrap)",
         "warn",
-        "bubblewrap (bwrap) not found; extension package builds require bwrap and will fail closed",
+        "bubblewrap (bwrap) unavailable or blocked from creating user namespaces; extension builds will fail closed",
         check_id="bwrap",
-        remediation="Install the 'bubblewrap' package on your Linux host.",
+        remediation="Install the 'bubblewrap' package on your Linux host and ensure unprivileged user namespaces are allowed.",
     )
 
 

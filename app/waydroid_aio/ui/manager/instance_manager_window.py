@@ -698,7 +698,11 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         self.toast_overlay.add_toast(Adw.Toast.new(message))
 
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
-        self._search_text = entry.get_text().strip().casefold()
+        query = entry.get_text()
+        if self.view_stack.get_visible_child_name() == "extensions":
+            self.extension_view.set_search_query(query)
+            return
+        self._search_text = query.strip().casefold()
         self.refresh_instances(refresh_extensions=False)
 
     # --- Instance list ---
@@ -1425,9 +1429,17 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             self.show_toast(_("Could not launch '{name}': {err}").format(name=cfg.name, err=exc))
 
     def _on_tab_changed(self, stack: Adw.ViewStack, _pspec) -> None:
-        on_instances = stack.get_visible_child_name() == "instances"
-        self.search_bar.set_key_capture_widget(self if on_instances else None)
-        if not on_instances and self.search_toggle.get_active():
+        visible = stack.get_visible_child_name()
+        searchable = visible in ("instances", "extensions")
+        self.search_bar.set_key_capture_widget(self if searchable else None)
+        if visible == "extensions":
+            self.search_entry.set_placeholder_text(_("Search Extensions…"))
+            self.extension_view.set_search_query(self.search_entry.get_text())
+        elif visible == "instances":
+            self.search_entry.set_placeholder_text(_("Search Android Instances…"))
+            self._search_text = self.search_entry.get_text().strip().casefold()
+            self.refresh_instances(refresh_extensions=False)
+        elif self.search_toggle.get_active():
             self.search_toggle.set_active(False)
 
     def open_diagnostics(self) -> None:
