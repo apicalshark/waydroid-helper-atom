@@ -72,16 +72,17 @@ async def device_command(serial: str, *args: str, timeout: float = 30) -> bytes:
     return await AdbClient(serial=serial).device_command(*args, timeout=timeout)
 
 
-async def read_mode(serial: str) -> DisplayMode:
-    size, density = await asyncio.gather(
-        device_command(serial, "shell", "wm", "size"),
-        device_command(serial, "shell", "wm", "density"),
-    )
-    sizes = re.findall(rb"(?:Physical|Override) size:\s*(\d+)x(\d+)", size)
-    densities = re.findall(rb"(?:Physical|Override) density:\s*(\d+)", density)
+def _parse_wm_output(raw: bytes) -> DisplayMode:
+    sizes = re.findall(rb"(?:Physical|Override) size:\s*(\d+)x(\d+)", raw)
+    densities = re.findall(rb"(?:Physical|Override) density:\s*(\d+)", raw)
     if not sizes or not densities:
         raise RuntimeError(_("Android display information is unavailable."))
-    return DisplayMode(*map(int, sizes[-1]), int(densities[-1]))
+    return DisplayMode(int(sizes[-1][0]), int(sizes[-1][1]), int(densities[-1]))
+
+
+async def read_mode(serial: str) -> DisplayMode:
+    raw = await device_command(serial, "shell", "wm size; wm density")
+    return _parse_wm_output(raw)
 
 
 NATIVE_SIZE_PROPERTIES = ("persist.waydroid.width", "persist.waydroid.height")
@@ -95,16 +96,16 @@ async def clear_conflicting_native_size(properties: PropertyManager, previous, d
     """Remove fixed dimensions that prevent HWC from using the Wayland output."""
     if all(not old or old == str(size) for old, size in zip(previous, desired, strict=False)):
         return False
-    changed = []
+    to_clear = [
+        (name, old) for name, old in zip(NATIVE_SIZE_PROPERTIES, previous, strict=False) if old
+    ]
     try:
-        for name, old in zip(NATIVE_SIZE_PROPERTIES, previous, strict=False):
-            if old:
-                changed.append((name, old))
-                await properties.set(name, "")
+        if to_clear:
+            await asyncio.gather(*(properties.set(name, "") for name, _old in to_clear))
         if any(await read_native_size(properties)):
             raise RuntimeError(_("Could not clear the old Waydroid display size."))
     except BaseException:
-        for name, old in reversed(changed):
+        for name, old in reversed(to_clear):
             try:
                 await properties.set(name, old)
             except Exception:
@@ -114,24 +115,28 @@ async def clear_conflicting_native_size(properties: PropertyManager, previous, d
 
 
 async def apply_android_mode(serial: str, mode: DisplayMode):
-    """Apply pixel-exact overrides after Android has booted on the new output."""
-    for key, desired in (
-        ("size", f"{mode.width}x{mode.height}"),
-        ("density", str(mode.dpi)),
-    ):
-        reply = (await device_command(serial, "shell", "wm", key)).decode().splitlines()
-        values = [
-            line.partition(":")[2].strip()
-            for line in reply
-            if line.startswith(("Physical ", "Override "))
-        ]
-        if not values:
-            raise RuntimeError(_("Android display information is unavailable."))
-        if values[-1] != desired:
-            await device_command(
-                serial, "shell", "wm", key, "reset" if values[0] == desired else desired
-            )
-    actual = await read_mode(serial)
+    """Apply pixel-exact overrides after Android has booted on the new output in one shell call."""
+    desired_size = f"{mode.width}x{mode.height}"
+    desired_dpi = str(mode.dpi)
+    script = (
+        f"s_out=$(wm size); "
+        f's_phys=$(printf "%s\\n" "$s_out" | awk -F": " \'/^Physical size:/{{print $2; exit}}\'); '
+        f's_cur=$(printf "%s\\n" "$s_out" | awk -F": " \'/^(Physical|Override) size:/{{v=$2}} END{{print v}}\'); '
+        f'[ -n "$s_cur" ] || exit 11; '
+        f'if [ "$s_cur" != "{desired_size}" ]; then '
+        f'  if [ "$s_phys" = "{desired_size}" ]; then wm size reset; else wm size {desired_size}; fi; '
+        f"fi; "
+        f"d_out=$(wm density); "
+        f'd_phys=$(printf "%s\\n" "$d_out" | awk -F": " \'/^Physical density:/{{print $2; exit}}\'); '
+        f'd_cur=$(printf "%s\\n" "$d_out" | awk -F": " \'/^(Physical|Override) density:/{{v=$2}} END{{print v}}\'); '
+        f'[ -n "$d_cur" ] || exit 12; '
+        f'if [ "$d_cur" != "{desired_dpi}" ]; then '
+        f'  if [ "$d_phys" = "{desired_dpi}" ]; then wm density reset; else wm density {desired_dpi}; fi; '
+        f"fi; "
+        f"wm size; wm density"
+    )
+    raw = await device_command(serial, "shell", script)
+    actual = _parse_wm_output(raw)
     if actual != mode:
         raise RuntimeError(_("Android did not accept the selected display mode."))
 

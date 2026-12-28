@@ -3,23 +3,84 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import inspect
 import json
+import math
 import os
 import random
 import socket
 import struct
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .atomic_fs import file_lock
 from .instance_store import resolve_aio_home
 from .log import logger
 
 _SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
 _MAX_CLIENT_QUEUE = 256
+_MAX_PENDING_JITTER_TASKS = 64
+_RECONNECT_INITIAL_S = 0.25
+_RECONNECT_MAX_S = 5.0
+_ELECTION_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+@asynccontextmanager
+async def _async_file_lock(lock_path: Path):
+    """Non-blocking cross-process flock serialized in-process by an asyncio.Lock."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    key = str(lock_path.resolve())
+    inproc = _ELECTION_LOCKS.setdefault(key, asyncio.Lock())
+    async with inproc:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(0.02)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def compute_window_layout(
+    mode: str,
+    count: int,
+    screen_width: int,
+    screen_height: int,
+    *,
+    margin: int = 24,
+) -> list[tuple[int, int, int, int]]:
+    """Compute (x, y, width, height) rects for grid or diagonal multi-window arrangement."""
+    n = max(1, int(count))
+    sw = max(320, int(screen_width))
+    sh = max(240, int(screen_height))
+    if mode == "diagonal":
+        win_w = max(360, int(sw * 0.55))
+        win_h = max(300, int(sh * 0.6))
+        step_x = 0 if n == 1 else min(72, max(24, (sw - win_w - margin * 2) // max(1, n - 1)))
+        step_y = 0 if n == 1 else min(56, max(24, (sh - win_h - margin * 2) // max(1, n - 1)))
+        return [(margin + idx * step_x, margin + idx * step_y, win_w, win_h) for idx in range(n)]
+
+    cols = math.ceil(math.sqrt(n))
+    rows = math.ceil(n / cols)
+    cell_w = max(320, (sw - margin * (cols + 1)) // cols)
+    cell_h = max(240, (sh - margin * (rows + 1)) // rows)
+    rects: list[tuple[int, int, int, int]] = []
+    for idx in range(n):
+        r, c = divmod(idx, cols)
+        x = margin + c * (cell_w + margin)
+        y = margin + r * (cell_h + margin)
+        rects.append((x, y, cell_w, cell_h))
+    return rects
 
 
 def default_sync_socket_path() -> Path:
@@ -51,8 +112,8 @@ def _peer_uid_matches(writer: asyncio.StreamWriter) -> bool:
     if sock is None:
         return False
     try:
-        raw = sock.getsockopt(socket.SOL_SOCKET, _SO_PEERCRED, struct.calcsize("3i"))
-        _pid, uid, _gid = struct.unpack("3i", raw)
+        raw = sock.getsockopt(socket.SOL_SOCKET, _SO_PEERCRED, struct.calcsize("3I"))
+        _pid, uid, _gid = struct.unpack("3I", raw)
         return uid == os.geteuid()
     except OSError:
         return False
@@ -185,15 +246,74 @@ class _SyncHub:
                     )
                     self._broadcast_peers()
                 elif mtype == "event":
+                    if conn.peer is None:
+                        continue
+                    registered_id = conn.peer.instance_id
+                    claimed_source = msg.get("source")
+                    if claimed_source is not None and str(claimed_source) != registered_id:
+                        logger.warning(
+                            "Rejected SyncBus event with spoofed source %r (expected %r)",
+                            claimed_source,
+                            registered_id,
+                        )
+                        continue
+                    msg["source"] = registered_id
                     targets = set(msg.get("targets") or [])
-                    source = msg.get("source")
-                    raw_line = line if line.endswith(b"\n") else (line + b"\n")
+                    include_self = bool(msg.get("include_self", False))
+                    raw_line = (json.dumps(msg) + "\n").encode("utf-8")
                     for client_conn in list(self._clients.values()):
                         peer = client_conn.peer
-                        if peer is None or peer.instance_id == source:
+                        if peer is None:
+                            continue
+                        if not include_self and peer.instance_id == registered_id:
                             continue
                         if not targets or peer.instance_id in targets:
                             client_conn.enqueue(raw_line)
+                elif mtype == "window_cmd":
+                    if conn.peer is None:
+                        continue
+                    action = str(msg.get("action") or "")
+                    registered_clients = sorted(
+                        (c for c in self._clients.values() if c.peer is not None),
+                        key=lambda c: (
+                            c.peer.slot if c.peer else 0,
+                            c.peer.instance_id if c.peer else "",
+                        ),
+                    )
+                    if action == "arrange":
+                        mode = str(msg.get("mode") or "grid")
+                        sw = int(msg.get("screen_width") or 1920)
+                        sh = int(msg.get("screen_height") or 1080)
+                        rects = compute_window_layout(mode, len(registered_clients), sw, sh)
+                        for idx, (client_conn, (x, y, w, h)) in enumerate(
+                            zip(registered_clients, rects, strict=False)
+                        ):
+                            evt = {
+                                "type": "event",
+                                "source": conn.peer.instance_id,
+                                "kind": "window_arrange",
+                                "payload": {
+                                    "mode": mode,
+                                    "index": idx,
+                                    "total": len(registered_clients),
+                                    "x": x,
+                                    "y": y,
+                                    "width": w,
+                                    "height": h,
+                                },
+                            }
+                            client_conn.enqueue((json.dumps(evt) + "\n").encode("utf-8"))
+                    elif action == "boss_key":
+                        hidden = bool(msg.get("hidden", True))
+                        evt = {
+                            "type": "event",
+                            "source": conn.peer.instance_id,
+                            "kind": "window_boss_key",
+                            "payload": {"hidden": hidden},
+                        }
+                        encoded = (json.dumps(evt) + "\n").encode("utf-8")
+                        for client_conn in registered_clients:
+                            client_conn.enqueue(encoded)
         except Exception:
             pass
         finally:
@@ -303,7 +423,7 @@ class SyncBus:
         except OSError:
             pass
 
-        with file_lock(self._lock_path):
+        async with _async_file_lock(self._lock_path):
             try:
                 await self._connect_client()
                 return
@@ -407,6 +527,23 @@ class SyncBus:
             except Exception as exc:
                 logger.debug("SyncBus writer failed: %s", exc)
 
+    def send_window_command(self, action: str, **kwargs: Any) -> bool:
+        """Send a coordinated window command (arrange, boss_key) to the Sync Hub."""
+        if self._closing or self._writer is None:
+            return False
+        packet: dict[str, Any] = {"type": "window_cmd", "action": action, **kwargs}
+        raw = (json.dumps(packet) + "\n").encode("utf-8")
+        if self._tx_queue.full():
+            try:
+                self._tx_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            self._tx_queue.put_nowait(raw)
+            return True
+        except asyncio.QueueFull:
+            return False
+
     async def broadcast(self, event: SyncEvent) -> None:
         """Broadcast a `SyncEvent` to configured targets (or all peers if targets is empty)."""
         if self._writer is None:
@@ -414,50 +551,54 @@ class SyncBus:
         self.enqueue(event)
 
     async def _read_loop(self) -> None:
+        backoff = _RECONNECT_INITIAL_S
         while not self._closing:
             reader = self._reader
-            if reader is None:
-                break
-            try:
-                while line := await reader.readline():
-                    try:
-                        msg = json.loads(line.decode("utf-8"))
-                    except Exception:
-                        continue
-                    mtype = msg.get("type")
-                    if mtype == "peers":
-                        self._peers = [
-                            SyncPeer(
-                                instance_id=str(p["instance_id"]),
-                                name=str(p.get("name") or p["instance_id"]),
-                                slot=int(p.get("slot", 0)),
+            if reader is not None:
+                try:
+                    while line := await reader.readline():
+                        backoff = _RECONNECT_INITIAL_S
+                        try:
+                            msg = json.loads(line.decode("utf-8"))
+                        except Exception:
+                            continue
+                        mtype = msg.get("type")
+                        if mtype == "peers":
+                            self._peers = [
+                                SyncPeer(
+                                    instance_id=str(p["instance_id"]),
+                                    name=str(p.get("name") or p["instance_id"]),
+                                    slot=int(p.get("slot", 0)),
+                                )
+                                for p in msg.get("peers") or []
+                                if str(p.get("instance_id")) != self.instance_id
+                            ]
+                            self._emit_peers()
+                        elif mtype == "event":
+                            event = SyncEvent(
+                                kind=str(msg.get("kind", "")),
+                                payload=dict(msg.get("payload") or {}),
                             )
-                            for p in msg.get("peers") or []
-                            if str(p.get("instance_id")) != self.instance_id
-                        ]
-                        self._emit_peers()
-                    elif mtype == "event":
-                        event = SyncEvent(
-                            kind=str(msg.get("kind", "")),
-                            payload=dict(msg.get("payload") or {}),
-                        )
-                        jitter_ms = max(0, min(50, int(msg.get("jitter_ms", 0))))
-                        if jitter_ms > 0:
-                            delay = random.uniform(0.0, jitter_ms / 1000.0)
-                            task = asyncio.create_task(self._deliver_delayed(event, delay))
-                            self._pending_tasks.add(task)
-                            task.add_done_callback(self._pending_tasks.discard)
-                        else:
-                            await self._deliver_event(event)
-            except asyncio.CancelledError:
-                return
-            except Exception as exc:
-                logger.debug("SyncBus read loop disconnected: %s", exc)
+                            jitter_ms = max(0, min(50, int(msg.get("jitter_ms", 0))))
+                            if (
+                                jitter_ms > 0
+                                and len(self._pending_tasks) < _MAX_PENDING_JITTER_TASKS
+                            ):
+                                delay = random.uniform(0.0, jitter_ms / 1000.0)
+                                task = asyncio.create_task(self._deliver_delayed(event, delay))
+                                self._pending_tasks.add(task)
+                                task.add_done_callback(self._pending_tasks.discard)
+                            else:
+                                await self._deliver_event(event)
+                except asyncio.CancelledError:
+                    return
+                except Exception as exc:
+                    logger.debug("SyncBus read loop disconnected: %s", exc)
 
             if self._closing:
                 return
 
-            # Hub disconnected: clear stale peers and attempt file-locked reconnect / re-election.
+            # Hub disconnected or reconnect failed: clear stale peers and retry with capped backoff.
             if self._writer is not None:
                 self._writer.close()
                 try:
@@ -470,14 +611,17 @@ class SyncBus:
                 self._peers = []
                 self._emit_peers()
 
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(backoff)
+            if self._closing:
+                return
             try:
                 await self._connect_or_elect()
+                backoff = _RECONNECT_INITIAL_S
             except asyncio.CancelledError:
                 return
             except Exception as exc:
                 self._emit_error(f"Sync Group reconnect failed: {exc}")
-                await asyncio.sleep(1.0)
+                backoff = min(_RECONNECT_MAX_S, backoff * 2.0)
 
     async def _deliver_delayed(self, event: SyncEvent, delay: float) -> None:
         await asyncio.sleep(delay)

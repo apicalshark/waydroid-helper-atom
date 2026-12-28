@@ -119,6 +119,29 @@ class SyncBridge:
         self.bus.set_targets(self.selected_followers)
         self._emit_state()
 
+    def select_all_followers(self) -> None:
+        self.selected_followers = {p.instance_id for p in self.peers}
+        self.bus.set_targets(self.selected_followers)
+        self._emit_state()
+
+    def clear_followers(self) -> None:
+        self.selected_followers.clear()
+        self.bus.set_targets(self.selected_followers)
+        self._emit_state()
+
+    def request_arrange(
+        self, mode: str, screen_width: int = 1920, screen_height: int = 1080
+    ) -> bool:
+        return self.bus.send_window_command(
+            "arrange",
+            mode=mode,
+            screen_width=int(screen_width),
+            screen_height=int(screen_height),
+        )
+
+    def request_boss_key(self, hidden: bool) -> bool:
+        return self.bus.send_window_command("boss_key", hidden=bool(hidden))
+
     def _emit_state(self) -> None:
         if self._on_state_changed:
             effective = self.active and not self.paused and bool(self.selected_followers)
@@ -185,6 +208,16 @@ class SyncBridge:
         return None
 
     def _handle_remote_event(self, event: SyncEvent) -> None:
+        if event.kind == "window_arrange":
+            handler = getattr(self.window, "apply_window_arrangement", None)
+            if callable(handler):
+                handler(event.payload)
+            return
+        if event.kind == "window_boss_key":
+            handler = getattr(self.window, "apply_boss_key", None)
+            if callable(handler):
+                handler(bool(event.payload.get("hidden", True)))
+            return
         if not self.window.server.connected_event.is_set():
             return
         host_w, host_h = self.window.screen_geometry.get_host_resolution()
@@ -254,6 +287,18 @@ class SyncPopover(Gtk.Popover):
         self.peers_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         box.append(self.peers_box)
 
+        bulk_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.select_all_btn = Gtk.Button(label=_("Select All"), hexpand=True)
+        self.select_all_btn.add_css_class("flat")
+        self.select_all_btn.connect("clicked", self._on_select_all)
+        bulk_row.append(self.select_all_btn)
+
+        self.select_none_btn = Gtk.Button(label=_("Clear"), hexpand=True)
+        self.select_none_btn.add_css_class("flat")
+        self.select_none_btn.connect("clicked", self._on_select_none)
+        bulk_row.append(self.select_none_btn)
+        box.append(bulk_row)
+
         jitter_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         jitter_header.append(Gtk.Label(label=_("Random Micro-Delay"), xalign=0, hexpand=True))
         self.jitter_value_lbl = Gtk.Label(label="0 ms")
@@ -278,10 +323,75 @@ class SyncPopover(Gtk.Popover):
         btn_row.append(self.pause_btn)
         box.append(btn_row)
 
+        box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        win_lbl = Gtk.Label(label=_("Window Arrangement"), xalign=0)
+        win_lbl.add_css_class("caption-heading")
+        box.append(win_lbl)
+
+        arrange_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        grid_btn = Gtk.Button(
+            label=_("Grid"), hexpand=True, tooltip_text=_("Tile synced windows in a grid")
+        )
+        grid_btn.connect("clicked", lambda *_: self._arrange("grid"))
+        arrange_row.append(grid_btn)
+
+        diag_btn = Gtk.Button(
+            label=_("Diagonal"), hexpand=True, tooltip_text=_("Cascade synced windows diagonally")
+        )
+        diag_btn.connect("clicked", lambda *_: self._arrange("diagonal"))
+        arrange_row.append(diag_btn)
+        box.append(arrange_row)
+
+        extra_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.pin_btn = Gtk.ToggleButton(
+            label=_("Always on Top"),
+            hexpand=True,
+            tooltip_text=_("Pin this Emulator Window above others (direct on X11)"),
+        )
+        self.pin_btn.connect("toggled", self._on_pin_toggled)
+        extra_row.append(self.pin_btn)
+
+        boss_btn = Gtk.Button(
+            label=_("Boss Key"),
+            tooltip_text=_("Hide all synced Emulator Windows (Ctrl+Alt+H)"),
+        )
+        boss_btn.connect("clicked", lambda *_: self._trigger_boss_key())
+        extra_row.append(boss_btn)
+        box.append(extra_row)
+
         self.set_child(box)
         self.controller.on_peers_changed(self._rebuild_peers)
         self.controller.on_error(self._on_bus_error)
         self._rebuild_peers(self.controller.peers)
+
+    def _on_select_all(self, _btn: Gtk.Button) -> None:
+        self.controller.select_all_followers()
+        self._rebuild_peers(self.controller.peers)
+
+    def _on_select_none(self, _btn: Gtk.Button) -> None:
+        self.controller.clear_followers()
+        self._rebuild_peers(self.controller.peers)
+
+    def _arrange(self, mode: str) -> None:
+        arrange_fn = getattr(self.controller.window, "arrange_synced_windows", None)
+        if callable(arrange_fn):
+            arrange_fn(mode)
+        else:
+            self.controller.request_arrange(mode)
+        self.popdown()
+
+    def _on_pin_toggled(self, btn: Gtk.ToggleButton) -> None:
+        pin_fn = getattr(self.controller.window, "set_always_on_top", None)
+        if callable(pin_fn):
+            pin_fn(btn.get_active())
+
+    def _trigger_boss_key(self) -> None:
+        boss_fn = getattr(self.controller.window, "trigger_boss_key", None)
+        if callable(boss_fn):
+            boss_fn()
+        else:
+            self.controller.request_boss_key(True)
+        self.popdown()
 
     def _on_bus_error(self, message: str) -> None:
         self.error_lbl.set_label(message)

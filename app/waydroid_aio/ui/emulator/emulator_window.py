@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from collections.abc import Callable
 from gettext import gettext as _
 from pathlib import Path
 
@@ -52,7 +53,7 @@ from .device_settings_dialog import DeviceSettingsDialog
 from .drop_zone_overlay import DropZoneOverlay
 from .emulator_toolbar import EmulatorToolbar
 from .location_dialog import VirtualLocationWindow
-from .macro_dialog import MacroLibraryDialog
+from .macro_dialog import MacroLibraryDialog, MacroSaveDialog
 from .media_manager_dialog import MediaManagerDialog
 from .perf_hud_overlay import HudMode, PerfHudOverlay
 from .sync_popover import SyncBridge
@@ -145,7 +146,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             storage_dir=inst_dir / "helper-config" / "extensions"
         )
         self.tools = EmulatorTools(self, instance_id=self.instance_id, slot=self.slot)
-        self.recorder = InputRecording(self)
+        self.recorder = InputRecording(self, on_state_changed=self._on_capture_state_changed)
         self.gamepad = None
         if GAMEPAD:
             try:
@@ -240,7 +241,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             self.viewport,
             instance_slot=self.slot,
             initial_mode=HudMode.HIDDEN,
-            get_adb_client=lambda: self.scrcpy_lifecycle.adb_helper,
+            get_adb_client=lambda: self.scrcpy_lifecycle.adb_client,
         )
         frame.add_overlay(self.perf_hud)
 
@@ -716,13 +717,15 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         if self.profiles.edit:
             return
         lib = self.profiles.library()
-        ids = [ident for ident, _, _ in lib.entries()]
-        if ids:
-            active = lib.active()
-            index = ids.index(active) if active in ids else (-1 if offset > 0 else 0)
-            ident = ids[(index + offset) % len(ids)]
-            self.profiles.apply(ident)
-            self.show_notification(lib.read(ident)["profile"]["name"])
+        entries = lib.entries()
+        if not entries:
+            return
+        ids = [ident for ident, _, _ in entries]
+        active = lib.active()
+        index = ids.index(active) if active in ids else (-1 if offset > 0 else 0)
+        ident, entry_name, _ = entries[(index + offset) % len(entries)]
+        applied_name = self.profiles.apply(ident)
+        self.show_notification(applied_name or entry_name)
 
     def task_action(self, action: str, task_id: int) -> None:
         if self.android_tasks and not self.profiles.edit:
@@ -741,7 +744,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
     def switch_mode(self, new_mode):
         if new_mode == self.MAPPING_MODE and self.profiles.edit:
-            return self.finish_profile(True)
+            self.request_cancel_profile()
+            return False
         return super().switch_mode(new_mode)
 
     def _on_canvas_press(self, _gesture, _count, x, y) -> None:
@@ -1079,11 +1083,15 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         if self.profiles.redo():
             self.toolbar.sync_mode()
 
-    def request_cancel_profile(self) -> None:
+    def request_cancel_profile(self, *, on_resolved: Callable[[], None] | None = None) -> None:
         if not self.profiles.edit:
+            if callable(on_resolved):
+                on_resolved()
             return
         if not self.profiles.dirty():
             self.finish_profile(False)
+            if callable(on_resolved):
+                on_resolved()
             return
         dialog = Adw.AlertDialog(
             heading=_("Discard Unsaved Profile Changes?"),
@@ -1100,8 +1108,11 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         def _respond(_dlg, response: str) -> None:
             if response == "discard":
                 self.finish_profile(False)
+                if callable(on_resolved):
+                    on_resolved()
             elif response == "save":
-                self.finish_profile(True)
+                if self.finish_profile(True) and callable(on_resolved):
+                    on_resolved()
 
         dialog.connect("response", _respond)
         dialog.present(self)
@@ -1201,37 +1212,135 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
     def open_macro_library(self) -> None:
         def _play(entry: MacroEntry) -> None:
             if entry.recording:
-                self.recorder.recording = entry.recording
+                try:
+                    decoded = self.recorder.decode_document(entry.recording)
+                except ValueError as exc:
+                    self.show_notification(
+                        _("Could not play macro '{name}': {err}").format(name=entry.name, err=exc)
+                    )
+                    return
                 self.run_device_action(
                     lambda: self.recorder.play(
+                        decoded,
                         repeat_count=entry.repeat_count,
                         infinite=entry.infinite_loop,
                         interval_ms=entry.interval_ms,
                         speed=entry.speed,
                     )
                 )
+            elif entry.commands:
+                self.show_notification(
+                    _(
+                        "'{name}' is a legacy command-only macro and cannot be replayed with the input recorder."
+                    ).format(name=entry.name)
+                )
             else:
-                self.event_bus.emit(Event(EventType.PLAY_RECORDING, self, list(entry.commands)))
+                self.show_notification(
+                    _("Macro '{name}' has no recorded events.").format(name=entry.name)
+                )
 
         dialog = MacroLibraryDialog(self, self.macro_store, on_play=_play)
         dialog.present(self)
 
     def save_recording_to_library(self) -> None:
-        if not self.recorder.recording:
+        if not self.recorder.events:
             self.show_notification(_("Record or import a macro first."))
             return
         from datetime import datetime
 
+        snapshot = self.recorder.snapshot()
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-        name = _("Macro {ts}").format(ts=datetime.now().strftime("%H:%M:%S"))
-        entry = MacroEntry(
-            id=f"macro-{stamp}",
-            name=name,
-            commands=(),
-            recording=self.recorder.recording,
+        default_name = _("Macro {ts}").format(ts=datetime.now().strftime("%H:%M:%S"))
+
+        def _commit(name: str) -> None:
+            entry = MacroEntry(
+                id=f"macro-{stamp}",
+                name=name,
+                commands=(),
+                recording=snapshot,
+            )
+            self.macro_store.save_macro(entry)
+            self.show_notification(_("Saved '{name}' to Macro Library").format(name=name))
+
+        dialog = MacroSaveDialog(self, default_name, on_save=_commit)
+        dialog.present(self)
+
+    def arrange_synced_windows(self, mode: str = "grid") -> None:
+        sw, sh = 1920, 1080
+        display = self.get_display()
+        if display is not None:
+            monitors = display.get_monitors()
+            if monitors.get_n_items() > 0:
+                geom = monitors.get_item(0).get_geometry()
+                sw, sh = max(640, geom.width), max(480, geom.height)
+        if not self.sync_bridge.request_arrange(mode, sw, sh):
+            self.apply_window_arrangement(
+                {"mode": mode, "x": 24, "y": 24, "width": sw // 2, "height": sh // 2}
+            )
+
+    def apply_window_arrangement(self, payload: dict) -> None:
+        w = max(320, int(payload.get("width", 640)))
+        h = max(240, int(payload.get("height", 480)))
+        self.unmaximize()
+        self.set_default_size(w, h)
+        session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
+        if session_type == "x11":
+            x = int(payload.get("x", 0))
+            y = int(payload.get("y", 0))
+            self._x11_move_resize(x, y, w, h)
+        else:
+            self.show_notification(
+                _(
+                    "Resized window for {mode} layout (Wayland places windows automatically)."
+                ).format(mode=payload.get("mode", "grid"))
+            )
+
+    def _x11_move_resize(self, x: int, y: int, w: int, h: int) -> None:
+        import shutil
+        import subprocess
+
+        wmctrl = shutil.which("wmctrl")
+        if wmctrl and self.get_title():
+            try:
+                subprocess.Popen(
+                    [wmctrl, "-r", self.get_title(), "-e", f"0,{x},{y},{w},{h}"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError:
+                pass
+
+    def set_always_on_top(self, enabled: bool) -> None:
+        session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
+        if session_type == "x11":
+            import shutil
+            import subprocess
+
+            wmctrl = shutil.which("wmctrl")
+            if wmctrl and self.get_title():
+                flag = "add,above" if enabled else "remove,above"
+                try:
+                    subprocess.Popen(
+                        [wmctrl, "-r", self.get_title(), "-b", flag],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    return
+                except OSError:
+                    pass
+        self.show_notification(
+            _("Always on Top requires X11 or your compositor's window menu on Wayland.")
         )
-        self.macro_store.save_macro(entry)
-        self.show_notification(_("Saved '{name}' to Macro Library").format(name=name))
+
+    def trigger_boss_key(self) -> None:
+        if not self.sync_bridge.request_boss_key(True):
+            self.apply_boss_key(True)
+
+    def apply_boss_key(self, hidden: bool) -> None:
+        if hidden:
+            self.minimize()
+        else:
+            self.present()
 
     def selected_display_mode(self):
         mode = startup_display_mode(self.preferences)
@@ -1365,6 +1474,9 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
     def _on_close_request(self, _window) -> bool:
         if self._is_closing:
+            return True
+        if self.profiles.edit and self.profiles.dirty():
+            self.request_cancel_profile(on_resolved=self.close)
             return True
         if not self.preferences.get_boolean("emulator-confirm-close"):
             self.request_shutdown()

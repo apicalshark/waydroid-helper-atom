@@ -132,9 +132,13 @@ class GamepadPreview(Adw.PreferencesPage):
         axes = self.inputs.axes
         self.diagram.set_state(self.inputs.buttons, (*axes[:4], 0, 0))
         for i, value in enumerate(axes[4:]):
-            if self.trigger_labels[i].get_text() != str(value):
-                self.trigger_labels[i].set_text(str(value))
-                self.meters[i].set_fraction(value / 32767)
-            coords = f"{axes[2 * i]}, {axes[2 * i + 1]}"
+            frac = max(0.0, min(1.0, value / 32767.0))
+            trig_text = f"{round(frac * 100)}%"
+            if self.trigger_labels[i].get_text() != trig_text:
+                self.trigger_labels[i].set_text(trig_text)
+                self.meters[i].set_fraction(frac)
+            x_pct = max(-100, min(100, round(axes[2 * i] / 32767.0 * 100)))
+            y_pct = max(-100, min(100, round(axes[2 * i + 1] / 32767.0 * 100)))
+            coords = f"X {x_pct:+d}%, Y {y_pct:+d}%"
             if self.stick_labels[i].get_text() != coords:
                 self.stick_labels[i].set_text(coords)

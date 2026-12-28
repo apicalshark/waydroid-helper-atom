@@ -84,7 +84,11 @@ class MappingProfilesDialog(EmulatorPreferences):
             self.import_layout,
         )
         self.monitor_handlers = []
-        monitor = window.gamepad.monitor if self.kind == "gamepad" else None
+        monitor = (
+            window.gamepad.monitor
+            if (self.kind == "gamepad" and window.gamepad is not None)
+            else None
+        )
         if monitor:
             for signal in ("device-connected", "device-disconnected"):
                 self.monitor_handlers.append(
@@ -94,8 +98,9 @@ class MappingProfilesDialog(EmulatorPreferences):
         def disconnect_monitor(*_):
             if self.device_settings:
                 self.device_settings.close()
-            for handler in self.monitor_handlers:
-                monitor.disconnect(handler)
+            if monitor is not None:
+                for handler in self.monitor_handlers:
+                    monitor.disconnect(handler)
 
         self.on_dismissed(disconnect_monitor)
         self.refresh()
@@ -103,7 +108,14 @@ class MappingProfilesDialog(EmulatorPreferences):
     def devices_changed(self):
         if self.kind != "gamepad":
             return
-        gamepad = self.parent_window.gamepad
+        gamepad = getattr(self.parent_window, "gamepad", None)
+        if gamepad is None:
+            for row in self.device_rows.values():
+                self.status.remove(row)
+            self.device_rows.clear()
+            self.status.set_subtitle(_("Gamepad bindings require libmanette 0.2"))
+            self.status.set_enable_expansion(False)
+            return
         had_devices = bool(self.device_rows)
         # Keep row identity across hotplug and profile refreshes. Two gamepads
         # may have the same display name but always open their own settings.
@@ -220,7 +232,7 @@ class MappingProfilesDialog(EmulatorPreferences):
                 _("Open file location"),
                 "folder-open-symbolic",
                 lambda key: Gtk.FileLauncher.new(Gio.File.new_for_path(str(lib.folder))).launch(
-                    self, None, None, None
+                    self.parent_window, None, None, None
                 ),
             )
             option(_("Delete"), "user-trash-symbolic", self.delete)
