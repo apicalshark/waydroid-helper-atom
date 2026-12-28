@@ -194,6 +194,7 @@ class EmulatorTabs:
                     valign=Gtk.Align.CENTER,
                     focus_on_click=False,
                 )
+                set_accessible_label(close, _("Close %s") % page.get_title())
                 close.add_css_class("flat")
                 close.add_css_class("circular")
                 close.connect("clicked", lambda _button, p=page: self._menu_action(p, True))

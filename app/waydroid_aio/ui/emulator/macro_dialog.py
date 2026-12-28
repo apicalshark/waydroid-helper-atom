@@ -17,21 +17,11 @@ from waydroid_aio.core.macro_store import (
     merge_macro_recordings,
     normalize_hotkey,
 )
+from waydroid_aio.ui.a11y import set_accessible_label
+from waydroid_aio.ui.dialogs import escape_markup, present_toast
+from waydroid_aio.ui.shortcuts import reserved_macro_hotkeys
 
-_RESERVED_EMULATOR_HOTKEYS = frozenset(
-    {
-        "F1",
-        "F9",
-        "Shift+F9",
-        "F11",
-        "Ctrl+0",
-        "Alt+G",
-        "Ctrl+Tab",
-        "Ctrl+Shift+Tab",
-        "Ctrl+Shift+S",
-        "Ctrl+Alt+H",
-    }
-)
+_RESERVED_EMULATOR_HOTKEYS = reserved_macro_hotkeys()
 
 _MODIFIER_KEYVALS = frozenset(
     {
@@ -187,6 +177,7 @@ class MacroSettingsDialog(Adw.Dialog):
             valign=Gtk.Align.CENTER,
             visible=bool(self._captured_hotkey),
         )
+        set_accessible_label(self._clear_hotkey_btn, _("Clear Hotkey"))
         self._clear_hotkey_btn.add_css_class("flat")
         self._clear_hotkey_btn.connect("clicked", self._on_clear_hotkey)
         self.hotkey_row.add_suffix(self._capture_btn)
@@ -204,7 +195,7 @@ class MacroSettingsDialog(Adw.Dialog):
         key_ctrl.connect("key-pressed", self._on_key_pressed)
         self.add_controller(key_ctrl)
 
-        playback = Adw.PreferencesGroup(title=_("Playback & Scheduling"))
+        playback = Adw.PreferencesGroup(title=escape_markup(_("Playback & Scheduling")))
         self.loop_row = Adw.SwitchRow(
             title=_("Infinite Loop"),
             subtitle=_("Repeat until manually stopped or duration limit is reached"),
@@ -363,6 +354,7 @@ class MacroLibraryDialog(Adw.Dialog):
                 icon_name="media-record-symbolic",
                 tooltip_text=_("Record New Macro"),
             )
+            set_accessible_label(rec_btn, _("Record New Macro"))
             rec_btn.connect("clicked", self._on_record_clicked)
             hb.pack_start(rec_btn)
 
@@ -370,6 +362,7 @@ class MacroLibraryDialog(Adw.Dialog):
             icon_name="document-open-symbolic",
             tooltip_text=_("Import Macro JSON…"),
         )
+        set_accessible_label(import_btn, _("Import Macro JSON"))
         import_btn.connect("clicked", self._on_import_clicked)
         hb.pack_start(import_btn)
 
@@ -378,6 +371,7 @@ class MacroLibraryDialog(Adw.Dialog):
             tooltip_text=_("Merge Macros…"),
             sensitive=False,
         )
+        set_accessible_label(self._merge_btn, _("Merge Macros"))
         self._merge_btn.connect("clicked", self._on_merge_clicked)
         hb.pack_end(self._merge_btn)
         tv.add_top_bar(hb)
@@ -461,6 +455,7 @@ class MacroLibraryDialog(Adw.Dialog):
                     tooltip_text=_("Play Macro"),
                     valign=Gtk.Align.CENTER,
                 )
+                set_accessible_label(play_btn, _("Play Macro"))
                 play_btn.add_css_class("flat")
                 play_btn.connect("clicked", lambda _b, m=macro: self._play(m))
                 row.add_suffix(play_btn)
@@ -470,6 +465,7 @@ class MacroLibraryDialog(Adw.Dialog):
                 tooltip_text=_("Edit Macro Settings"),
                 valign=Gtk.Align.CENTER,
             )
+            set_accessible_label(edit_btn, _("Edit Macro Settings"))
             edit_btn.add_css_class("flat")
             edit_btn.connect("clicked", lambda _b, m=macro: self._edit_macro(m))
             row.add_suffix(edit_btn)
@@ -479,6 +475,7 @@ class MacroLibraryDialog(Adw.Dialog):
                 tooltip_text=_("Duplicate Macro"),
                 valign=Gtk.Align.CENTER,
             )
+            set_accessible_label(dup_btn, _("Duplicate Macro"))
             dup_btn.add_css_class("flat")
             dup_btn.connect("clicked", lambda _b, m=macro: self._duplicate_macro(m))
             row.add_suffix(dup_btn)
@@ -488,6 +485,7 @@ class MacroLibraryDialog(Adw.Dialog):
                 tooltip_text=_("Export Macro JSON…"),
                 valign=Gtk.Align.CENTER,
             )
+            set_accessible_label(export_btn, _("Export Macro JSON"))
             export_btn.add_css_class("flat")
             export_btn.connect("clicked", lambda _b, m=macro: self._export_macro(m))
             row.add_suffix(export_btn)
@@ -497,6 +495,7 @@ class MacroLibraryDialog(Adw.Dialog):
                 tooltip_text=_("Delete Macro"),
                 valign=Gtk.Align.CENTER,
             )
+            set_accessible_label(del_btn, _("Delete Macro"))
             del_btn.add_css_class("flat")
             del_btn.connect(
                 "clicked", lambda _b, mid=macro.id, nm=macro.name: self._confirm_delete(mid, nm)
@@ -517,8 +516,9 @@ class MacroLibraryDialog(Adw.Dialog):
         self.store.save_macro(copy_entry)
         self.refresh()
         self._notify_changed()
-        self._toast_overlay.add_toast(
-            Adw.Toast.new(_("Duplicated macro '{name}'").format(name=macro.name))
+        present_toast(
+            self._toast_overlay,
+            _("Duplicated macro '{name}'").format(name=macro.name),
         )
 
     def _on_import_clicked(self, _btn: Gtk.Button) -> None:
@@ -558,12 +558,15 @@ class MacroLibraryDialog(Adw.Dialog):
                 self.store.save_macro(entry)
                 self.refresh()
                 self._notify_changed()
-                self._toast_overlay.add_toast(
-                    Adw.Toast.new(_("Imported macro '{name}'").format(name=entry.name))
+                present_toast(
+                    self._toast_overlay,
+                    _("Imported macro '{name}'").format(name=entry.name),
                 )
             except Exception as exc:
-                self._toast_overlay.add_toast(
-                    Adw.Toast.new(_("Import failed: {err}").format(err=exc))
+                present_toast(
+                    self._toast_overlay,
+                    _("Import failed: {err}").format(err=exc),
+                    assertive=True,
                 )
 
         dialog.open(self._parent, None, _done)
@@ -587,12 +590,15 @@ class MacroLibraryDialog(Adw.Dialog):
                     json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
                     encoding="utf-8",
                 )
-                self._toast_overlay.add_toast(
-                    Adw.Toast.new(_("Exported '{name}'").format(name=macro.name))
+                present_toast(
+                    self._toast_overlay,
+                    _("Exported '{name}'").format(name=macro.name),
                 )
             except OSError as exc:
-                self._toast_overlay.add_toast(
-                    Adw.Toast.new(_("Export failed: {err}").format(err=exc))
+                present_toast(
+                    self._toast_overlay,
+                    _("Export failed: {err}").format(err=exc),
+                    assertive=True,
                 )
 
         dialog.save(self._parent, None, _done)
@@ -659,12 +665,13 @@ class MacroLibraryDialog(Adw.Dialog):
                 self.store.save_macro(merged)
                 self.refresh()
                 self._notify_changed()
-                self._toast_overlay.add_toast(
-                    Adw.Toast.new(_("Created merged macro '{name}'").format(name=merged.name))
+                present_toast(
+                    self._toast_overlay,
+                    _("Created merged macro '{name}'").format(name=merged.name),
                 )
                 dlg.close()
             except ValueError as exc:
-                merge_toasts.add_toast(Adw.Toast.new(str(exc)))
+                present_toast(merge_toasts, str(exc), assertive=True)
 
         merge_btn.connect("clicked", _do_merge)
         btn_box.append(cancel_btn)
@@ -680,8 +687,9 @@ class MacroLibraryDialog(Adw.Dialog):
             self.store.save_macro(updated)
             self.refresh()
             self._notify_changed()
-            self._toast_overlay.add_toast(
-                Adw.Toast.new(_("Updated macro '{name}'").format(name=updated.name))
+            present_toast(
+                self._toast_overlay,
+                _("Updated macro '{name}'").format(name=updated.name),
             )
 
         dlg = MacroSettingsDialog(macro, on_save=_save, existing_macros=self._macros)
@@ -708,8 +716,9 @@ class MacroLibraryDialog(Adw.Dialog):
                 self.store.delete_macro(macro_id)
                 self.refresh()
                 self._notify_changed()
-                self._toast_overlay.add_toast(
-                    Adw.Toast.new(_("Deleted macro '{name}'").format(name=name))
+                present_toast(
+                    self._toast_overlay,
+                    _("Deleted macro '{name}'").format(name=name),
                 )
 
         dlg.connect("response", on_resp)

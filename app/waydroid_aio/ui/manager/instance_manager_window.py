@@ -22,7 +22,7 @@ from waydroid_aio.core.atomic_fs import atomic_write_json, backup_corrupt_file, 
 from waydroid_aio.core.bridge_client import BridgeClient, BridgeError
 from waydroid_aio.core.diagnostics_service import detect_binder_support
 from waydroid_aio.core.gsf_service import GsfTarget
-from waydroid_aio.core.host import bundled_tool_path
+from waydroid_aio.core.host import bundled_tool_path, host_data_dir
 from waydroid_aio.core.instance_service import InstanceService, SessionState
 from waydroid_aio.core.instance_store import (
     InstanceConfig,
@@ -46,7 +46,7 @@ from .extension_view import ExtensionView
 from .gsf_dialog import GsfDialog
 from .instance_row import InstanceRow
 from .new_instance_dialog import NewInstanceDialog
-from .setup_wizard_dialog import SetupWizardDialog
+from .setup_wizard_dialog import SetupWizardDialog, SetupWizardOutcome
 
 
 class InstanceManagerWindow(Adw.ApplicationWindow):
@@ -76,6 +76,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         self._busy_tokens: dict[str, str] = {}
         self._selected_ids: set[str] = set()
         self._search_text: str = ""
+        self._tab_search_queries: dict[str, str] = {"instances": "", "extensions": ""}
+        self._syncing_search_entry: bool = False
+        self._active_tab_name: str = "instances"
         self._probing_status: bool = False
         self._probe_gen: int = 0
         self._status_poll_id: int = 0
@@ -167,6 +170,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             ("stop-all", lambda *_: asyncio.create_task(self.stop_all_running())),
             ("arrange-windows", lambda *_: self.open_arrange_windows_dialog()),
             ("boss-key", lambda *_: self.toggle_boss_key()),
+            ("restore-synced-windows", lambda *_: self.restore_synced_windows()),
             ("download-images", lambda *_: self.open_base_image_dialog()),
             ("refresh", lambda *_: asyncio.create_task(self.probe_all_status())),
             ("search", lambda *_: self._toggle_search()),
@@ -202,6 +206,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         row = self._rows.get(instance_id)
         if row is not None:
             row.set_busy(bool(label), label)
+        self._update_batch_button()
 
     def _is_instance_busy(self, instance_id: str) -> bool:
         return instance_id in self._busy_tokens
@@ -260,6 +265,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         sel_section.append(_("Stop All Running"), "manager.stop-all")
         sel_section.append(_("Arrange Emulator Windows…"), "manager.arrange-windows")
         sel_section.append(_("Boss Key (Hide / Restore Windows)"), "manager.boss-key")
+        sel_section.append(_("Restore Synced Windows"), "manager.restore-synced-windows")
         sel_section.append(_("Refresh Status"), "manager.refresh")
         primary_menu.append_section(None, sel_section)
 
@@ -363,6 +369,7 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             self.store,
             self.bridge,
             on_toast=self.show_toast,
+            on_bwrap_status=self._on_bwrap_status_changed,
         )
         page_ext = self.view_stack.add_titled(self.extension_view, "extensions", _("Extensions"))
         page_ext.set_icon_name("application-x-addon-symbolic")
@@ -453,6 +460,26 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             if callable(cb):
                 cb()
 
+    def _on_bwrap_status_changed(self, available: bool, detail: str) -> None:
+        if available:
+            self._clear_banner("bwrap")
+            return
+        self._set_banner(
+            "bwrap",
+            priority=45,
+            title=_(
+                "Bubblewrap (bwrap) sandbox unavailable ({detail}) — extension builds are disabled."
+            ).format(detail=detail or _("not found")),
+            button_label=_("Re-check"),
+            callback=lambda: asyncio.create_task(self.extension_view._recheck_bwrap_async()),
+        )
+
+    def handle_select_tab(self, tab_name: str) -> None:
+        """Select a top-level Instance Manager tab (`instances`, `extensions`, or `pool`)."""
+        normalized = (tab_name or "").strip().lower()
+        if normalized in ("instances", "extensions", "pool") and hasattr(self, "view_stack"):
+            self.view_stack.set_visible_child_name(normalized)
+
     def _on_cancel_archive(self, _btn: Gtk.Button) -> None:
         if self._archive_cancel_event is not None:
             self._archive_cancel_event.set()
@@ -540,13 +567,21 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         self.instances_group = Adw.PreferencesGroup(title=_("Android Instances"))
         content_box.append(self.instances_group)
 
-        # Empty search state
+        # Empty search/filter state with Reset Filters recovery action
         self.empty_status = Adw.StatusPage(
             icon_name="system-search-symbolic",
             title=_("No Matching Android Instances"),
-            description=_("Try a different search query or create a new Android Instance."),
+            description=_("Try a different search query or reset active filters."),
             visible=False,
         )
+        self._reset_filters_btn = Gtk.Button(
+            label=_("Reset Filters"),
+            halign=Gtk.Align.CENTER,
+            visible=False,
+        )
+        self._reset_filters_btn.add_css_class("pill")
+        self._reset_filters_btn.connect("clicked", lambda *_: self._reset_instance_filters())
+        self.empty_status.set_child(self._reset_filters_btn)
         content_box.append(self.empty_status)
 
         clamp.set_child(content_box)
@@ -712,19 +747,30 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         body.append(intro)
 
         cmd_frame = Gtk.Frame()
+        cmd_scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+            min_content_height=96,
+            max_content_height=180,
+            propagate_natural_height=True,
+            hexpand=True,
+        )
         cmd_buf = Gtk.TextBuffer()
         cmd_buf.set_text(fix_cmd)
         cmd_view = Gtk.TextView(
             buffer=cmd_buf,
             editable=False,
+            cursor_visible=False,
             monospace=True,
-            wrap_mode=Gtk.WrapMode.CHAR,
+            wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            accepts_tab=False,
             margin_top=8,
             margin_bottom=8,
             margin_start=10,
             margin_end=10,
         )
-        cmd_frame.set_child(cmd_view)
+        cmd_scroll.set_child(cmd_view)
+        cmd_frame.set_child(cmd_scroll)
         body.append(cmd_frame)
 
         remove_note = Gtk.Label(
@@ -762,7 +808,13 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         btn_row.append(dismiss_btn)
 
         body.append(btn_row)
-        tv.set_content(body)
+        body_scroll = Gtk.ScrolledWindow(
+            hscrollbar_policy=Gtk.PolicyType.NEVER,
+            vscrollbar_policy=Gtk.PolicyType.AUTOMATIC,
+            propagate_natural_height=True,
+        )
+        body_scroll.set_child(body)
+        tv.set_content(body_scroll)
         dialog.set_child(tv)
         dialog.present(self)
 
@@ -772,11 +824,35 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         present_toast(self.toast_overlay, message)
 
     def _on_search_changed(self, entry: Gtk.SearchEntry) -> None:
+        if self._syncing_search_entry:
+            return
         query = entry.get_text()
-        if self.view_stack.get_visible_child_name() == "extensions":
+        active_tab = (
+            self.view_stack.get_visible_child_name() if hasattr(self, "view_stack") else "instances"
+        )
+        if active_tab == "extensions":
+            self._tab_search_queries["extensions"] = query
             self.extension_view.set_search_query(query)
             return
+        self._tab_search_queries["instances"] = query
         self._search_text = query.strip().casefold()
+        self._apply_search_filter()
+
+    def _reset_instance_filters(self) -> None:
+        self._search_text = ""
+        self._tab_search_queries["instances"] = ""
+        self._status_filter = "all"
+        if hasattr(self, "_status_filter_dd"):
+            self._status_filter_dd.set_selected(0)
+        if hasattr(self, "search_entry") and (
+            not hasattr(self, "view_stack")
+            or self.view_stack.get_visible_child_name() == "instances"
+        ):
+            self._syncing_search_entry = True
+            try:
+                self.search_entry.set_text("")
+            finally:
+                self._syncing_search_entry = False
         self._apply_search_filter()
 
     def _on_filter_or_sort_changed(self, *_args) -> None:
@@ -817,6 +893,20 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 row.set_selected(False, notify=False)
         self.instances_group.set_visible(visible_count > 0)
         self.empty_status.set_visible(visible_count == 0)
+        filters_active = bool(self._search_text) or status_filter != "all"
+        if hasattr(self, "_reset_filters_btn"):
+            self._reset_filters_btn.set_visible(filters_active and visible_count == 0)
+        if visible_count == 0:
+            if filters_active:
+                self.empty_status.set_title(_("No Matching Android Instances"))
+                self.empty_status.set_description(
+                    _("No Android Instances match the active search or status filter.")
+                )
+            else:
+                self.empty_status.set_title(_("No Android Instances"))
+                self.empty_status.set_description(
+                    _("Create a new Android Instance to get started.")
+                )
         self._update_batch_button()
 
     # --- Instance list ---
@@ -916,15 +1006,11 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         from waydroid_aio.core.host import bundled_tool_path
 
         try:
-            xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
-            target_dir = (
-                Path(xdg_data) / "applications"
-                if xdg_data
-                else Path.home() / ".local" / "share" / "applications"
-            )
+            target_dir = host_data_dir() / "applications"
             target_dir.mkdir(parents=True, exist_ok=True)
             safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", cfg.id.strip() or "default")
-            launcher_bin = bundled_tool_path("waydroid-aio")
+            appimage_bin = os.environ.get("APPIMAGE", "").strip()
+            launcher_bin = appimage_bin or bundled_tool_path("waydroid-aio")
             if launcher_bin:
                 exec_cmd = (
                     f"{shlex.quote(launcher_bin)} --emulator --instance {shlex.quote(cfg.id)}"
@@ -952,6 +1038,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             self.show_toast(_("Could not export shortcut: {err}").format(err=exc))
 
     def confirm_reset_instance(self, cfg: InstanceConfig) -> None:
+        if self._is_instance_busy(cfg.id):
+            self.show_toast(_("{name} is currently busy.").format(name=cfg.name))
+            return
         if self._running_map.get(cfg.id, (False, None))[0]:
             self.show_toast(_("Stop {name} before resetting its data.").format(name=cfg.name))
             return
@@ -1003,7 +1092,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             self._running_map.get(iid, (False, None))[0] and not self._is_instance_busy(iid)
             for iid in self._selected_ids
         )
-        has_deletable_sel = any(iid != "default" for iid in self._selected_ids)
+        has_deletable_sel = any(
+            iid != "default" and not self._is_instance_busy(iid) for iid in self._selected_ids
+        )
         on_instances_tab = (
             not hasattr(self, "view_stack")
             or self.view_stack.get_visible_child_name() == "instances"
@@ -1046,11 +1137,26 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         )
         dialog.present(self)
 
-    def _on_setup_wizard_finished(self, created: InstanceConfig | None) -> None:
+    def _on_setup_wizard_finished(
+        self, outcome: SetupWizardOutcome | InstanceConfig | None
+    ) -> None:
         self._write_pref("setup_wizard_done", True)
         self._refresh_image_pool_ui()
-        if created is not None:
-            self._on_instance_created(created)
+        if isinstance(outcome, SetupWizardOutcome):
+            if outcome.instance is not None:
+                self.refresh_instances()
+                if outcome.created:
+                    self.show_toast(
+                        _("Created Android Instance '{name}' (slot {slot})").format(
+                            name=outcome.instance.name, slot=outcome.instance.slot
+                        )
+                    )
+                elif outcome.modified:
+                    self.show_toast(
+                        _("Updated Android Instance '{name}'").format(name=outcome.instance.name)
+                    )
+        elif outcome is not None:
+            self._on_instance_created(outcome)
 
     def _on_close_request(self, *_args) -> bool:
         self._save_window_geometry()
@@ -1174,6 +1280,15 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             if self._boss_hidden
             else _("Boss Key: restored Emulator Windows")
         )
+
+    def restore_synced_windows(self) -> None:
+        """Explicit recovery action to restore all Boss-Key-hidden Emulator Windows."""
+        self._boss_hidden = False
+        sent = self._sync_bus.send_window_command("boss_key", hidden=False)
+        if not sent:
+            self.show_toast(_("No running Emulator Windows are connected to Sync Group."))
+            return
+        self.show_toast(_("Restored synced Emulator Windows"))
 
     def _should_poll_status(self) -> bool:
         if not self.get_mapped() or not self.is_active():
@@ -1337,7 +1452,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         targets = [
             cfg
             for cfg in self.store.list_instances()
-            if cfg.id in self._selected_ids and cfg.id != "default"
+            if cfg.id in self._selected_ids
+            and cfg.id != "default"
+            and not self._is_instance_busy(cfg.id)
         ]
         if not targets:
             self.show_toast(_("Select one or more non-default Android Instances to delete"))
@@ -1379,6 +1496,10 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
     ) -> None:
         """Start one or more Android Instances with a single Host Bridge elevation."""
         if not instances:
+            return
+        instances = [cfg for cfg in instances if not self._is_instance_busy(cfg.id)]
+        if not instances:
+            self.show_toast(_("Selected Android Instances are currently busy."))
             return
         missing = [cfg for cfg in instances if not self.store.has_images_for(cfg.id)]
         if missing:
@@ -1570,6 +1691,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
     def confirm_delete_instance(self, cfg: InstanceConfig) -> None:
         if cfg.id == "default":
             self.show_toast(_("The default Android Instance cannot be deleted."))
+            return
+        if self._is_instance_busy(cfg.id):
+            self.show_toast(_("{name} is currently busy.").format(name=cfg.name))
             return
         dialog = Adw.AlertDialog(
             heading=_("Delete '{name}'?").format(name=cfg.name),
@@ -1905,12 +2029,15 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             )
             dialog.add_response("cancel", _("Cancel"))
             for inst in instances:
-                dialog.add_response(inst.id, _("Start {name}").format(name=inst.name))
+                dialog.add_response(f"inst:{inst.id}", _("Start {name}").format(name=inst.name))
             dialog.set_close_response("cancel")
 
             def on_pick_start(_dlg: Adw.AlertDialog, response: str) -> None:
+                if not response.startswith("inst:"):
+                    return
+                picked_id = response[len("inst:") :]
                 for inst in instances:
-                    if inst.id == response:
+                    if inst.id == picked_id:
                         asyncio.create_task(self.start_instances([inst], open_packages=packages))
                         break
 
@@ -1948,12 +2075,15 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         )
         dialog.add_response("cancel", _("Cancel"))
         for cfg, _ip in running:
-            dialog.add_response(cfg.id, cfg.name)
+            dialog.add_response(f"inst:{cfg.id}", cfg.name)
         dialog.set_close_response("cancel")
 
         def on_response(_dlg: Adw.AlertDialog, response: str) -> None:
+            if not response.startswith("inst:"):
+                return
+            picked_id = response[len("inst:") :]
             for cfg, ip in running:
-                if cfg.id == response:
+                if cfg.id == picked_id:
                     asyncio.create_task(_install_all(f"{ip}:5555", cfg.name))
                     break
 
@@ -1965,16 +2095,32 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         asyncio.create_task(self.start_instances([cfg], open_packages=packages))
 
     def _on_tab_changed(self, stack: Adw.ViewStack, _pspec) -> None:
-        visible = stack.get_visible_child_name()
+        prev_tab = self._active_tab_name
+        visible = stack.get_visible_child_name() or "instances"
+        if prev_tab in ("instances", "extensions"):
+            self._tab_search_queries[prev_tab] = self.search_entry.get_text()
+        self._active_tab_name = visible
         searchable = visible in ("instances", "extensions")
         self.search_toggle.set_visible(searchable)
         self.search_bar.set_key_capture_widget(self if searchable else None)
         if visible == "extensions":
+            restored = self._tab_search_queries.get("extensions", "")
             self.search_entry.set_placeholder_text(_("Search Extensions…"))
-            self.extension_view.set_search_query(self.search_entry.get_text())
+            self._syncing_search_entry = True
+            try:
+                self.search_entry.set_text(restored)
+            finally:
+                self._syncing_search_entry = False
+            self.extension_view.set_search_query(restored)
         elif visible == "instances":
+            restored = self._tab_search_queries.get("instances", "")
             self.search_entry.set_placeholder_text(_("Search Android Instances…"))
-            self._search_text = self.search_entry.get_text().strip().casefold()
+            self._syncing_search_entry = True
+            try:
+                self.search_entry.set_text(restored)
+            finally:
+                self._syncing_search_entry = False
+            self._search_text = restored.strip().casefold()
             self._apply_search_filter()
             self._schedule_status_probe()
         elif self.search_toggle.get_active():

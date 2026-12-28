@@ -30,7 +30,12 @@ from waydroid_aio.core.boot_state import (
 from waydroid_aio.core.bridge_client import BridgeClient
 from waydroid_aio.core.eco_mode import EcoModeController, apply_fps_limit
 from waydroid_aio.core.extensions.repository import ExtensionRepository
-from waydroid_aio.core.host import bundled_tool_path, host_command, host_environment
+from waydroid_aio.core.host import (
+    bundled_tool_path,
+    host_command,
+    host_environment,
+    supports_x11_window_control,
+)
 from waydroid_aio.core.instance_service import SessionState
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
 from waydroid_aio.core.log import logger
@@ -63,7 +68,7 @@ from waydroid_aio.engine.mapping_window_base import MappingWindowBase
 from waydroid_aio.engine.viewport import EmulatorViewport
 from waydroid_aio.ui.a11y import set_accessible_label
 from waydroid_aio.ui.diagnostics_dialog import DiagnosticsDialog
-from waydroid_aio.ui.dialogs import present_toast
+from waydroid_aio.ui.dialogs import present_toast, show_error_dialog
 from waydroid_aio.ui.manager.gsf_dialog import GsfDialog
 from waydroid_aio.ui.shortcuts import (
     EMULATOR_SHORTCUTS,
@@ -122,8 +127,25 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
     def build_canvas(self, overlay: Gtk.Overlay) -> None:
         self.session = EmbeddedSession(instance_id=self.instance_id, slot=self.slot)
-        self.edit_shade = Gtk.Box(can_target=False, visible=False)
+        self.edit_shade = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            can_target=False,
+            visible=False,
+            valign=Gtk.Align.FILL,
+            halign=Gtk.Align.FILL,
+        )
         self.edit_shade.add_css_class("osd")
+        self.edit_empty_hint = Gtk.Label(
+            label=_("Right-click anywhere or click Add Control to place your first control."),
+            halign=Gtk.Align.CENTER,
+            valign=Gtk.Align.CENTER,
+            hexpand=True,
+            vexpand=True,
+            wrap=True,
+            visible=False,
+        )
+        self.edit_empty_hint.add_css_class("title-3")
+        self.edit_shade.append(self.edit_empty_hint)
         overlay.add_overlay(self.edit_shade)
         self.fixed.set_visible(False)
         overlay.add_overlay(self.fixed)
@@ -209,7 +231,6 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             instance_id=self.instance_id,
             instance_name=self.instance_name,
             slot=self.slot,
-            on_state_changed=self._on_sync_state_changed,
             on_status_changed=self._on_sync_status_changed,
         )
         self.toolbar = EmulatorToolbar(self)
@@ -333,6 +354,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         )
         self.exit_fullscreen.add_css_class("osd")
         self.exit_fullscreen.add_css_class("circular")
+        set_accessible_label(self.exit_fullscreen, _("Exit Fullscreen"))
         self.exit_fullscreen.connect("clicked", lambda *_: self.toggle_fullscreen())
         frame.add_overlay(self.exit_fullscreen)
 
@@ -1292,20 +1314,26 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         if cfg is None:
             return
         self.instance_config = cfg
-        if cfg.cpu_cores or cfg.ram_limit_mb:
+        if cfg.cpu_cores or cfg.ram_limit_mb or self._eco_mode:
             try:
                 await self.bridge.apply_limits(
                     self.slot,
                     cpu_cores=cfg.cpu_cores,
                     ram_mb=cfg.ram_limit_mb,
                     eco=self._eco_mode,
+                    eco_cpu_quota=cfg.eco_cpu_quota if self._eco_mode else None,
                 )
             except Exception as exc:
                 logger.warning("Could not reapply saved CPU/RAM limits on boot: %s", exc)
-        if cfg.fps_limit and cfg.fps_limit > 0:
-            ok, msg = await apply_fps_limit(serial, cfg.fps_limit)
+        effective_fps = (
+            cfg.eco_fps_limit
+            if (self._eco_mode and cfg.eco_fps_limit and cfg.eco_fps_limit > 0)
+            else cfg.fps_limit
+        )
+        if effective_fps and effective_fps > 0:
+            ok, msg = await apply_fps_limit(serial, effective_fps)
             if not ok:
-                logger.debug("Saved FPS limit %s not applied: %s", cfg.fps_limit, msg)
+                logger.debug("Saved FPS limit %s not applied: %s", effective_fps, msg)
 
     def _sync_transfer_banner(self) -> None:
         active = self.transfer_coordinator.active_tasks
@@ -1322,11 +1350,15 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         if failed:
             task = failed[-1]
             self._transfer_banner_task_id = task.id
-            self._transfer_banner_mode = "dismiss"
+            if task.retryable:
+                self._transfer_banner_mode = "retry"
+                self.transfer_banner.set_button_label(_("Retry"))
+            else:
+                self._transfer_banner_mode = "dismiss"
+                self.transfer_banner.set_button_label(_("Dismiss"))
             self.transfer_banner.set_title(
                 _("Transfer failed: {label} — {err}").format(label=task.label, err=task.error)
             )
-            self.transfer_banner.set_button_label(_("Dismiss"))
             self.transfer_banner.set_revealed(True)
             return
         self._transfer_banner_task_id = None
@@ -1336,6 +1368,11 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
     def _on_transfer_banner_action(self, *_args) -> None:
         if self._transfer_banner_mode == "cancel" and self._transfer_banner_task_id:
             self.transfer_coordinator.cancel_task(self._transfer_banner_task_id)
+        elif self._transfer_banner_mode == "retry" and self._transfer_banner_task_id:
+            retried = self.transfer_coordinator.retry_task(self._transfer_banner_task_id)
+            if retried is None:
+                self.transfer_coordinator.clear_finished()
+                self.transfer_banner.set_revealed(False)
         elif self._transfer_banner_mode == "dismiss":
             self.transfer_coordinator.clear_finished()
             self.transfer_banner.set_revealed(False)
@@ -1351,7 +1388,23 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             self.show_notification(_("Exported to {path}").format(path=task.destination))
 
     def _on_transfer_failed(self, task) -> None:
-        self.show_notification(_("{label} failed: {err}").format(label=task.label, err=task.error))
+        detail = getattr(task, "error_detail", "") or ""
+        if detail:
+
+            def _show_details() -> None:
+                show_error_dialog(
+                    self,
+                    heading=_("{label} Failed").format(label=task.label),
+                    body=task.error,
+                    detail=detail,
+                )
+
+            self.show_notification(
+                _("{label} failed: {err}").format(label=task.label, err=task.error),
+                duration_ms=5000,
+                action_label=_("Details"),
+                on_action=_show_details,
+            )
 
     def _persist_display_mode_to_store(self, mode) -> None:
         if self.instance_config is not None:
@@ -1485,6 +1538,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
     def toggle_pause_recording(self) -> None:
         paused = self.tools.toggle_pause_recording()
+        if paused is None:
+            return
         self.show_notification(_("Recording paused") if paused else _("Recording resumed"))
 
     def open_recording_settings(self) -> None:
@@ -1605,8 +1660,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 if callable(on_resolved):
                     on_resolved()
             elif response == "save":
-                if self.finish_profile(True) and callable(on_resolved):
-                    on_resolved()
+                self.toolbar.editor.request_save(on_saved=on_resolved)
 
         dialog.connect("response", _respond)
         dialog.present(self)
@@ -1691,14 +1745,17 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             instance_cfg=self.instance_config,
             bridge=self.bridge,
             on_open_diagnostics=self.open_diagnostics,
+            on_open_extensions=lambda: self.open_instance_manager(tab="extensions"),
         )
         dialog.present(self)
 
-    def open_instance_manager(self) -> None:
+    def open_instance_manager(self, *, tab: str | None = None) -> None:
         from waydroid_aio.entrypoint import clean_owned_graphics_env
 
         launcher_bin = bundled_tool_path("waydroid-aio")
         argv = [launcher_bin] if launcher_bin else [sys.executable, sys.argv[0]]
+        if tab:
+            argv.extend(["--tab", tab])
         try:
             launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
             clean_env = clean_owned_graphics_env()
@@ -1877,8 +1934,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         avail_h = max(200, h - chrome_h)
         target_w = min(w, max(360, round(avail_h * map_w / map_h))) if map_h > 0 else w
         self._set_width(target_w)
-        session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
-        if session_type == "x11":
+        if supports_x11_window_control():
             x = int(payload.get("x", 0))
             y = int(payload.get("y", 0))
             self._x11_move_resize(x, y, w, h)
@@ -1907,8 +1963,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 pass
 
     def set_always_on_top(self, enabled: bool) -> bool:
-        session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
-        if session_type == "x11":
+        if supports_x11_window_control():
             import shutil
             import subprocess
 
@@ -1999,6 +2054,18 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self.open_instance_manager()
         return False
 
+    def run_local_action(self, callback) -> None:
+        """Run an async local file action without requiring an active Android connection."""
+
+        async def execute() -> None:
+            try:
+                await callback()
+            except Exception as error:
+                logger.exception("Local emulator action failed")
+                self.show_notification(str(error))
+
+        asyncio.create_task(execute())
+
     def run_device_action(self, callback) -> None:
         if self.server is None or not self.server.connected_event.is_set() or self.restarting:
             self.show_notification(_("Android input is not connected."))
@@ -2065,6 +2132,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self.mini_width = None
         if self.is_fullscreen():
             self.unfullscreen()
+        if self.is_maximized():
+            self.unmaximize()
         self._set_width(self.viewport.DEFAULT_WINDOW_SIZE[0])
 
     def _set_width(self, width, *, dragging: bool = False) -> None:

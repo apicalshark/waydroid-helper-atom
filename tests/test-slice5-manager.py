@@ -291,3 +291,76 @@ def test_slice5_ui_invariants_diagnostics_base_images_extensions_and_manager():
     assert "has_stopped_sel" in mgr_src
     assert "refresh_extensions=True" in mgr_src
     assert "set_runtime_mode" in mgr_src
+
+
+def test_slice4_resolver_clone_inherit_and_manager_dialog_contracts(tmp_path: Path) -> None:
+    from waydroid_aio.core.extensions.models import Extension, Release
+    from waydroid_aio.core.extensions.resolver import recommend_release
+    from waydroid_aio.core.instance_store import InstanceStore
+
+    # 1. recommend_release returns None when no compatible release exists
+    ext = Extension(
+        id="arm-only",
+        name="ARM Only",
+        category="other",
+        releases=(
+            Release(
+                id="r1",
+                version="1.0",
+                package_name="arm-only-1.0",
+                variant="arm64",
+                path="https://example.invalid/arm-only.zip",
+                arch=("arm64",),
+                android_versions=("11",),
+            ),
+        ),
+    )
+    assert recommend_release(ext, "x86_64", "11") is None
+    assert recommend_release(ext, "arm64", "11") is not None
+
+    # 2. clone_instance honors inherit_images_path=False
+    store = InstanceStore(aio_home=tmp_path / "aio")
+    custom_dir = tmp_path / "custom-images"
+    custom_dir.mkdir()
+    src = store.create_instance("Src", images_path=str(custom_dir))
+    inherited = store.clone_instance(src.id, "Inherited", inherit_images_path=True)
+    assert inherited.images_path == str(custom_dir.resolve())
+    cleared = store.clone_instance(src.id, "Cleared", inherit_images_path=False)
+    assert cleared.images_path is None
+
+    # 3. Structural contracts across Slice 4 UI modules
+    root = Path(__file__).resolve().parent.parent
+    mgr_src = (root / "app/waydroid_aio/ui/manager/instance_manager_window.py").read_text(
+        encoding="utf-8"
+    )
+    assert "def handle_select_tab(" in mgr_src
+    assert "def restore_synced_windows(" in mgr_src
+    assert "_tab_search_queries" in mgr_src
+    assert "_reset_filters_btn" in mgr_src
+    assert 'f"inst:{inst.id}"' in mgr_src
+    assert "on_bwrap_status=self._on_bwrap_status_changed" in mgr_src
+
+    ext_src = (root / "app/waydroid_aio/ui/manager/extension_view.py").read_text(encoding="utf-8")
+    assert "_OPERATION_LABELS" in ext_src
+    assert "on_bwrap_status" in ext_src
+    assert "target_rel = recommended" in ext_src
+
+    new_inst_src = (root / "app/waydroid_aio/ui/manager/new_instance_dialog.py").read_text(
+        encoding="utf-8"
+    )
+    assert "_on_source_changed" in new_inst_src
+    assert "inherit_images_path=False" in new_inst_src
+    assert "Adw.Toast.new" not in new_inst_src
+
+    wizard_src = (root / "app/waydroid_aio/ui/manager/setup_wizard_dialog.py").read_text(
+        encoding="utf-8"
+    )
+    assert "class SetupWizardOutcome" in wizard_src
+    assert "DialogTaskTracker" in wizard_src
+    assert 'self.connect("closed", self._on_dialog_closed)' in wizard_src
+    assert "Adw.Toast.new" not in wizard_src
+
+    diag_src = (root / "app/waydroid_aio/ui/diagnostics_dialog.py").read_text(encoding="utf-8")
+    assert "DialogTaskTracker" in diag_src
+    assert "_SUPPORTED_INLINE_FIXES" in diag_src
+    assert "if self._closed or gen != self._refresh_gen:" in diag_src

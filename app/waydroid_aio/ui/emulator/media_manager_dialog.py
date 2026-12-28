@@ -173,6 +173,7 @@ class MediaManagerDialog(Adw.Dialog):
             placeholder_text=_("Search /sdcard…"),
             hexpand=True,
         )
+        set_accessible_label(self._search_entry, _("Search /sdcard"))
         self._search_entry.connect("activate", self._on_search_submitted)
         self._search_entry.connect("search-changed", self._on_search_cleared)
         action_row.append(self._search_entry)
@@ -286,6 +287,7 @@ class MediaManagerDialog(Adw.Dialog):
             placeholder_text=_("Search installed apps…"),
             hexpand=True,
         )
+        set_accessible_label(self._app_search_entry, _("Search installed apps"))
         self._app_search_entry.connect("search-changed", self._on_app_search_changed)
         bar.append(self._app_search_entry)
 
@@ -772,60 +774,69 @@ class MediaManagerDialog(Adw.Dialog):
             )
             row.add_suffix(launch_btn)
 
-            stop_btn = Gtk.Button(
-                icon_name="process-stop-symbolic",
-                tooltip_text=_("Force Stop"),
+            more_btn = Gtk.MenuButton(
+                icon_name="view-more-symbolic",
+                tooltip_text=_("App Actions"),
                 valign=Gtk.Align.CENTER,
             )
-            set_accessible_label(stop_btn, _("Force Stop"))
-            stop_btn.add_css_class("flat")
-            stop_btn.connect(
-                "clicked", lambda _b, a=app: asyncio.create_task(self._force_stop_app(a))
-            )
-            row.add_suffix(stop_btn)
-
-            cache_btn = Gtk.Button(
-                icon_name="edit-clear-symbolic",
-                tooltip_text=_("Clear Cache (preserves login & data)"),
-                valign=Gtk.Align.CENTER,
-            )
-            set_accessible_label(cache_btn, _("Clear Cache"))
-            cache_btn.add_css_class("flat")
-            cache_btn.connect(
-                "clicked", lambda _b, a=app: asyncio.create_task(self._clear_app_cache(a))
-            )
-            row.add_suffix(cache_btn)
-
-            shortcut_btn = Gtk.Button(
-                icon_name="emblem-symbolic-link-symbolic",
-                tooltip_text=_("Export Desktop Shortcut"),
-                valign=Gtk.Align.CENTER,
-            )
-            set_accessible_label(shortcut_btn, _("Export Desktop Shortcut"))
-            shortcut_btn.add_css_class("flat")
-            shortcut_btn.connect("clicked", lambda _b, a=app: self._export_shortcut(a))
-            row.add_suffix(shortcut_btn)
-
-            clear_btn = Gtk.Button(
-                label=_("Clear Data"),
-                valign=Gtk.Align.CENTER,
-            )
-            clear_btn.connect("clicked", lambda _b, a=app: self._confirm_clear_app_data(a))
-            row.add_suffix(clear_btn)
-
-            if not app.is_system:
-                uninst_btn = Gtk.Button(
-                    icon_name="user-trash-symbolic",
-                    tooltip_text=_("Uninstall"),
-                    valign=Gtk.Align.CENTER,
-                )
-                set_accessible_label(uninst_btn, _("Uninstall"))
-                uninst_btn.add_css_class("flat")
-                uninst_btn.connect("clicked", lambda _b, a=app: self._confirm_uninstall_app(a))
-                row.add_suffix(uninst_btn)
+            set_accessible_label(more_btn, _("App Actions"))
+            more_btn.add_css_class("flat")
+            more_btn.set_popover(self._build_app_actions_popover(app))
+            row.add_suffix(more_btn)
 
             self.apps_list.append(row)
         self._apps_stack.set_visible_child_name("list")
+
+    def _build_app_actions_popover(self, app: InstalledApp) -> Gtk.Popover:
+        popover = Gtk.Popover()
+        menu_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=2,
+            margin_top=4,
+            margin_bottom=4,
+            margin_start=4,
+            margin_end=4,
+        )
+
+        def _add_item(
+            label: str, callback: Callable[[], object], *, destructive: bool = False
+        ) -> None:
+            btn = Gtk.Button(label=label, halign=Gtk.Align.FILL)
+            btn.add_css_class("flat")
+            if destructive:
+                btn.add_css_class("destructive-action")
+            lbl = btn.get_child()
+            if isinstance(lbl, Gtk.Label):
+                lbl.set_xalign(0)
+
+            def _on_click(_b: Gtk.Button) -> None:
+                popover.popdown()
+                callback()
+
+            btn.connect("clicked", _on_click)
+            menu_box.append(btn)
+
+        _add_item(_("Force Stop"), lambda: asyncio.create_task(self._force_stop_app(app)))
+        _add_item(
+            _("Clear Cache"),
+            lambda: asyncio.create_task(self._clear_app_cache(app)),
+        )
+        _add_item(_("Export Desktop Shortcut"), lambda: self._export_shortcut(app))
+        menu_box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+        _add_item(
+            _("Clear Data…"),
+            lambda: self._confirm_clear_app_data(app),
+            destructive=True,
+        )
+        if not app.is_system:
+            _add_item(
+                _("Uninstall…"),
+                lambda: self._confirm_uninstall_app(app),
+                destructive=True,
+            )
+
+        popover.set_child(menu_box)
+        return popover
 
     async def _launch_app(self, app: InstalledApp) -> None:
         try:
@@ -886,7 +897,7 @@ class MediaManagerDialog(Adw.Dialog):
                     asyncio.create_task(self._do_mkdir(parent_dir, name))
 
         dialog.connect("response", _respond)
-        dialog.present(self._parent)
+        dialog.present(self)
 
     async def _do_mkdir(self, parent_dir: str, name: str) -> None:
         try:
@@ -916,7 +927,7 @@ class MediaManagerDialog(Adw.Dialog):
                     asyncio.create_task(self._do_rename(remote_path, new_name))
 
         dialog.connect("response", _respond)
-        dialog.present(self._parent)
+        dialog.present(self)
 
     async def _do_rename(self, remote_path: str, new_name: str) -> None:
         try:
@@ -944,7 +955,7 @@ class MediaManagerDialog(Adw.Dialog):
                 asyncio.create_task(self._do_delete([remote_path])) if r == "delete" else None
             ),
         )
-        dialog.present(self._parent)
+        dialog.present(self)
 
     def _confirm_batch_delete(self) -> None:
         targets = sorted(self._selected_remote_paths)
@@ -963,7 +974,7 @@ class MediaManagerDialog(Adw.Dialog):
             "response",
             lambda _d, r: asyncio.create_task(self._do_delete(targets)) if r == "delete" else None,
         )
-        dialog.present(self._parent)
+        dialog.present(self)
 
     async def _do_delete(self, paths: list[str]) -> None:
         errors: list[str] = []
@@ -1015,7 +1026,7 @@ class MediaManagerDialog(Adw.Dialog):
         dialog.connect(
             "response", lambda _d, r: asyncio.create_task(_run()) if r == "clear" else None
         )
-        dialog.present(self._parent)
+        dialog.present(self)
 
     def _confirm_uninstall_app(self, app: InstalledApp) -> None:
         dialog = Adw.AlertDialog(
@@ -1039,7 +1050,7 @@ class MediaManagerDialog(Adw.Dialog):
         dialog.connect(
             "response", lambda _d, r: asyncio.create_task(_run()) if r == "uninstall" else None
         )
-        dialog.present(self._parent)
+        dialog.present(self)
 
     def _pick_import_files(self) -> None:
         dialog = Gtk.FileDialog(title=_("Import Files to Android"))

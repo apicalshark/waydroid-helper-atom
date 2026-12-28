@@ -22,17 +22,34 @@ from waydroid_aio.core.instance_store import InstanceConfig
 def test_default_socket_path_uses_private_xdg_runtime_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from waydroid_aio.core import host as host_mod
+
     rt_dir = tmp_path / "xdg-rt"
     rt_dir.mkdir(mode=0o700)
-    monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
+    rt_link = tmp_path / "xdg-rt-link"
+    rt_link.symlink_to(rt_dir)
+    monkeypatch.setattr(host_mod, "_allowed_user_runtime_root", lambda: rt_dir.resolve())
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_link))
     aio_a = tmp_path / "aio-a"
     aio_b = tmp_path / "aio-b"
     sock_a = BridgeClient.default_socket_path(aio_home=aio_a)
     sock_b = BridgeClient.default_socket_path(aio_home=aio_b)
     assert sock_a.name == "bridge.sock"
-    assert sock_a.parent.parent == rt_dir / "waydroid-aio"
+    assert sock_a.parent.parent == rt_dir.resolve() / "waydroid-aio"
     assert sock_a != sock_b
     assert stat.S_IMODE(sock_a.parent.stat().st_mode) == 0o700
+
+
+def test_default_socket_path_falls_back_when_xdg_runtime_outside_allowed_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside_rt = tmp_path / "outside-rt"
+    outside_rt.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(outside_rt))
+    aio_home = tmp_path / "aio"
+    sock = BridgeClient.default_socket_path(aio_home=aio_home)
+    assert sock == aio_home.resolve() / "run" / "bridge.sock"
+    assert stat.S_IMODE(sock.parent.stat().st_mode) == 0o700
 
 
 def test_default_socket_path_falls_back_to_aio_home_when_no_xdg_runtime(
@@ -1115,3 +1132,167 @@ def test_slice1_run_ext_tx_fails_fast_on_missing_cp_to_data_and_bad_hardlink(
         check=False,
     )
     assert res_good.returncode == 0, res_good.stderr
+
+
+def test_slice1_cross_slot_isolation_serialized_firewalld_init_images_and_leases() -> None:
+    """Verify cross-slot drops, firewalld.lock + idle cleanup, init-images ownership, atomic serve leases, and gi manifest."""
+    bridge = (REPO_ROOT / "runtime" / "waydroid-aio-bridge").read_text(encoding="utf-8")
+    p6 = (REPO_ROOT / "patches" / "waydroid" / "06-per-instance-net.patch").read_text(
+        encoding="utf-8"
+    )
+    packager = (REPO_ROOT / "packaging" / "make-aio-appimage.sh").read_text(encoding="utf-8")
+
+    # Cross-slot forward drop rules in both bridge and patch
+    assert 'iifname "${bridge}" oifname "waydroid*" drop' in bridge
+    assert 'iifname "waydroid*" oifname "${bridge}" drop' in bridge
+    assert 'iifname ${LXC_BRIDGE} oifname "waydroid*" drop;' in p6
+    assert 'iifname "waydroid*" oifname ${LXC_BRIDGE} drop;' in p6
+
+    # Serialized firewalld lifecycle with cross-slot isolation & idle zone cleanup
+    assert "/run/waydroid-aio/firewalld.lock" in bridge
+    assert "--remove-forward" in bridge
+    assert "--add-forward" not in bridge
+    assert "waydroid-aio-isolate" in bridge
+    assert "--delete-zone=waydroid-aio" in bridge
+    assert "--list-interfaces" in bridge
+
+    # cmd_init_images enforces slot ownership and uses ephemeral runtime dir with early trap
+    init_idx = bridge.index("cmd_init_images()")
+    next_fn = bridge.index("cmd_run_ext_tx()", init_idx)
+    init_block = bridge[init_idx:next_fn]
+    assert 'assert_slot_owner "$slot" "$uid"' in init_block
+    assert "mktemp -d /run/waydroid-aio/.init-images-slotXXXXXX" in init_block
+    assert init_block.index('assert_slot_owner "$slot" "$uid"') < init_block.index(
+        'mkdir -p "$target_images"'
+    )
+    assert init_block.index("trap '_init_images_reclaim' EXIT") < init_block.index(
+        'mkdir -p "$target_images"'
+    )
+
+    # cmd_serve publishes serve leases atomically under .stage.lock and fails closed
+    serve_idx = bridge.index("serve_lease_dir = ")
+    serve_block = bridge[serve_idx:]
+    assert ".stage.lock" in serve_block
+    assert "os.fsync(serve_lease_fd)" in serve_block
+    assert "os.replace(serve_lease_tmp, serve_lease_path)" in serve_block
+    assert "sys.exit(1)" in serve_block
+
+    # Runtime manifest includes site-packages/gi and headless typelibs
+    assert "-path '*/site-packages/gi'" not in packager
+    assert "GLib-*.typelib" in packager
+    assert "GObject-*.typelib" in packager
+    assert "Gio-*.typelib" in packager
+    assert "GModule-*.typelib" in packager
+
+
+def test_validate_appdir_fails_closed_on_sha256_mismatch_without_falling_through_to_root_bin(
+    tmp_path: Path,
+) -> None:
+    """Verify validate_appdir aborts on _stage_verified_appdir failure and never checks /bin."""
+    import hashlib
+    import os
+    import subprocess
+
+    bridge_script = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+    packager_text = (REPO_ROOT / "packaging" / "make-aio-appimage.sh").read_text(encoding="utf-8")
+
+    # 1. Packager deduplicates .env BEFORE manifest generation and re-verifies AFTER --make-appimage
+    dedup_idx = packager_text.index("awk '!seen[$0]++'")
+    gen_idx = packager_text.index('manifest_rel="share/waydroid-aio/runtime-manifest.sha256"')
+    pack_idx = packager_text.index('"$QUICK_SHARUN" --make-appimage')
+    reverify_idx = packager_text.index("runtime manifest verification failed after --make-appimage")
+    assert dedup_idx < gen_idx < pack_idx < reverify_idx
+
+    # 2. Simulate an AppDir whose .env was mutated after runtime-manifest.sha256 was generated
+    appdir = tmp_path / "AppDir"
+    (appdir / "bin").mkdir(parents=True)
+    (appdir / "share" / "waydroid-aio").mkdir(parents=True)
+    bridge_bin = appdir / "bin" / "waydroid-aio-bridge"
+    bridge_bin.write_text("#!/bin/bash\necho bridge\n", encoding="utf-8")
+    bridge_bin.chmod(0o755)
+    env_file = appdir / ".env"
+    env_file.write_text("FOO=1\nFOO=1\n", encoding="utf-8")
+
+    def _sha256(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    manifest = appdir / "share" / "waydroid-aio" / "runtime-manifest.sha256"
+    manifest.write_text(
+        f"{_sha256(bridge_bin)}  bin/waydroid-aio-bridge\n{_sha256(env_file)}  .env\n",
+        encoding="utf-8",
+    )
+    # Mutate .env after manifest generation (as quick-sharun _sort_env_file used to do)
+    env_file.write_text("FOO=1\n", encoding="utf-8")
+
+    stage_root = tmp_path / "stage-root"
+    caller_uid = os.getuid()
+    helper = (
+        'source "$1"\n'
+        "chown() { return 0; }\n"
+        "install() {\n"
+        "  local -a args=()\n"
+        "  while (( $# > 0 )); do\n"
+        '    case "$1" in\n'
+        "      -o|-g) shift 2 ;;\n"
+        '      *) args+=("$1"); shift ;;\n'
+        "    esac\n"
+        "  done\n"
+        '  command install "${args[@]}"\n'
+        "}\n"
+        # Call validate_appdir inside command substitution just like cmd_ensure_instances does,
+        # forcing the root staging branch via EUID=0 simulation in a wrapper.
+        f'stage_root_override="{stage_root}"\n'
+        "_orig_stage=$(declare -f _stage_verified_appdir)\n"
+        'eval "${_orig_stage/\\/run\\/waydroid-aio\\/staged-appdir/$stage_root_override}"\n'
+        'resolved="$(_stage_verified_appdir "$2" "$3" "$4" "$5")" || exit $?\n'
+        '[[ -n "$resolved" ]] || exit 99\n'
+    )
+    res = subprocess.run(
+        [
+            "bash",
+            "-c",
+            helper,
+            "--",
+            str(bridge_script),
+            str(appdir),
+            str(manifest),
+            str(bridge_bin),
+            str(stage_root),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "Staged --appdir failed SHA-256 manifest verification" in res.stderr
+    assert ".env" in res.stderr
+    assert "Refusing symlinked bin/ in --appdir: /bin" not in res.stderr
+
+    # 3. Also test validate_appdir itself inside command substitution $(validate_appdir ...)
+    #    with a failing _stage_verified_appdir stub to prove it never falls through to /bin
+    patched_bridge = tmp_path / "bridge-test.sh"
+    patched_bridge.write_text(
+        bridge_script.read_text(encoding="utf-8").replace(
+            'if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then',
+            'if [[ "${FAKE_EUID:-1}" -eq 0 ]]; then',
+        ),
+        encoding="utf-8",
+    )
+    validate_helper = (
+        'source "$1"\n'
+        'PKEXEC_UID="' + str(caller_uid) + '"\n'
+        "FAKE_EUID=0\n"
+        '_stage_verified_appdir() { die "Staged --appdir failed SHA-256 manifest verification."; }\n'
+        'out="$(validate_appdir "$2")"\n'
+        'printf "OUT=%s\\n" "$out"\n'
+    )
+    res_val = subprocess.run(
+        ["bash", "-c", validate_helper, str(bridge_bin), str(patched_bridge), str(appdir)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_val.returncode != 0
+    assert "Staged --appdir failed SHA-256 manifest verification" in res_val.stderr
+    assert "Refusing symlinked bin/ in --appdir: /bin" not in res_val.stderr
+    assert "OUT=" not in res_val.stdout

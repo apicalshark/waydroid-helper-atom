@@ -26,6 +26,7 @@ from waydroid_aio.core.instance_store import (
     InstanceStore,
 )
 from waydroid_aio.ui.a11y import set_accessible_label
+from waydroid_aio.ui.dialogs import present_toast
 
 
 class NewInstanceDialog(Adw.Dialog):
@@ -102,6 +103,7 @@ class NewInstanceDialog(Adw.Dialog):
                 if inst.id == clone_source.id:
                     self.source_row.set_selected(idx)
                     break
+        self.source_row.connect("notify::selected", self._on_source_changed)
         self.source_row.set_visible(bool(clone_source))
         basic_group.add(self.source_row)
         page.add(basic_group)
@@ -169,6 +171,7 @@ class NewInstanceDialog(Adw.Dialog):
         browse_btn.add_css_class("flat")
         set_accessible_label(browse_btn, _("Browse for Custom Images Directory"))
         browse_btn.connect("clicked", self._on_browse_images_dir)
+        self._browse_btn = browse_btn
         self.images_path_row.add_suffix(browse_btn)
         self.images_path_row.set_visible(has_custom)
         image_group.add(self.images_path_row)
@@ -194,10 +197,43 @@ class NewInstanceDialog(Adw.Dialog):
         self.set_default_widget(self.create_btn)
         self.connect("closed", self._on_closed)
 
+    def _selected_source_instance(self) -> InstanceConfig | None:
+        if not self._instances:
+            return None
+        idx = min(int(self.source_row.get_selected()), len(self._instances) - 1)
+        return self._instances[idx]
+
+    def _sync_from_source(self, source: InstanceConfig) -> None:
+        self.width_row.set_value(source.width)
+        self.height_row.set_value(source.height)
+        self.dpi_row.set_value(source.dpi)
+        has_custom = bool(source.images_path)
+        self.override_switch.set_active(has_custom)
+        self.images_path_row.set_text(source.images_path or "")
+        self.images_path_row.set_visible(has_custom)
+
     def _on_mode_changed(self, row: Adw.ComboRow, _pspec) -> None:
         is_clone = row.get_selected() == 1
         self.source_row.set_visible(is_clone)
         self.create_btn.set_label(_("_Clone") if is_clone else _("C_reate"))
+        self.set_title(_("Clone Android Instance") if is_clone else _("New Android Instance"))
+        self.error_label.set_visible(False)
+        if is_clone:
+            src = self._selected_source_instance()
+            if src is not None:
+                self._sync_from_source(src)
+        else:
+            self.override_switch.set_active(False)
+            self.images_path_row.set_text("")
+            self.images_path_row.set_visible(False)
+            self._on_preset_changed(self.preset_row, None)
+
+    def _on_source_changed(self, _row: Adw.ComboRow, _pspec) -> None:
+        if self.mode_row.get_selected() != 1:
+            return
+        src = self._selected_source_instance()
+        if src is not None:
+            self._sync_from_source(src)
 
     def _on_preset_changed(self, row: Adw.ComboRow, _pspec) -> None:
         idx = min(int(row.get_selected()), len(DISPLAY_PRESETS) - 1)
@@ -208,6 +244,7 @@ class NewInstanceDialog(Adw.Dialog):
 
     def _on_override_toggled(self, row: Adw.SwitchRow, _pspec) -> None:
         self.images_path_row.set_visible(row.get_active())
+        self.error_label.set_visible(False)
 
     def _on_browse_images_dir(self, _button: Gtk.Button) -> None:
         root = self.get_root()
@@ -227,14 +264,24 @@ class NewInstanceDialog(Adw.Dialog):
     def _show_validation_error(self, message: str) -> None:
         self.error_label.set_label(message)
         self.error_label.set_visible(True)
-        self.toast_overlay.add_toast(Adw.Toast.new(message))
+        present_toast(self.toast_overlay, message, assertive=True)
 
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
-        self.create_btn.set_sensitive(not busy)
-        self.name_row.set_sensitive(not busy)
-        self.mode_row.set_sensitive(not busy)
-        self.source_row.set_sensitive(not busy)
+        for widget in (
+            self.create_btn,
+            self.name_row,
+            self.mode_row,
+            self.source_row,
+            self.preset_row,
+            self.width_row,
+            self.height_row,
+            self.dpi_row,
+            self.override_switch,
+            self.images_path_row,
+            self._browse_btn,
+        ):
+            widget.set_sensitive(not busy)
         self.busy_spinner.set_visible(busy)
         self.progress_group.set_visible(busy)
         self.set_can_close(not busy)
@@ -266,7 +313,11 @@ class NewInstanceDialog(Adw.Dialog):
 
         custom_images: str | None = None
         if self.override_switch.get_active():
-            custom_images = self.images_path_row.get_text().strip() or None
+            raw_images = self.images_path_row.get_text().strip()
+            if not raw_images:
+                self._show_validation_error(_("Please enter or select a custom images directory."))
+                return
+            custom_images = raw_images
 
         if self.mode_row.get_selected() == 1 and self._instances:
             src_idx = min(int(self.source_row.get_selected()), len(self._instances) - 1)
@@ -325,6 +376,7 @@ class NewInstanceDialog(Adw.Dialog):
                 source_id,
                 name,
                 images_path=custom_images,
+                inherit_images_path=False,
                 width=width,
                 height=height,
                 dpi=dpi,
@@ -334,7 +386,7 @@ class NewInstanceDialog(Adw.Dialog):
         except InstanceOperationCancelled:
             self._cancel_event = None
             self._set_busy(False)
-            self.toast_overlay.add_toast(Adw.Toast.new(_("Android Instance clone cancelled.")))
+            present_toast(self.toast_overlay, _("Android Instance clone cancelled."))
             return
         except Exception as exc:
             self._cancel_event = None

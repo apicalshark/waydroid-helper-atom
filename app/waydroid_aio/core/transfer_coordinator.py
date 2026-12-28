@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from .log import logger
 from .media_service import MediaService
-from .xapk_service import install_app_package
+from .xapk_service import PackageInstallError, install_app_package
 
 TransferKind = Literal["push", "pull", "install_pkg"]
 TransferStatus = Literal["pending", "running", "completed", "failed", "cancelled"]
@@ -30,8 +30,10 @@ class TransferTask:
     destination: str
     status: TransferStatus = "pending"
     error: str = ""
+    error_detail: str = ""
     progress: float | None = None
     retryable: bool = True
+    dest_dir: str = ""
 
 
 def build_breadcrumbs(root_path: str, current_path: str) -> list[tuple[str, str]]:
@@ -141,6 +143,7 @@ class TransferCoordinator:
             label=f"Exporting {name}",
             source=remote_path,
             destination=str(local_dir),
+            dest_dir=str(local_dir),
         )
         return self._register_and_start(task)
 
@@ -173,7 +176,8 @@ class TransferCoordinator:
 
         task.status = "running"
         task.error = ""
-        task.progress = 0.1
+        task.error_detail = ""
+        task.progress = None
         self._emit("changed")
         try:
             if task.kind == "push":
@@ -192,10 +196,17 @@ class TransferCoordinator:
             task.status = "cancelled"
             task.error = "Transfer cancelled."
             self._emit("cancelled", task)
+        except PackageInstallError as exc:
+            logger.warning("Transfer %s (%s) failed: %s", task.id, task.kind, exc.summary)
+            task.status = "failed"
+            task.error = exc.summary
+            task.error_detail = exc.detail
+            self._emit("failed", task)
         except Exception as exc:
             logger.exception("Transfer %s (%s) failed", task.id, task.kind)
             task.status = "failed"
             task.error = str(exc)
+            task.error_detail = ""
             self._emit("failed", task)
         finally:
             self._asyncio_tasks.pop(task.id, None)
@@ -233,8 +244,7 @@ class TransferCoordinator:
         if prev.kind == "push":
             return self.enqueue_push(Path(prev.source), prev.destination)
         if prev.kind == "pull":
-            dest_path = Path(prev.destination)
-            local_dir = dest_path.parent if dest_path.suffix else dest_path
+            local_dir = Path(prev.dest_dir) if prev.dest_dir else Path(prev.destination)
             return self.enqueue_pull(prev.source, local_dir)
         if prev.kind == "install_pkg":
             return self.enqueue_install(Path(prev.source))

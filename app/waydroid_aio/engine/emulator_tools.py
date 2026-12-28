@@ -148,10 +148,10 @@ class EmulatorTools:
             return max(0.0, time.monotonic() - self._legacy_record_start)
         return 0.0
 
-    def toggle_pause_recording(self) -> bool:
-        """Toggle pause/resume on an active host recording. Returns new paused state."""
+    def toggle_pause_recording(self) -> bool | None:
+        """Toggle pause/resume on an active host recording. Returns new paused state or None."""
         if self._host_recorder is None or not self._host_recorder.is_recording:
-            return False
+            return None
         if self._host_recorder.is_paused:
             self._host_recorder.resume()
             self._emit_recording_changed(True)
@@ -175,7 +175,7 @@ class EmulatorTools:
     def adb_client(self) -> AdbClient:
         return AdbClient(serial=self.serial)
 
-    def pick_file(self, title, pattern, callback, suggested=None):
+    def pick_file(self, title, pattern, callback, suggested=None, *, require_device: bool = True):
         dialog = Gtk.FileDialog(title=title, modal=True)
         filt = Gtk.FileFilter()
         patterns = pattern if isinstance(pattern, (tuple, list)) else (pattern,)
@@ -196,7 +196,12 @@ class EmulatorTools:
                 logger.warning("File dialog error: %s", err)
                 return
             if gfile is not None and (path := gfile.get_path()):
-                self.window.run_device_action(lambda: callback(Path(path)))
+                runner = (
+                    self.window.run_device_action
+                    if require_device
+                    else getattr(self.window, "run_local_action", self.window.run_device_action)
+                )
+                runner(lambda: callback(Path(path)))
 
         if suggested:
             shared = aio_shared_dir()
@@ -315,10 +320,16 @@ class EmulatorTools:
         self._host_record_stop = stop_event
         cfg = self.read_recording_config()
         try:
-            await recorder.start(path, cfg)
+            start_res = await recorder.start(path, cfg)
+            if not getattr(start_res, "started", True):
+                return
             self.record_ready.set()
             self._emit_recording_changed(True)
-            self.window.show_notification(_("Recording started"))
+            audio_warning = getattr(start_res, "audio_warning", "")
+            if audio_warning:
+                self.window.show_notification(audio_warning, duration_ms=5000)
+            else:
+                self.window.show_notification(_("Recording started"))
             await stop_event.wait()
             saved_path = await recorder.stop()
             if saved_path is not None and saved_path.is_file() and saved_path.stat().st_size > 0:

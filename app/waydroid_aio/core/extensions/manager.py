@@ -175,6 +175,7 @@ def _probe_bwrap_live(binary: str) -> tuple[bool, str]:
             text=True,
             check=False,
             timeout=5.0,
+            env=host_environment(system_path=True),
         )
         if proc.returncode == 0:
             return True, ""
@@ -194,7 +195,8 @@ def probe_bwrap_binary(
     to `/usr/bin/bwrap`.
     """
     candidates: list[Path] = []
-    host_bwrap = shutil.which("bwrap")
+    host_path = host_environment(system_path=True).get("PATH", "")
+    host_bwrap = shutil.which("bwrap", path=host_path)
     if host_bwrap:
         candidates.append(Path(host_bwrap))
     if appdir is not None:

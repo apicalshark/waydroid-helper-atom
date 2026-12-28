@@ -42,6 +42,9 @@ class ModeController:
             capabilities.set_mapping_mode(child, mapping_mode)
 
         if new_mode == self.MAPPING_MODE:
+            for child in self.iter_widgets():
+                if hasattr(child, "remove_css_class"):
+                    child.remove_css_class("warning")
             self.clear_selections()
             if self.window.get_mapped():
                 self.notify(_("Mapping Mode (Shift+F1: Switch Mode)"))

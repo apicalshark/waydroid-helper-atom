@@ -191,6 +191,84 @@ class EcoModeController:
                 logger.debug("Falling back to default eco settings: %s", exc)
         return None, 15, 25
 
+    async def _apply_bridge_limits_locked(
+        self,
+        cpu_cores: int | None,
+        ram_mb: int | None,
+        *,
+        eco: bool,
+        eco_cpu_quota: int | None,
+    ) -> None:
+        import inspect
+
+        sig = inspect.signature(self._bridge.apply_limits)
+        apply_kwargs: dict[str, Any] = {
+            "cpu_cores": cpu_cores,
+            "ram_mb": ram_mb,
+            "eco": eco,
+        }
+        if "eco_cpu_quota" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        ):
+            apply_kwargs["eco_cpu_quota"] = eco_cpu_quota if eco else None
+        await self._bridge.apply_limits(self._slot, **apply_kwargs)
+
+    async def resync_active_limits(self) -> EcoModeResult | None:
+        """Re-apply active Eco Mode CPU quota and FPS cap after settings change."""
+        async with self._lock:
+            if not self._eco_enabled:
+                return None
+            cpu_cores, ram_mb = self._get_limits()
+            _normal_fps, eco_fps, eco_cpu_quota = self._read_eco_settings()
+            try:
+                await self._apply_bridge_limits_locked(
+                    cpu_cores,
+                    ram_mb,
+                    eco=True,
+                    eco_cpu_quota=eco_cpu_quota,
+                )
+            except Exception as exc:
+                err_msg = str(exc) or "Could not apply cgroup v2 CPU/RAM limits."
+                logger.warning("Host Bridge resync_active_limits failed: %s", exc)
+                return EcoModeResult(
+                    enabled=True,
+                    limits_ok=False,
+                    audio_ok=True,
+                    fps_ok=False,
+                    error=err_msg,
+                    partial=False,
+                )
+            serial = self._get_serial()
+            if not serial:
+                return EcoModeResult(
+                    enabled=True,
+                    limits_ok=True,
+                    audio_ok=True,
+                    fps_ok=False,
+                    error="Eco CPU quota updated, but Android Instance is not connected over ADB yet.",
+                    partial=True,
+                )
+            fps_ok = True
+            fps_err = ""
+            try:
+                client = self._adb_factory(serial)
+                fps_ok, fps_msg = await apply_fps_limit(
+                    serial, eco_fps if eco_fps > 0 else None, adb=client
+                )
+                if not fps_ok:
+                    fps_err = fps_msg
+            except Exception as exc:
+                fps_ok = False
+                fps_err = f"FPS control failed: {exc}"
+            return EcoModeResult(
+                enabled=True,
+                limits_ok=True,
+                audio_ok=True,
+                fps_ok=fps_ok,
+                error=fps_err,
+                partial=not fps_ok,
+            )
+
     async def set_eco_mode(self, enabled: bool) -> EcoModeResult:
         """Apply or revert Eco Mode transactionally with serialized transitions."""
         target = bool(enabled)
@@ -198,19 +276,12 @@ class EcoModeController:
             cpu_cores, ram_mb = self._get_limits()
             normal_fps, eco_fps, eco_cpu_quota = self._read_eco_settings()
             try:
-                import inspect
-
-                sig = inspect.signature(self._bridge.apply_limits)
-                apply_kwargs: dict[str, Any] = {
-                    "cpu_cores": cpu_cores,
-                    "ram_mb": ram_mb,
-                    "eco": target,
-                }
-                if "eco_cpu_quota" in sig.parameters or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-                ):
-                    apply_kwargs["eco_cpu_quota"] = eco_cpu_quota if target else None
-                await self._bridge.apply_limits(self._slot, **apply_kwargs)
+                await self._apply_bridge_limits_locked(
+                    cpu_cores,
+                    ram_mb,
+                    eco=target,
+                    eco_cpu_quota=eco_cpu_quota,
+                )
             except Exception as exc:
                 err_msg = str(exc) or "Could not apply cgroup v2 CPU/RAM limits."
                 logger.warning("Host Bridge apply_limits failed for Eco Mode=%s: %s", target, exc)

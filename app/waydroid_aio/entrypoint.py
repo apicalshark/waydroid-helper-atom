@@ -56,6 +56,11 @@ def parse_args(
         help="Android package name to launch inside the Emulator Window once ready.",
     )
     parser.add_argument(
+        "--tab",
+        default=None,
+        help="Initial Instance Manager tab to select (e.g. instances, extensions, pool).",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"waydroid-aio {VERSION}",
@@ -77,8 +82,11 @@ def resolve_application_id(instance: str | None, slot: int = 0) -> str:
 
 def configure_portable_env() -> bool:
     """Isolate XDG, GSettings keyfile, and ANDROID_USER_HOME when running in portable mode."""
+    portable_flag = os.environ.get("WAYDROID_AIO_PORTABLE", "").strip()
+    if portable_flag == "0":
+        return False
     aio_home_env = os.environ.get("WAYDROID_AIO_HOME", "").strip()
-    is_portable = os.environ.get("WAYDROID_AIO_PORTABLE") == "1" or bool(aio_home_env)
+    is_portable = portable_flag == "1" or bool(aio_home_env)
     aio_home: Path | None = Path(aio_home_env).expanduser().resolve() if aio_home_env else None
     if not is_portable:
         appimage = os.environ.get("APPIMAGE", "").strip()
@@ -185,11 +193,19 @@ def resolve_command_line_paths(files: list[str], cwd: str | None) -> list[Path]:
     return resolved
 
 
-def build_forwarded_argv(prog: str, package: str | None, files: list[str]) -> list[str]:
+def build_forwarded_argv(
+    prog: str,
+    package: str | None,
+    files: list[str],
+    *,
+    tab: str | None = None,
+) -> list[str]:
     """Build argv forwarded to Gio.Application.run with `--` before positional file paths."""
     run_argv = [prog]
     if package:
         run_argv.extend(["--package", package])
+    if tab:
+        run_argv.extend(["--tab", tab])
     if files:
         run_argv.append("--")
         run_argv.extend(files)
@@ -223,6 +239,10 @@ def dispatch_command_line(
         pkg_handler = getattr(win, "handle_launch_package", None)
         if callable(pkg_handler):
             pkg_handler(cli_args.package)
+    if cli_args.tab:
+        tab_handler = getattr(win, "handle_select_tab", None)
+        if callable(tab_handler):
+            tab_handler(cli_args.tab)
     return 0
 
 
@@ -387,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
 
-    run_argv = build_forwarded_argv(sys.argv[0], args.package, list(args.files))
+    run_argv = build_forwarded_argv(sys.argv[0], args.package, list(args.files), tab=args.tab)
     return int(app.run(run_argv))
 
 

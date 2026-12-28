@@ -163,3 +163,75 @@ def test_shortcuts_registry_includes_boss_key_and_edit_mode_chord() -> None:
     assert '"<Shift>F1"' in src
     assert "allow_in_edit_mode" in src
     assert "allow_in_ime" in src
+
+
+def test_slice6_undo_transaction_integrity_and_edit_mode_guidance(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from waydroid_aio.engine.mapping_profiles import ProfileWorkspace
+
+    # 1. ProfileWorkspace.push_undo_snapshot must be a no-op while _pending_tx is open
+    layouts = [{"widgets": [{"type": "singleclick", "x": 10, "y": 10}]}]
+
+    class _FakeWindow:
+        def __init__(self) -> None:
+            self.workspace_manager = SimpleNamespace(iter_widgets=lambda: [])
+            self.layout_service = SimpleNamespace(
+                serialize_layout=lambda _w: layouts[-1],
+                restore_layout=lambda data, *_a: len(data.get("widgets", [])),
+            )
+            self.widget_factory = object()
+
+        def on_clear_widgets(self, _arg) -> None:
+            pass
+
+        def attach_widget_at_position(self, *_args) -> None:
+            pass
+
+    ws = ProfileWorkspace(_FakeWindow(), tmp_path)
+    ws.begin_edit(new=True)
+    ws.begin_transaction()
+    assert ws._pending_tx is not None
+    # Intermediate push_undo_snapshot during an open transaction must NOT drop _pending_tx
+    layouts.append({"widgets": [{"type": "singleclick", "x": 50, "y": 50}]})
+    ws.push_undo_snapshot()
+    assert ws._pending_tx is not None
+    assert ws.commit_transaction() is True
+    assert ws.can_undo()
+
+    # 2. WorkspaceManager cancels key capture BEFORE begin_undo_transaction on drag
+    repo = Path(__file__).resolve().parents[1]
+    wm_src = (repo / "app" / "waydroid_aio" / "engine" / "workspace_manager.py").read_text(
+        encoding="utf-8"
+    )
+    for fn_name in ("def start_widget_drag(", "def start_sub_handle_drag("):
+        idx = wm_src.index(fn_name)
+        block = wm_src[idx : idx + 450]
+        assert block.index("widget.cancel_editing()") < block.index("begin_undo_transaction")
+
+    # 3. SkillCasting cancel-widget mutations deferred until popover confirmation
+    pop_src = (repo / "app" / "waydroid_aio" / "engine" / "widget_settings_popover.py").read_text(
+        encoding="utf-8"
+    )
+    assert "apply_cancel_button_config" in pop_src
+    assert "gamepad_cancel_apply()" in pop_src
+
+    # 4. Edit-mode guidance, clickable conflicts, Clear sensitivity, and warning cleanup
+    panel_src = (repo / "app" / "waydroid_aio" / "engine" / "mapping_panel.py").read_text(
+        encoding="utf-8"
+    )
+    assert "def add_control(" in panel_src
+    assert "def request_save(" in panel_src
+    assert "def _focus_conflicting_widget(" in panel_src
+    assert "self.clear_btn.set_sensitive(bool(widgets))" in panel_src
+
+    mode_src = (repo / "app" / "waydroid_aio" / "engine" / "mode_controller.py").read_text(
+        encoding="utf-8"
+    )
+    assert 'remove_css_class("warning")' in mode_src
+
+    emu_src = (repo / "app" / "waydroid_aio" / "ui" / "emulator" / "emulator_window.py").read_text(
+        encoding="utf-8"
+    )
+    assert "self.edit_empty_hint" in emu_src
+    assert "self.toolbar.editor.request_save(on_saved=on_resolved)" in emu_src

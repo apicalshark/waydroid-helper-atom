@@ -28,6 +28,15 @@ from waydroid_aio.ui.a11y import set_accessible_label
 
 FEATURED_EXTENSION_IDS: tuple[str, ...] = ("magisk", "libndk", "microg", "gapps")
 
+_OPERATION_LABELS: dict[str, str] = {
+    "install": _("install"),
+    "upgrade": _("update"),
+    "downgrade": _("downgrade"),
+    "reinstall": _("reinstall"),
+    "switch_variant": _("variant switch"),
+    "uninstall": _("uninstall"),
+}
+
 FEATURED_FALLBACK: list[tuple[str, str, str]] = [
     (
         "magisk",
@@ -63,11 +72,13 @@ class ExtensionView(Adw.PreferencesPage):
         bridge: BridgeClient,
         *,
         on_toast: Callable[[str], None] | None = None,
+        on_bwrap_status: Callable[[bool, str], None] | None = None,
     ) -> None:
         super().__init__()
         self.store = store
         self.bridge = bridge
         self._on_toast = on_toast
+        self._on_bwrap_status = on_bwrap_status
         self._instances: list[InstanceConfig] = []
         self._selected_instance: InstanceConfig | None = None
         self._managers: dict[str, ExtensionManager] = {}
@@ -227,6 +238,8 @@ class ExtensionView(Adw.PreferencesPage):
             ).format(detail=self._bwrap_error or _("not found"))
             self.bwrap_banner.set_title(msg)
             self.bwrap_banner.set_revealed(True)
+        if callable(self._on_bwrap_status):
+            self._on_bwrap_status(self._bwrap_available, self._bwrap_error)
         self._schedule_rebuild()
         return self._bwrap_available
 
@@ -536,14 +549,19 @@ class ExtensionView(Adw.PreferencesPage):
         if mgr is self._active_manager:
             self._schedule_rebuild()
 
+    @staticmethod
+    def _localized_op_label(kind: str) -> str:
+        return _OPERATION_LABELS.get(str(kind).lower(), str(kind).replace("_", " "))
+
     def _on_op_started(self, mgr: ExtensionManager, ext_id: str, kind: str) -> None:
         ext_name = self._display_name(mgr, ext_id)
+        op_label = self._localized_op_label(kind)
         snap = self._snapshot_for(mgr.instance_cfg.id)
         snap.visible = True
         snap.logs.clear()
         snap.fraction = 0.0
-        snap.progress_text = f"{kind} {ext_name}…"
-        snap.status = _("Running {kind} for '{ext}'…").format(kind=kind, ext=ext_name)
+        snap.progress_text = _("{op} {ext}…").format(op=op_label.capitalize(), ext=ext_name)
+        snap.status = _("Running {kind} for '{ext}'…").format(kind=op_label, ext=ext_name)
         snap.expanded = False
         if mgr is self._active_manager:
             self.progress_group.set_visible(True)
@@ -587,18 +605,21 @@ class ExtensionView(Adw.PreferencesPage):
         self, mgr: ExtensionManager, ext_id: str, kind: str, notices: object = None
     ) -> None:
         ext_name = self._display_name(mgr, ext_id)
+        op_label = self._localized_op_label(kind)
         snap = self._snapshot_for(mgr.instance_cfg.id)
         snap.visible = True
         snap.fraction = 1.0
         snap.progress_text = _("Completed")
-        snap.status = _("Extension '{ext}' {kind} completed.").format(ext=ext_name, kind=kind)
+        snap.status = _("Extension '{ext}' {kind} completed.").format(ext=ext_name, kind=op_label)
         if mgr is self._active_manager:
             self.op_cancel_btn.set_visible(False)
             self.op_progress.set_fraction(1.0)
             self.op_progress.set_text(snap.progress_text)
             self.op_status_label.set_label(snap.status)
             self._schedule_rebuild()
-        self._emit_toast(_("Extension '{ext}' {kind} completed").format(ext=ext_name, kind=kind))
+        self._emit_toast(
+            _("Extension '{ext}' {kind} completed").format(ext=ext_name, kind=op_label)
+        )
         if notices:
             notice_list = (
                 [str(n).strip() for n in notices if str(n).strip()]
@@ -663,7 +684,17 @@ class ExtensionView(Adw.PreferencesPage):
             return
 
         extensions = mgr.get_extensions()
-        if mgr.state == ExtensionManagerState.READY and extensions:
+        if mgr.state == ExtensionManagerState.READY:
+            if not extensions:
+                self.catalog_row.set_subtitle(_("Catalog loaded (0 extensions)"))
+                empty_row = Adw.ActionRow(
+                    title=_("No extensions in catalog"),
+                    subtitle=_("Refresh the catalog to check for available extensions."),
+                    use_markup=False,
+                )
+                self.ext_group.add(empty_row)
+                self._ext_rows.append(empty_row)
+                return
             self._sync_category_options(mgr)
             installed_count = len(mgr.list_installed())
             ordered = self._sort_featured_first(extensions)
@@ -725,12 +756,18 @@ class ExtensionView(Adw.PreferencesPage):
 
         # Keep ALL installed extensions visible and uninstallable even offline,
         # alongside featured placeholders.
+        is_loading = mgr.state == ExtensionManagerState.LOADING
         shown_ids: set[str] = set()
         for inst_pkg in mgr.list_installed():
             shown_ids.add(inst_pkg.extension_id)
+            inst_sub = (
+                _("Installed ({ver}) · Loading catalog…").format(ver=inst_pkg.version)
+                if is_loading
+                else _("Installed ({ver}) · Offline mode").format(ver=inst_pkg.version)
+            )
             row = Adw.ActionRow(
                 title=inst_pkg.package_name or inst_pkg.extension_id,
-                subtitle=_("Installed ({ver}) · Offline mode").format(ver=inst_pkg.version),
+                subtitle=inst_sub,
                 use_markup=False,
             )
             rm_btn = Gtk.Button(
@@ -832,7 +869,7 @@ class ExtensionView(Adw.PreferencesPage):
             btn_box.append(rm_btn)
             self._row_action_buttons.append(rm_btn)
         else:
-            target_rel = fallback_rel
+            target_rel = recommended
             can_install = target_rel is not None and (compat is None or compat.is_compatible)
             inst_btn = Gtk.Button(
                 label=_("Install"),

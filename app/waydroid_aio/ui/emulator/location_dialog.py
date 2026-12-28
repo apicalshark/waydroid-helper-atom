@@ -21,6 +21,7 @@ from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 from waydroid_aio.engine.emulator_location import Place, coordinate_pair
 from waydroid_aio.engine.emulator_preferences import add_spin
 from waydroid_aio.ui.a11y import set_accessible_label
+from waydroid_aio.ui.dialogs import present_toast
 
 try:
     gi.require_version("Shumate", "1.0")
@@ -188,13 +189,13 @@ class VirtualLocationWindow(Adw.Dialog):
         self.speed = add_spin(group, _("Speed (m/s)"), 0, 0, 10000, 0.1, 2)
         self.bearing = add_spin(group, _("Bearing (°)"), 0, 0, 359.99, 1, 2)
         details.set_child(group)
-        footer.append(
-            Gtk.MenuButton(
-                icon_name="preferences-system-symbolic",
-                tooltip_text=_("GPS Details"),
-                popover=details,
-            )
+        gps_details_btn = Gtk.MenuButton(
+            icon_name="preferences-system-symbolic",
+            tooltip_text=_("GPS Details"),
+            popover=details,
         )
+        set_accessible_label(gps_details_btn, _("GPS Details"))
+        footer.append(gps_details_btn)
 
         self.clear_button = Gtk.Button(label=_("Clear Virtual Location"))
         self.clear_button.connect("clicked", lambda *_: self._change(False))
@@ -234,6 +235,7 @@ class VirtualLocationWindow(Adw.Dialog):
         self.map.add_overlay_layer(self.layer)
         self.marker = Shumate.Marker.new()
         pin = Gtk.Button(icon_name="mark-location-symbolic", can_target=False, focusable=False)
+        set_accessible_label(pin, _("Selected Location Pin"))
         pin.add_css_class("suggested-action")
         pin.add_css_class("circular")
         self.marker.set_child(pin)
@@ -421,6 +423,7 @@ class VirtualLocationWindow(Adw.Dialog):
                     icon_name="user-trash-symbolic",
                     tooltip_text=_("Remove Favorite"),
                 )
+                set_accessible_label(del_btn, _("Remove Favorite"))
                 del_btn.add_css_class("flat")
 
                 def _on_del_fav(_btn: Gtk.Button, n: str = fav.name) -> None:
@@ -652,11 +655,15 @@ class VirtualLocationWindow(Adw.Dialog):
 
     def _map_loaded(self, layer, errors) -> None:
         if errors and not self.closed:
-            toast = Adw.Toast.new(_("Some map tiles could not be loaded."))
             if hasattr(layer, "retry_failed"):
-                toast.set_button_label(_("Retry"))
-                toast.connect("button-clicked", lambda *_: layer.retry_failed())
-            self.toasts.add_toast(toast)
+                present_toast(
+                    self.toasts,
+                    _("Some map tiles could not be loaded."),
+                    button_label=_("Retry"),
+                    on_button=layer.retry_failed,
+                )
+            else:
+                present_toast(self.toasts, _("Some map tiles could not be loaded."))
 
     def _press(self, _gesture, count, x, y) -> None:
         self.press = (x, y) if count == 1 else None
@@ -717,7 +724,7 @@ class VirtualLocationWindow(Adw.Dialog):
 
     def _toast(self, text: str) -> None:
         if not self.closed:
-            self.toasts.add_toast(Adw.Toast.new(text))
+            present_toast(self.toasts, text)
 
     def _change(self, enable: bool) -> None:
         if self.busy:

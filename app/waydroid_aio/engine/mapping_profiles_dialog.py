@@ -12,6 +12,7 @@ from waydroid_aio.engine.emulator_preferences import (
     add_hint_opacity,
 )
 from waydroid_aio.engine.mapping_profiles import layout_for_input
+from waydroid_aio.ui.a11y import set_accessible_label
 
 
 def ask_profile_text(parent, title, initial, callback, field=None):
@@ -63,6 +64,7 @@ class MappingProfilesDialog(EmulatorPreferences):
         add_hint_opacity(self.group, _("Hint opacity"), window.preferences)
         self.list_group = Adw.PreferencesGroup(title=_("Saved profiles"))
         reload_button = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh"))
+        set_accessible_label(reload_button, _("Refresh"))
         reload_button.add_css_class("flat")
         reload_button.connect("clicked", lambda *_: self.refresh())
         self.list_group.set_header_suffix(reload_button)

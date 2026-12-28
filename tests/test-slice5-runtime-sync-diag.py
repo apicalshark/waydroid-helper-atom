@@ -209,3 +209,38 @@ def test_reserved_shortcuts_and_duplicate_detection() -> None:
     dupes = mgr.find_duplicates()
     assert dupes
     assert mgr.duplicate_target_ids() == {id(w1), id(w2)}
+
+
+def test_slice5_emulator_sync_toolbar_recording_and_offline_macro_contracts() -> None:
+    repo = Path(__file__).resolve().parents[1]
+    ui_emu = repo / "app" / "waydroid_aio" / "ui" / "emulator"
+    engine_dir = repo / "app" / "waydroid_aio" / "engine"
+
+    emu_text = (ui_emu / "emulator_window.py").read_text(encoding="utf-8")
+    assert "on_state_changed=self._on_sync_state_changed" not in emu_text
+    assert "supports_x11_window_control()" in emu_text
+    assert "def run_local_action(" in emu_text
+    assert 'on_open_extensions=lambda: self.open_instance_manager(tab="extensions")' in emu_text
+    assert "if paused is None:" in emu_text
+    assert "self.transfer_coordinator.retry_task(" in emu_text
+    assert "show_error_dialog(" in emu_text
+
+    tb_text = (ui_emu / "emulator_toolbar.py").read_text(encoding="utf-8")
+    assert "Sync ({n})" in tb_text
+    assert 'f"M:{status.follower_count}"' not in tb_text
+
+    sync_text = (ui_emu / "sync_popover.py").read_text(encoding="utf-8")
+    assert "supports_x11_window_control()" in sync_text
+    assert "self._bulk_row.set_visible(has_peers)" in sync_text
+    assert "restore via Instance Manager" in sync_text
+
+    tools_text = (engine_dir / "emulator_tools.py").read_text(encoding="utf-8")
+    assert "require_device: bool = True" in tools_text
+    assert "audio_warning" in tools_text
+
+    rec_text = (engine_dir / "input_recording.py").read_text(encoding="utf-8")
+    assert "require_device=False" in rec_text
+    assert "Connect to the Android Instance before recording a macro." in rec_text
+
+    macro_text = (ui_emu / "macro_dialog.py").read_text(encoding="utf-8")
+    assert "reserved_macro_hotkeys()" in macro_text

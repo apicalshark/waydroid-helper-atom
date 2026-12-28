@@ -108,6 +108,42 @@ def match_emulator_shortcut(keyval: int, state: Gdk.ModifierType) -> ShortcutSpe
     return None
 
 
+def reserved_macro_hotkeys() -> frozenset[str]:
+    """Derive canonical reserved macro hotkey strings directly from `EMULATOR_SHORTCUTS`."""
+    from waydroid_aio.core.macro_store import normalize_hotkey
+
+    mod_map = {
+        "<control>": "Ctrl",
+        "<ctrl>": "Ctrl",
+        "<primary>": "Ctrl",
+        "<alt>": "Alt",
+        "<shift>": "Shift",
+        "<super>": "Super",
+    }
+    reserved: set[str] = set()
+    for spec in EMULATOR_SHORTCUTS:
+        for accel in spec.accels:
+            raw = accel.strip()
+            if not raw:
+                continue
+            parts: list[str] = []
+            while raw.startswith("<"):
+                end = raw.find(">")
+                if end < 0:
+                    break
+                token = raw[: end + 1].lower()
+                raw = raw[end + 1 :]
+                mapped = mod_map.get(token)
+                if mapped:
+                    parts.append(mapped)
+            if raw:
+                parts.append(raw)
+                norm = normalize_hotkey("+".join(parts))
+                if norm:
+                    reserved.add(norm)
+    return frozenset(reserved)
+
+
 def is_registered_emulator_accel(keyval: int, state: Gdk.ModifierType) -> bool:
     """Return True if `(keyval, state)` matches a registered Emulator Window shortcut."""
     return match_emulator_shortcut(keyval, state) is not None

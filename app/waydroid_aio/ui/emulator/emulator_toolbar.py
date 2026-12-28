@@ -294,12 +294,12 @@ class EmulatorToolbar:
         self.sync_button.remove_css_class("warning")
         if status.connection == SyncConnectionState.RECONNECTING:
             self.sync_button.add_css_class("warning")
-            self._sync_badge.set_label("…")
+            self._sync_badge.set_label(_("Reconnecting…"))
             self._sync_badge.set_visible(True)
             self.sync_button.set_tooltip_text(_("Sync Group — Reconnecting…"))
         elif status.role == SyncRoleState.MASTER:
             self.sync_button.add_css_class("accent")
-            self._sync_badge.set_label(f"M:{status.follower_count}")
+            self._sync_badge.set_label(_("Sync ({n})").format(n=status.follower_count))
             self._sync_badge.set_visible(True)
             self.sync_button.set_tooltip_text(
                 _("Sync Group — Master ({n} follower(s), Ctrl+Shift+S to pause)").format(
@@ -313,7 +313,7 @@ class EmulatorToolbar:
             self.sync_button.set_tooltip_text(_("Sync Group — Paused (Ctrl+Shift+S to resume)"))
         elif status.role == SyncRoleState.FOLLOWER:
             self.sync_button.add_css_class("accent")
-            self._sync_badge.set_label(_("F"))
+            self._sync_badge.set_label(_("Synced"))
             self._sync_badge.set_visible(True)
             self.sync_button.set_tooltip_text(_("Sync Group — Receiving synced input (Follower)"))
         else:
@@ -431,28 +431,26 @@ class EmulatorToolbar:
         for name, cb in action_table:
             register_action(name, cb)
 
-        # Native Gio.Menu model with full parity across all emulator actions & submenus
+        # Native Gio.Menu model organized without duplicating always-visible header popovers
         root_menu = Gio.Menu()
 
         quick_sec = Gio.Menu()
         quick_sec.append(_("Install App Package…"), "emulator.install")
-        quick_sec.append(_("Media Manager…"), "emulator.media-manager")
+        quick_sec.append(_("Media & App Manager…"), "emulator.media-manager")
         quick_sec.append(_("Screenshot"), "emulator.screenshot")
         quick_sec.append(_("Start / Stop Screen Recording"), "emulator.record")
         quick_sec.append(_("Recording Settings…"), "emulator.recording-settings")
         quick_sec.append(_("Virtual Location…"), "emulator.location")
-        quick_sec.append(_("Multi-Instance Sync Group"), "emulator.sync-group")
         root_menu.append_section(None, quick_sec)
 
         input_submenu = Gio.Menu()
-        input_submenu.append(_("Key Mapping"), "emulator.mapping")
         input_submenu.append(_("Manage Input Profiles…"), "emulator.profiles")
         input_submenu.append(_("Desktop Input Method…"), "emulator.desktop-ime")
         macro_sec = Gio.Menu()
         macro_sec.append(_("Macro Library…"), "emulator.macro-library")
         macro_sec.append(_("Start / Stop Macro Recording"), "emulator.capture-input")
         macro_sec.append(_("Play / Stop Macro"), "emulator.play-input")
-        macro_sec.append(_("Save Recording to Library…"), "emulator.save-macro-library")
+        macro_sec.append(_("Save Macro to Library…"), "emulator.save-macro-library")
         macro_sec.append(_("Import Macro…"), "emulator.import-input")
         macro_sec.append(_("Export Macro…"), "emulator.export-input")
         input_submenu.append_section(None, macro_sec)
@@ -461,10 +459,9 @@ class EmulatorToolbar:
         view_submenu.append(_("Fullscreen"), "emulator.fullscreen")
         view_submenu.append(_("Maximize / Restore"), "emulator.maximize")
         view_submenu.append(_("Mini Mode"), "emulator.mini")
-        view_submenu.append(_("Rotate Screen"), "emulator.rotate")
+        view_submenu.append(_("Rotate Display"), "emulator.rotate")
         view_submenu.append(_("Restore Window Size"), "emulator.restore")
         view_submenu.append(_("Toggle Performance HUD"), "emulator.perf-hud")
-        view_submenu.append(_("Volume"), "emulator.volume")
 
         submenus_sec = Gio.Menu()
         submenus_sec.append_submenu(_("Input & Macros"), input_submenu)
@@ -512,6 +509,10 @@ class EmulatorToolbar:
         self.widget.set_visible(editing or not self.window.is_fullscreen())
         self.chrome.set_visible_child_name("edit" if editing else "normal")
         self.window.edit_shade.set_visible(editing)
+        empty_hint = getattr(self.window, "edit_empty_hint", None)
+        if empty_hint is not None:
+            has_widgets = any(self.window.workspace_manager.iter_widgets())
+            empty_hint.set_visible(editing and not has_widgets)
         if editing:
             self.editor.sync()
         elif self.mapping.get_popover().get_visible():

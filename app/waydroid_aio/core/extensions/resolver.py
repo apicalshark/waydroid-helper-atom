@@ -114,7 +114,7 @@ def recommend_release(
     for rel in candidates:
         if check_compatibility(rel, current_arch, current_android_version).is_compatible:
             return rel
-    return candidates[0]
+    return None
 
 
 def detect_conflicts(

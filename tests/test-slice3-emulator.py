@@ -394,3 +394,101 @@ def test_route_playback_typed_state_preserves_error_and_guards_restart(tmp_path:
         assert ctrl2.state.status == RoutePlaybackStatus.IDLE
 
     asyncio.run(_run())
+
+
+def test_slice3_host_screen_recorder_starting_guard_cancel_cleanup_and_audio_warning(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import shutil
+
+    from waydroid_aio.core import screen_recorder as sr
+
+    async def _run() -> None:
+        monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}")
+
+        # 1. Cancel during detect_pulse_sources (starting state) prevents spawn & resets to idle
+        detect_started = asyncio.Event()
+        release_detect = asyncio.Event()
+
+        async def _slow_detect():
+            detect_started.set()
+            await release_detect.wait()
+            return (None, None)
+
+        monkeypatch.setattr(sr, "detect_pulse_sources", _slow_detect)
+        rec = sr.HostScreenRecorder("127.0.0.1:5555")
+        start_task = asyncio.create_task(
+            rec.start(tmp_path / "cancel.mp4", RecordingConfig(audio_mode="game"))
+        )
+        await detect_started.wait()
+        assert rec.state == "starting"
+        # Concurrent start while starting is rejected
+        dup = await rec.start(tmp_path / "dup.mp4", RecordingConfig(audio_mode="none"))
+        assert dup.started is False
+        # Stop during starting
+        stop_res = await rec.stop()
+        assert stop_res is None
+        release_detect.set()
+        res = await start_task
+        assert res.started is False
+        assert res.cancelled is True
+        assert rec.state == "idle"
+
+        # 2. Audio fallback warning when PulseAudio sources are missing
+        async def _no_sources():
+            return (None, None)
+
+        monkeypatch.setattr(sr, "detect_pulse_sources", _no_sources)
+
+        class _FakeStdin:
+            def is_closing(self) -> bool:
+                return False
+
+            def close(self) -> None:
+                pass
+
+        class _FakeStderr:
+            async def readline(self) -> bytes:
+                return b""
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.pid = 77777
+                self.returncode: int | None = None
+                self.stdin = _FakeStdin()
+                self.stderr = _FakeStderr()
+                self.stdout = None
+                self.killed = False
+
+            def kill(self) -> None:
+                self.killed = True
+                self.returncode = -9
+
+            def send_signal(self, _sig: int) -> None:
+                self.returncode = 0
+
+            async def wait(self) -> int:
+                if self.returncode is None:
+                    self.returncode = 0
+                return self.returncode
+
+        fake_ffmpeg = _FakeProc()
+
+        async def _fake_exec(*args, **_kwargs):
+            if "ffmpeg" in str(args[0]):
+                return fake_ffmpeg
+            raise OSError("no adb")
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+        orig_sleep = asyncio.sleep
+        monkeypatch.setattr(asyncio, "sleep", lambda _s: orig_sleep(0))
+
+        rec2 = sr.HostScreenRecorder("127.0.0.1:5555")
+        res2 = await rec2.start(tmp_path / "warn.mp4", RecordingConfig(audio_mode="both"))
+        assert res2.started is True
+        assert res2.audio_warning is not None
+        assert "video only" in res2.audio_warning
+        await rec2.stop()
+        assert rec2.state == "idle"
+
+    asyncio.run(_run())

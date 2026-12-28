@@ -7,7 +7,6 @@ import shutil
 from pathlib import Path
 
 from .host import bundled_environment, bundled_tool_path
-from .subprocess_manager import SubprocessError
 
 SUPPORTED_EXTENSIONS: tuple[str, ...] = (".apk", ".apks", ".apkm", ".xapk")
 
@@ -98,5 +97,5 @@ async def install_app_package(serial: str, path: Path, *, timeout: float = 300) 
     if proc.returncode != 0:
         raw = (stderr or stdout).decode(errors="replace").strip()
         friendly = format_adb_install_error(raw)
-        raise SubprocessError(proc.returncode or 1, friendly.encode("utf-8"))
+        raise PackageInstallError(friendly, raw)
     return stdout.decode(errors="replace").strip()

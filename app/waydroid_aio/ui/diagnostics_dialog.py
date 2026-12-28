@@ -19,7 +19,9 @@ from waydroid_aio.core.diagnostics_service import (
     run_single_check,
 )
 from waydroid_aio.ui.a11y import set_accessible_label
-from waydroid_aio.ui.dialogs import present_toast
+from waydroid_aio.ui.dialogs import DialogTaskTracker, escape_markup, present_toast
+
+_SUPPORTED_INLINE_FIXES: frozenset[str] = frozenset({"open_images", "copy_binder_cmd"})
 
 
 class DiagnosticsDialog(Adw.Dialog):
@@ -43,6 +45,10 @@ class DiagnosticsDialog(Adw.Dialog):
         self._serial = serial
         self._on_open_images = on_open_images
         self._refresh_gen: int = 0
+        self._closed: bool = False
+        self._tasks = DialogTaskTracker()
+        self._tasks.attach(self)
+        self.connect("closed", self._on_closed)
         self._raw_logs: dict[str, str] = {"app": "", "waydroid": "", "android": ""}
         self._check_rows: list[Gtk.Widget] = []
         self._log_views: dict[str, Gtk.TextView] = {}
@@ -54,7 +60,7 @@ class DiagnosticsDialog(Adw.Dialog):
         header = Adw.HeaderBar()
         refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text=_("Refresh All"))
         set_accessible_label(refresh_btn, _("Refresh All"))
-        refresh_btn.connect("clicked", lambda *_: asyncio.create_task(self.refresh()))
+        refresh_btn.connect("clicked", lambda *_: self._tasks.track(self.refresh()))
         header.pack_start(refresh_btn)
 
         self._view_stack = Adw.ViewStack()
@@ -81,7 +87,7 @@ class DiagnosticsDialog(Adw.Dialog):
         # Tab 1: Fast Health Checks
         checks_page = Adw.PreferencesPage()
         self._checks_group = Adw.PreferencesGroup(
-            title=_("System & Host Checks"),
+            title=escape_markup(_("System & Host Checks")),
             description=_("Fast checks render immediately with inline fix and retry actions."),
         )
         checks_page.add(self._checks_group)
@@ -171,7 +177,12 @@ class DiagnosticsDialog(Adw.Dialog):
         self.set_child(self._toast_overlay)
 
         # Stage 1: render fast checks immediately, then start Stage 2 async log collection
-        asyncio.create_task(self.refresh())
+        self._tasks.track(self.refresh())
+
+    def _on_closed(self, *_args) -> None:
+        self._closed = True
+        self._refresh_gen += 1
+        self._tasks.cancel_all()
 
     async def refresh(self) -> None:
         self._refresh_gen += 1
@@ -179,7 +190,7 @@ class DiagnosticsDialog(Adw.Dialog):
 
         # Stage 1: fast checks
         checks = await asyncio.to_thread(collect_fast_checks, self._aio_home)
-        if gen != self._refresh_gen:
+        if self._closed or gen != self._refresh_gen:
             return
         self._render_checks(checks)
 
@@ -187,7 +198,7 @@ class DiagnosticsDialog(Adw.Dialog):
         for stack in self._log_stacks.values():
             stack.set_visible_child_name("loading")
         logs_map = await collect_instance_logs_async(self._aio_home, serial=self._serial)
-        if gen != self._refresh_gen:
+        if self._closed or gen != self._refresh_gen:
             return
         self._raw_logs = logs_map
         self._apply_log_filters()
@@ -221,7 +232,7 @@ class DiagnosticsDialog(Adw.Dialog):
         suffix_box = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL, spacing=4, valign=Gtk.Align.CENTER
         )
-        if check.status != "ok" and check.fix_action:
+        if check.status != "ok" and check.fix_action in _SUPPORTED_INLINE_FIXES:
             if check.fix_action == "open_images" and not callable(self._on_open_images):
                 fix_btn = None
             else:
@@ -240,7 +251,7 @@ class DiagnosticsDialog(Adw.Dialog):
             retry_btn.add_css_class("flat")
             retry_btn.connect(
                 "clicked",
-                lambda _btn, cid=check.check_id: asyncio.create_task(self._retry_check(cid)),
+                lambda _btn, cid=check.check_id: self._tasks.track(self._retry_check(cid)),
             )
             suffix_box.append(retry_btn)
 
@@ -261,10 +272,16 @@ class DiagnosticsDialog(Adw.Dialog):
                 present_toast(self._toast_overlay, _("Copied binder modprobe command"))
 
     async def _retry_check(self, check_id: str) -> None:
+        self._refresh_gen += 1
+        gen = self._refresh_gen
         result = await asyncio.to_thread(run_single_check, check_id, self._aio_home)
+        if self._closed or gen != self._refresh_gen:
+            return
         if result is not None:
             present_toast(self._toast_overlay, f"{result.name}: {result.status.upper()}")
         checks = await asyncio.to_thread(collect_fast_checks, self._aio_home)
+        if self._closed or gen != self._refresh_gen:
+            return
         self._render_checks(checks)
 
     def _apply_log_filters(self) -> None:
@@ -305,7 +322,7 @@ class DiagnosticsDialog(Adw.Dialog):
             try:
                 gfile = dlg.save_finish(result)
                 if gfile and gfile.get_path():
-                    asyncio.create_task(self._export_async(Path(gfile.get_path())))
+                    self._tasks.track(self._export_async(Path(gfile.get_path())))
             except GLib.Error:
                 pass
 

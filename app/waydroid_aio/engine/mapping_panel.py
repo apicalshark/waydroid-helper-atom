@@ -218,10 +218,12 @@ class MappingEditorBar:
         self.redo_btn.connect("clicked", lambda *_: window.redo_profile_edit())
         actions.append(self.redo_btn)
 
-        for label, icon, callback in [
-            (_("Tutorial"), "help-browser-symbolic", self.tutorial),
-            (_("Rename"), "document-edit-symbolic", self.rename),
-            (_("Clear"), "edit-clear-all-symbolic", self.clear),
+        self.clear_btn: Gtk.Button | None = None
+        for key, label, icon, callback in [
+            ("add", _("Add Control"), "list-add-symbolic", self.add_control),
+            ("tutorial", _("Tutorial"), "help-browser-symbolic", self.tutorial),
+            ("rename", _("Rename"), "document-edit-symbolic", self.rename),
+            ("clear", _("Clear"), "edit-clear-all-symbolic", self.clear),
         ]:
             button = Gtk.Button(tooltip_text=label)
             button.add_css_class("flat")
@@ -233,19 +235,34 @@ class MappingEditorBar:
             button.set_child(content)
             self.tools.append(text)
             button.connect("clicked", lambda _, f=callback: f())
+            if key == "clear":
+                self.clear_btn = button
             actions.append(button)
         cancel = Gtk.Button(label=_("Cancel"))
         cancel.connect("clicked", lambda *_: window.request_cancel_profile())
         actions.append(cancel)
         self.save = Gtk.Button(label=_("Save"))
         self.save.add_css_class("suggested-action")
-        self.save.connect("clicked", lambda *_: self._request_save())
+        self.save.connect("clicked", lambda *_: self.request_save())
         actions.append(self.save)
 
-    def _request_save(self):
+    def add_control(self) -> None:
+        """Open the widget creation menu centered on the mapping canvas."""
+        menu_mgr = getattr(self.window, "menu_manager", None)
+        factory = getattr(self.window, "widget_factory", None)
+        if menu_mgr is None or factory is None:
+            return
+        w, h = self.window.screen_geometry.get_host_resolution()
+        cx = max(24, int(w // 2))
+        cy = max(24, int(h // 2))
+        menu_mgr.show_widget_creation_menu(cx, cy, factory)
+
+    def request_save(self, *, on_saved=None) -> None:
+        """Save the active profile edit with unified duplicate-key confirmation."""
         dupes = self.window.key_mapping_manager.find_duplicates()
         if not dupes:
-            self.window.finish_profile(True)
+            if self.window.finish_profile(True) and callable(on_saved):
+                on_saved()
             return
         keys_str = ", ".join(str(k) for k in dupes)
         dialog = Adw.AlertDialog(
@@ -260,11 +277,32 @@ class MappingEditorBar:
         dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
         dialog.set_default_response("cancel")
         dialog.set_close_response("cancel")
-        dialog.connect(
-            "response",
-            lambda _d, r: self.window.finish_profile(True) if r == "save" else None,
-        )
+
+        def _on_resp(_d, r: str) -> None:
+            if r == "save" and self.window.finish_profile(True) and callable(on_saved):
+                on_saved()
+
+        dialog.connect("response", _on_resp)
         dialog.present(self.window)
+
+    def _focus_conflicting_widget(self, target_ids: list[int]) -> None:
+        from waydroid_aio.engine import widget_capabilities as capabilities
+
+        widgets_by_id = {id(w): w for w in self.window.workspace_manager.iter_widgets()}
+        targets = [widgets_by_id[tid] for tid in target_ids if tid in widgets_by_id]
+        if not targets:
+            return
+        current = getattr(self.window.workspace_manager, "selected_widget", None)
+        if current in targets and len(targets) > 1:
+            next_widget = targets[(targets.index(current) + 1) % len(targets)]
+        else:
+            next_widget = targets[0]
+        self.window.workspace_manager.clear_all_selections(exclude_widget=next_widget)
+        capabilities.set_selected(next_widget, True)
+        self.window.workspace_manager.selected_widget = next_widget
+        if hasattr(next_widget, "grab_focus"):
+            next_widget.grab_focus()
+        self._conflict_popover.popdown()
 
     def _rebuild_conflict_popover(self, dupes, widget_names: dict[int, str] | None = None) -> None:
         while child := self._conflict_list.get_first_child():
@@ -278,6 +316,11 @@ class MappingEditorBar:
         }
         for combo, subs in dupes.items():
             names = ", ".join(names_by_id.get(s.target_id, s.target_name) for s in subs)
+            target_ids = [s.target_id for s in subs]
+            row_btn = Gtk.Button(
+                tooltip_text=_("Click to select conflicting control"),
+            )
+            row_btn.add_css_class("flat")
             lbl = Gtk.Label(
                 label=f"{combo}: {names} ({len(subs)})",
                 xalign=0,
@@ -285,7 +328,11 @@ class MappingEditorBar:
                 max_width_chars=42,
             )
             lbl.add_css_class("caption")
-            self._conflict_list.append(lbl)
+            row_btn.set_child(lbl)
+            row_btn.connect(
+                "clicked", lambda _b, tids=target_ids: self._focus_conflicting_widget(tids)
+            )
+            self._conflict_list.append(row_btn)
 
     def sync(self):
         edit = self.window.profiles.edit
@@ -293,7 +340,8 @@ class MappingEditorBar:
             dupes = self.window.key_mapping_manager.find_duplicates()
             dup_ids = {sub.target_id for subs in dupes.values() for sub in subs}
             widget_names: dict[int, str] = {}
-            for widget in self.window.workspace_manager.iter_widgets():
+            widgets = list(self.window.workspace_manager.iter_widgets())
+            for widget in widgets:
                 wid = id(widget)
                 widget_names[wid] = getattr(widget, "WIDGET_NAME", type(widget).__name__)
                 if wid in dup_ids:
@@ -309,6 +357,8 @@ class MappingEditorBar:
             else:
                 self.title.set_text(_("Editing profile · %s") % edit.name)
                 self.conflict_btn.set_visible(False)
+            if self.clear_btn is not None:
+                self.clear_btn.set_sensitive(bool(widgets))
             self.save.set_sensitive(self.window.profiles.dirty())
             self.undo_btn.set_sensitive(self.window.profiles.can_undo())
             self.redo_btn.set_sensitive(self.window.profiles.can_redo())

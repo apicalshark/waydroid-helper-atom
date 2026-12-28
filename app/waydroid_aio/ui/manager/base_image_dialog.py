@@ -119,6 +119,7 @@ class BaseImageDialog(Adw.Dialog):
         ota_expander = Adw.ExpanderRow(
             title=_("Custom OTA & Version"),
             subtitle=_("Optional HTTPS manifest overrides and build version selection."),
+            use_markup=False,
         )
         self.sys_ota_entry = Adw.EntryRow(title=_("System OTA URL (HTTPS)"))
         self.vnd_ota_entry = Adw.EntryRow(title=_("Vendor OTA URL (HTTPS)"))
