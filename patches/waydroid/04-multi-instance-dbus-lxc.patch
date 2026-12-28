@@ -2,7 +2,7 @@ diff --git a/tools/actions/container_manager.py b/tools/actions/container_manage
 index 6e088bb..c276e10 100644
 --- a/tools/actions/container_manager.py
 +++ b/tools/actions/container_manager.py
-@@ -22,9 +22,43 @@ class DbusContainerManager(dbus.service.Object):
+@@ -22,9 +22,88 @@ class DbusContainerManager(dbus.service.Object):
          self.looper = looper
          dbus.service.Object.__init__(self, bus, object_path)
  
@@ -39,14 +39,59 @@ index 6e088bb..c276e10 100644
 +                f"UID {caller_uid} is not authorized for this Android Instance",
 +            )
 +
++    def _validate_session(self, session):
++        import re
++        if not hasattr(session, "items"):
++            raise dbus.exceptions.DBusException(
++                "id.waydro.ContainerManager.InvalidArgs",
++                "Session payload must be a string map",
++            )
++        clean = {}
++        for raw_k, raw_v in session.items():
++            k = str(raw_k)
++            v = str(raw_v)
++            if any(ch in k or ch in v for ch in ("\n", "\r", "\x00")):
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"Session field {k!r} contains forbidden control characters",
++                )
++            clean[k] = v
++        for num_key in ("user_id", "group_id"):
++            if not clean.get(num_key, "").isdigit():
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"Invalid numeric session field: {num_key}",
++                )
++        if clean.get("lcd_density") and not clean["lcd_density"].isdigit():
++            raise dbus.exceptions.DBusException(
++                "id.waydro.ContainerManager.InvalidArgs",
++                "Invalid lcd_density",
++            )
++        wd = clean.get("wayland_display", "")
++        if wd and not re.fullmatch(r"[A-Za-z0-9._-]+", wd):
++            raise dbus.exceptions.DBusException(
++                "id.waydro.ContainerManager.InvalidArgs",
++                "Invalid wayland_display",
++            )
++        for path_key in ("xdg_runtime_dir", "pulse_runtime_path"):
++            pval = clean.get(path_key, "")
++            if pval and (not pval.startswith("/") or ".." in pval.split("/")):
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"Invalid path for {path_key}",
++                )
++        clean["waydroid_data"] = tools.config.defaults["data"]
++        return clean
++
      @helpers.logging.log_exceptions
      @dbus.service.method("id.waydro.ContainerManager", in_signature='a{ss}', out_signature='', sender_keyword="sender", connection_keyword="conn")
      def Start(self, session, sender, conn):
 +        self._authorize_sender(sender, conn)
++        session = self._validate_session(session)
          dbus_info = dbus.Interface(conn.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus/Bus", False), "org.freedesktop.DBus")
          uid = dbus_info.GetConnectionUnixUser(sender)
          if str(uid) not in ["0", session["user_id"]]:
-@@ -35,27 +57,31 @@ class DbusContainerManager(dbus.service.Object):
+@@ -35,27 +114,31 @@ class DbusContainerManager(dbus.service.Object):
          do_start(self.args, session)
  
      @helpers.logging.log_exceptions
@@ -86,7 +131,7 @@ index 6e088bb..c276e10 100644
          if not actions.initializer.is_initialized(self.args):
              raise RuntimeError("Waydroid is not initialized")
          try:
-@@ -119,7 +145,7 @@ def start(args):
+@@ -119,7 +202,7 @@ def start(args):
      _container_manager = DbusContainerManager(mainloop, dbus.SystemBus(), '/ContainerManager', args)
  
      try:
@@ -95,7 +140,7 @@ index 6e088bb..c276e10 100644
      except dbus.exceptions.NameExistsException:
          logging.error("Container service is already running")
          return
-@@ -204,7 +230,7 @@ def do_start(args, session):
+@@ -204,7 +287,7 @@ def do_start(args, session):
      # Create session-specific LXC config file
      helpers.lxc.generate_session_lxc_config(args, session)
      # Backwards compatibility

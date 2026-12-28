@@ -499,3 +499,75 @@ def test_emulator_window_no_instance_cfg_or_eco_mode_typos() -> None:
     assert "self.instance_cfg" not in emu
     assert "eco_mode=" not in emu
     assert "eco=self._eco_mode" in emu
+
+
+def test_slice1_hardened_bridge_and_patch_contracts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Slice 1 security, locking, fast-path, seccomp, and patch invariants."""
+    from waydroid_aio.core.instance_service import InstanceService
+
+    bridge = (REPO_ROOT / "runtime" / "waydroid-aio-bridge").read_text(encoding="utf-8")
+    assert "resolve_caller_identity()" in bridge
+    assert "PKEXEC_UID" in bridge and "SUDO_UID" in bridge
+    assert "_dirfd_rmtree()" in bridge
+    assert "_dirfd_chown_tree()" in bridge
+    assert "restore_instance_config_ownership()" in bridge
+    assert "apply_persisted_seccomp_rules()" in bridge
+    assert "seccomp_allow.json" in bridge
+    assert "class _RWLock:" in bridge
+    assert "_run_child_with_timeout(" in bridge
+    assert "dbus-policy.lock" in bridge
+    assert "local need_init=0" in bridge
+    assert 'if [[ "$dir_uid" != "$caller_uid" && "$dir_uid" != "0" ]]' not in bridge
+    assert 'run("tar", "-C", "/"' not in bridge
+    assert 'run("cp", "-rT"' not in bridge
+
+    p4 = (REPO_ROOT / "patches" / "waydroid" / "04-multi-instance-dbus-lxc.patch").read_text(
+        encoding="utf-8"
+    )
+    assert "_validate_session" in p4
+    assert 'clean["waydroid_data"] = tools.config.defaults["data"]' in p4
+
+    p6 = (REPO_ROOT / "patches" / "waydroid" / "06-per-instance-net.patch").read_text(
+        encoding="utf-8"
+    )
+    assert "WAYDROID_AIO_RUNTIME_DIR" in p6
+    assert "/run/waydroid-aio/slot-" in p6
+
+    p7 = (REPO_ROOT / "patches" / "waydroid" / "07-prefer-amd-intel-gpu.patch").read_text(
+        encoding="utf-8"
+    )
+    assert "_validate_dri_render_node" in p7
+    assert "S_ISCHR" in p7
+
+    svc = InstanceService(instance_id="farm", slot=3)
+    assert svc.instance_env()["WAYDROID_AIO_RUNTIME_DIR"] == "/run/waydroid-aio/slot-3"
+
+    # BridgeClient post-session OSError/ConnectionError must raise BridgeError, never re-prompt pkexec
+    client = BridgeClient(
+        appdir=tmp_path,
+        aio_home=tmp_path / "aio",
+        socket_path=tmp_path / "bridge.sock",
+    )
+
+    async def _ok_ensure() -> bool:
+        return True
+
+    async def _broken_call(_argv: list[str]) -> str:
+        raise ConnectionError("broken pipe")
+
+    async def _dead_ping() -> bool:
+        return False
+
+    async def _forbid_exec(*_a, **_k):
+        raise AssertionError("Must not fall back to second pkexec prompt")
+
+    monkeypatch.setattr(client, "_ensure_session", _ok_ensure)
+    monkeypatch.setattr(client, "_session_call", _broken_call)
+    monkeypatch.setattr(client, "ping_session", _dead_ping)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _forbid_exec)
+
+    with pytest.raises(BridgeError):
+        asyncio.run(client._run(["pkexec", "waydroid-aio-bridge", "stop-all"]))
+    assert asyncio.run(client.ensure_running()) is True

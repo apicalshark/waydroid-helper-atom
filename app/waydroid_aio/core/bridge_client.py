@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import sys
 from pathlib import Path
 
@@ -85,7 +86,32 @@ class BridgeClient:
             return Path(env_appdir)
         return Path(sys.argv[0]).resolve().parent.parent
 
+    _POLKIT_BRIDGE_BIN = Path("/usr/local/libexec/waydroid-aio-bridge")
+    _POLKIT_POLICY_FILE = Path(
+        "/usr/share/polkit-1/actions/io.github.waydroid_aio.Desktop.bridge.policy"
+    )
+
+    @classmethod
+    def _is_verified_root_file(cls, path: Path, *, executable: bool = False) -> bool:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        if st.st_uid != 0:
+            return False
+        if st.st_mode & 0o022:
+            return False
+        if executable and not os.access(path, os.X_OK):
+            return False
+        return True
+
     def resolve_bridge_bin(self) -> str:
+        if self._is_verified_root_file(
+            self._POLKIT_BRIDGE_BIN, executable=True
+        ) and self._is_verified_root_file(self._POLKIT_POLICY_FILE):
+            return str(self._POLKIT_BRIDGE_BIN)
         candidate = self.appdir / "bin" / "waydroid-aio-bridge"
         if candidate.is_file():
             return str(candidate)
@@ -347,6 +373,10 @@ class BridgeClient:
                 ),
             )
 
+    async def ensure_running(self) -> bool:
+        """Ensure the root session Host Bridge is running (single pkexec elevation)."""
+        return await self._ensure_session()
+
     async def register_lease(self) -> bool:
         """Register this process's PID lease with the running Host Bridge session."""
         if not self.socket_path.exists():
@@ -437,9 +467,23 @@ class BridgeClient:
                         f"Timed out waiting for Host Bridge command '{argv[2]}'.",
                         title="Host Bridge Timeout",
                     ) from exc
-                except (OSError, ConnectionError):
+                except (OSError, ConnectionError) as exc:
                     if await self.ping_session():
-                        return await self._session_call(argv)
+                        try:
+                            return await self._session_call(argv)
+                        except (OSError, ConnectionError) as retry_exc:
+                            raise BridgeError(
+                                1,
+                                str(retry_exc),
+                                title="Host Bridge Disconnected",
+                                summary="Lost connection to the Host Bridge while running command.",
+                            ) from retry_exc
+                    raise BridgeError(
+                        1,
+                        str(exc),
+                        title="Host Bridge Disconnected",
+                        summary="Lost connection to the Host Bridge session.",
+                    ) from exc
 
         proc = await asyncio.create_subprocess_exec(
             *argv,
