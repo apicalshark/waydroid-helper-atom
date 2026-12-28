@@ -83,6 +83,7 @@ class InstanceService:
             "WAYDROID_AIO_INSTANCE": self.instance_id,
             "WAYDROID_AIO_SLOT": str(self.slot),
             "WAYDROID_AIO_DBUS_NAME": self.dbus_name,
+            "WAYDROID_AIO_RUNTIME_DIR": f"/run/waydroid-aio/slot-{self.slot}",
         }
         for key in (
             "WAYDROID_AIO_HOME",

@@ -2,7 +2,7 @@ diff --git a/data/scripts/waydroid-net.sh b/data/scripts/waydroid-net.sh
 index 3ce3910..21eb923 100755
 --- a/data/scripts/waydroid-net.sh
 +++ b/data/scripts/waydroid-net.sh
-@@ -1,26 +1,44 @@
+@@ -1,26 +1,49 @@
  #!/bin/sh -
  
 -varrun="/run/waydroid-lxc"
@@ -15,6 +15,7 @@ index 3ce3910..21eb923 100755
 +    ''|*[!0-9]*) SLOT=0 ;;
 +esac
 +INSTANCE_DIR="${WAYDROID_AIO_INSTANCE_DIR:-/var/lib/waydroid}"
++RUNTIME_DIR="${WAYDROID_AIO_RUNTIME_DIR:-/run/waydroid-aio/slot-${SLOT}}"
 +if [ -n "${WAYDROID_AIO_SLOT:-}" ]; then
 +    LXC_NAME="waydroid-slot${SLOT}"
 +else
@@ -30,7 +31,11 @@ index 3ce3910..21eb923 100755
  case "$(lxc-info --version)" in [012].*) net_link_key="lxc.network.link" ;; esac
 -vnic=$(awk "\$1 == \"$net_link_key\" {print \$3}" /var/lib/waydroid/lxc/waydroid/config)
 -: ${vnic:=waydroid0}
-+vnic=$(awk "\$1 == \"$net_link_key\" {print \$3}" "${INSTANCE_DIR}/lxc/${LXC_NAME}/config" 2>/dev/null || true)
++LXC_CFG="${RUNTIME_DIR}/lxc/${LXC_NAME}/config"
++if [ ! -f "$LXC_CFG" ]; then
++    LXC_CFG="${INSTANCE_DIR}/lxc/${LXC_NAME}/config"
++fi
++vnic=$(awk "\$1 == \"$net_link_key\" {print \$3}" "$LXC_CFG" 2>/dev/null || true)
 +: "${vnic:=${EXPECTED_VNIC}}"
  
 -if [ "$vnic" != "waydroid0" ]; then
@@ -58,7 +63,7 @@ index 3ce3910..21eb923 100755
  LXC_DHCP_MAX="253"
  LXC_DHCP_CONFILE=""
  LXC_DHCP_PING="true"
-@@ -103,25 +121,25 @@ start_nftables() {
+@@ -103,25 +126,25 @@ start_nftables() {
      NFT_RULESET=""
      if [ -n "$LXC_IPV6_ARG" ] && [ "$LXC_IPV6_NAT" = "true" ]; then
          NFT_RULESET="${NFT_RULESET}
@@ -100,7 +105,7 @@ index 3ce3910..21eb923 100755
      nft "${NFT_RULESET}"
  }
  
-@@ -226,15 +244,15 @@ stop_iptables() {
+@@ -226,15 +249,15 @@ stop_iptables() {
  stop_nftables() {
      # Adding table before removing them is just to avoid
      # delete error for non-existent table
@@ -154,7 +159,7 @@ index a4614e8..c1f2fc1 100644
  import re
  from contextlib import suppress
  from shutil import which
-@@ -39,8 +41,15 @@ def adb_disconnect(args):
+@@ -39,8 +41,20 @@ def adb_disconnect(args):
  
  def get_device_ip_address():
      # The IP address is queried from the DHCP lease file.
@@ -164,8 +169,13 @@ index a4614e8..c1f2fc1 100644
 -            if match:
 -                return match.group().strip()
 +    slot = os.environ.get("WAYDROID_AIO_SLOT", "").strip()
-+    bridge = "waydroid" + slot if slot.isdigit() else "waydroid0"
++    slot_num = slot if slot.isdigit() else "0"
++    bridge = "waydroid" + slot_num
++    runtime_dir = os.environ.get("WAYDROID_AIO_RUNTIME_DIR", "").strip() or (
++        "/run/waydroid-aio/slot-" + slot_num
++    )
 +    lease_candidates = [
++        os.path.join(runtime_dir, "dnsmasq.leases"),
 +        os.path.join(tools.config.defaults["work"], "run", "dnsmasq.leases"),
 +        "/var/lib/misc/dnsmasq.{}.leases".format(bridge),
 +    ]

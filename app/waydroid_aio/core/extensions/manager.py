@@ -237,6 +237,7 @@ def validate_tx_plan_paths(
     instance_dir: Path,
     *,
     cache_dir: Path | None = None,
+    inspect_archives: bool = True,
 ) -> None:
     """Validate every filesystem path in an extension transaction plan before any write.
 
@@ -298,7 +299,7 @@ def validate_tx_plan_paths(
             archive_path = Path(archive)
             if archive_path.is_symlink():
                 raise ValueError(f"Step {idx} (extract_overlay): archive must not be a symlink")
-            if archive_path.is_file():
+            if inspect_archives and archive_path.is_file():
                 with tarfile.open(archive_path, "r:*") as tf:
                     members = tf.getmembers()
                     symlink_paths: set[Path] = set()
@@ -356,6 +357,7 @@ def validate_tx_plan_paths(
                     rel,
                     f"step {idx} (rm_overlay_rw)",
                     checked_ancestors=checked_overlay_rw,
+                    base_resolved=overlay_rw_dir,
                 )
 
         elif action == "rm_data":
@@ -364,7 +366,11 @@ def validate_tx_plan_paths(
                 raise ValueError(f"Step {idx} (rm_data): 'paths' must be a list")
             for rel in paths:
                 _validate_jailed_rel_path(
-                    data_dir, rel, f"step {idx} (rm_data)", checked_ancestors=checked_data
+                    data_dir,
+                    rel,
+                    f"step {idx} (rm_data)",
+                    checked_ancestors=checked_data,
+                    base_resolved=data_dir,
                 )
 
         elif action == "cp_to_data":
@@ -1027,6 +1033,7 @@ class ExtensionManager:
             plan_payload,
             self.instance_dir,
             cache_dir=self.cache_dir,
+            inspect_archives=False,
         )
 
         with self.repository.installed_transaction(new, removed) as commit_records:
