@@ -415,11 +415,15 @@ class MediaManagerDialog(Adw.Dialog):
         if failed:
             task = failed[-1]
             self._banner_task_id = task.id
-            self._banner_mode = "retry"
             self.transfer_banner.set_title(
                 _("Failed: {label} — {err}").format(label=task.label, err=task.error)
             )
-            self.transfer_banner.set_button_label(_("Retry"))
+            if task.retryable:
+                self._banner_mode = "retry"
+                self.transfer_banner.set_button_label(_("Retry"))
+            else:
+                self._banner_mode = "dismiss"
+                self.transfer_banner.set_button_label(_("Dismiss"))
             self.transfer_banner.set_revealed(True)
             return
         self._banner_task_id = None
@@ -427,12 +431,12 @@ class MediaManagerDialog(Adw.Dialog):
         self.transfer_banner.set_revealed(False)
 
     def _on_banner_action(self, *_args) -> None:
-        if not self._banner_task_id:
-            return
-        if self._banner_mode == "cancel":
+        if self._banner_mode == "cancel" and self._banner_task_id:
             self.coordinator.cancel_task(self._banner_task_id)
-        elif self._banner_mode == "retry":
+        elif self._banner_mode == "retry" and self._banner_task_id:
             self.coordinator.retry_task(self._banner_task_id)
+        elif self._banner_mode == "dismiss":
+            self.coordinator.clear_finished()
 
     def _on_transfer_completed(self, task: TransferTask) -> None:
         if task.kind == "push":

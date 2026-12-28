@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import subprocess
 from pathlib import Path
+from typing import Any
 
 from waydroid_aio.core.boot_state import (
     BootPhase,
@@ -77,6 +79,97 @@ def test_transfer_coordinator_retry_prunes_superseded_failed_task() -> None:
         assert all(t.id != task.id for t in coord.tasks)
         assert len(coord.failed_tasks) == 0
         coord.cancel_task(retried.id)
+        await asyncio.sleep(0)
+
+    asyncio.run(_exercise())
+
+
+def test_media_manager_banner_dismisses_non_retryable_failed_task() -> None:
+    src = (UI_DIR / "emulator" / "media_manager_dialog.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    methods: dict[str, ast.FunctionDef] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "MediaManagerDialog":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name in {
+                    "_sync_transfer_banner",
+                    "_on_banner_action",
+                }:
+                    methods[item.name] = item
+    assert set(methods) == {"_sync_transfer_banner", "_on_banner_action"}
+
+    ns: dict[str, Any] = {"_": lambda s: s}
+    for fn_node in methods.values():
+        mod = ast.Module(body=[fn_node], type_ignores=[])
+        ast.fix_missing_locations(mod)
+        exec(compile(mod, str(UI_DIR / "emulator" / "media_manager_dialog.py"), "exec"), ns)
+
+    class _FakeBanner:
+        def __init__(self) -> None:
+            self.title = ""
+            self.button_label = ""
+            self.revealed = False
+
+        def set_title(self, title: str) -> None:
+            self.title = title
+
+        def set_button_label(self, label: str) -> None:
+            self.button_label = label
+
+        def set_revealed(self, revealed: bool) -> None:
+            self.revealed = revealed
+
+    class _FakeDialog:
+        _sync_transfer_banner = ns["_sync_transfer_banner"]
+        _on_banner_action = ns["_on_banner_action"]
+
+        def __init__(self, coordinator: TransferCoordinator) -> None:
+            self.coordinator = coordinator
+            self.transfer_banner = _FakeBanner()
+            self._banner_task_id: str | None = None
+            self._banner_mode: str = "none"
+            self.coordinator.on("changed", self._sync_transfer_banner)
+
+    async def _exercise() -> None:
+        coord = TransferCoordinator(get_serial=lambda: "127.0.0.1:5555")
+        dialog = _FakeDialog(coord)
+
+        # Non-retryable failed task must offer Dismiss and clear finished tasks on click
+        non_retryable = coord.enqueue_push(
+            Path("/tmp/nonexistent-nonretry.bin"), "/sdcard/Download"
+        )
+        coord.cancel_task(non_retryable.id)
+        non_retryable.status = "failed"
+        non_retryable.error = "unsupported source"
+        non_retryable.retryable = False
+
+        dialog._sync_transfer_banner()
+        assert dialog._banner_mode == "dismiss"
+        assert dialog.transfer_banner.button_label == "Dismiss"
+        assert dialog.transfer_banner.revealed is True
+
+        dialog._on_banner_action()
+        assert len(coord.failed_tasks) == 0
+        assert dialog.transfer_banner.revealed is False
+        assert dialog._banner_mode == "none"
+        assert dialog._banner_task_id is None
+
+        # Retryable failed task still offers Retry and retries on click
+        retryable = coord.enqueue_push(Path("/tmp/nonexistent-retry.bin"), "/sdcard/Download")
+        coord.cancel_task(retryable.id)
+        retryable.status = "failed"
+        retryable.error = "transient adb disconnect"
+        retryable.retryable = True
+
+        dialog._sync_transfer_banner()
+        assert dialog._banner_mode == "retry"
+        assert dialog.transfer_banner.button_label == "Retry"
+        assert dialog.transfer_banner.revealed is True
+
+        dialog._on_banner_action()
+        assert len(coord.failed_tasks) == 0
+        assert len(coord.active_tasks) == 1
+        coord.cancel_all()
         await asyncio.sleep(0)
 
     asyncio.run(_exercise())
