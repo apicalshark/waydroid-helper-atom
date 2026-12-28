@@ -55,6 +55,11 @@ class BaseImageDialog(Adw.Dialog):
         self._pulse_id: int = 0
         self._downloading: bool = False
         self._system_type: str = "GAPPS"
+        self._ui_lock = threading.Lock()
+        self._pending_progress: ImageProgress | None = None
+        self._progress_idle_scheduled: bool = False
+        self._pending_logs: list[str] = []
+        self._log_idle_scheduled: bool = False
 
         toolbar_view = Adw.ToolbarView()
         header = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
@@ -256,18 +261,41 @@ class BaseImageDialog(Adw.Dialog):
         self.close_btn.set_label(_("Cancel") if busy else _("Close"))
 
     def _on_progress_from_thread(self, prog: ImageProgress) -> None:
+        with self._ui_lock:
+            self._pending_progress = prog
+            if self._progress_idle_scheduled:
+                return
+            self._progress_idle_scheduled = True
+
         def _apply() -> bool:
+            with self._ui_lock:
+                latest = self._pending_progress
+                self._pending_progress = None
+                self._progress_idle_scheduled = False
+            if latest is None:
+                return GLib.SOURCE_REMOVE
             self._stop_pulse()
-            self.progress.set_fraction(max(0.0, min(1.0, prog.fraction)))
-            self.progress.set_text(f"{prog.fraction * 100:.0f}%")
-            self.status_label.set_label(prog.message)
+            self.progress.set_fraction(max(0.0, min(1.0, latest.fraction)))
+            self.progress.set_text(f"{latest.fraction * 100:.0f}%")
+            self.status_label.set_label(latest.message)
             return GLib.SOURCE_REMOVE
 
         GLib.idle_add(_apply)
 
     def _on_log_from_thread(self, line: str) -> None:
+        with self._ui_lock:
+            self._pending_logs.append(line)
+            if self._log_idle_scheduled:
+                return
+            self._log_idle_scheduled = True
+
         def _apply() -> bool:
-            self._append_log(line)
+            with self._ui_lock:
+                batch = "".join(self._pending_logs)
+                self._pending_logs.clear()
+                self._log_idle_scheduled = False
+            if batch:
+                self._append_log(batch)
             return GLib.SOURCE_REMOVE
 
         GLib.idle_add(_apply)

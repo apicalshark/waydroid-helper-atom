@@ -303,7 +303,10 @@ class ProfileWorkspace:
                 return kind
         except FileNotFoundError:
             pass
-        except (ValueError, OSError):
+        except ValueError:
+            backup_corrupt_file(path)
+            logger.warning("Could not read input device selection for %s", package, exc_info=True)
+        except OSError:
             logger.warning("Could not read input device selection for %s", package, exc_info=True)
         return "keyboard"
 

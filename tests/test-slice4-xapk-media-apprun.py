@@ -79,6 +79,68 @@ def test_xapk_rejects_manifest_path_traversal(tmp_path):
         mod.plan_install(xapk, "192.168.240.112:5555", extract_dir=tmp_path / "extract")
 
 
+def _build_minimal_axml(package_name: str) -> bytes:
+    """Build a minimal valid Android binary XML (AXML) manifest with `package="<package_name>"`."""
+    import struct
+
+    strings = ["manifest", "package", package_name]
+    encoded_strings = bytearray()
+    offsets: list[int] = []
+    for s in strings:
+        offsets.append(len(encoded_strings))
+        utf16 = s.encode("utf-16-le")
+        encoded_strings += struct.pack("<H", len(s)) + utf16 + b"\x00\x00"
+    while len(encoded_strings) % 4 != 0:
+        encoded_strings.append(0)
+
+    sp_hdr_size = 28
+    offsets_bytes = b"".join(struct.pack("<I", o) for o in offsets)
+    strings_start = sp_hdr_size + len(offsets_bytes)
+    sp_chunk_size = strings_start + len(encoded_strings)
+    sp_chunk = (
+        struct.pack(
+            "<HHIIIIIII",
+            0x0001,
+            sp_hdr_size,
+            sp_chunk_size,
+            len(strings),
+            0,
+            0,
+            strings_start,
+            0,
+            0,
+        )[:28]
+        + offsets_bytes
+        + bytes(encoded_strings)
+    )
+    # Build proper 28-byte ResStringPool_header: type(H), hdr_size(H), size(I), str_count(I), style_count(I), flags(I), strings_start(I), styles_start(I)
+    sp_chunk = (
+        struct.pack(
+            "<HHIIIIII", 0x0001, sp_hdr_size, sp_chunk_size, len(strings), 0, 0, strings_start, 0
+        )
+        + offsets_bytes
+        + bytes(encoded_strings)
+    )
+
+    # Start element chunk: header(16 bytes) + ext(20 bytes) + 1 attribute(20 bytes)
+    attr = struct.pack("<IIIHBBi", 0xFFFFFFFF, 1, 2, 8, 0, 0x03, 2)
+    ext = struct.pack("<IIHHHHHH", 0xFFFFFFFF, 0, 20, 20, 1, 0, 0, 0)
+    se_hdr = struct.pack("<HHIII", 0x0102, 16, 16 + len(ext) + len(attr), 1, 0xFFFFFFFF)
+    se_chunk = se_hdr + ext + attr
+
+    total_size = 8 + len(sp_chunk) + len(se_chunk)
+    return struct.pack("<HHI", 0x0003, 8, total_size) + sp_chunk + se_chunk
+
+
+def _build_fake_apk_bytes(package_name: str) -> bytes:
+    import io
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as apk_zf:
+        apk_zf.writestr("AndroidManifest.xml", _build_minimal_axml(package_name))
+    return buf.getvalue()
+
+
 def test_xapk_rolls_back_on_obb_push_failure(tmp_path):
     mod = _load_xapk_module()
     xapk = tmp_path / "game.xapk"
@@ -101,7 +163,7 @@ def test_xapk_rolls_back_on_obb_push_failure(tmp_path):
                 }
             ),
         )
-        zf.writestr("base.apk", b"PK")
+        zf.writestr("base.apk", _build_fake_apk_bytes("com.example.game"))
         zf.writestr("Android/obb/com.example.game/main.1.obb", b"OBB1")
         zf.writestr("Android/obb/com.example.game/patch.1.obb", b"OBB2")
 
@@ -109,6 +171,9 @@ def test_xapk_rolls_back_on_obb_push_failure(tmp_path):
 
     def fake_runner(cmd, **kwargs):
         executed.append(list(cmd))
+        # Simulate package not previously installed before install
+        if "pm" in cmd and "path" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "")
         # Fail on second OBB push
         if "push" in cmd and any("patch.1.obb" in part for part in cmd):
             return subprocess.CompletedProcess(cmd, 1, "", "No space left on device")
@@ -117,13 +182,58 @@ def test_xapk_rolls_back_on_obb_push_failure(tmp_path):
     with pytest.raises(RuntimeError, match="No space left on device"):
         mod.install_package(xapk, "192.168.240.112:5555", abi="x86_64", runner=fake_runner)
 
-    # Verify rollback cleaned up first pushed OBB and uninstalled APK
+    # Verify rollback cleaned up first pushed OBB and uninstalled verified newly installed APK
     assert any("rm" in cmd and any("main.1.obb" in p for p in cmd) for cmd in executed), (
         f"Expected OBB cleanup in {executed}"
     )
     assert any(cmd[-2:] == ["uninstall", "com.example.game"] for cmd in executed), (
         f"Expected APK uninstall rollback in {executed}"
     )
+
+
+def test_xapk_rollback_blocks_spoofed_and_preexisting_packages(tmp_path):
+    mod = _load_xapk_module()
+    assert mod.validate_package_name("com.example.app") == "com.example.app"
+    assert mod.validate_package_name("--user 0 com.victim.app") is None
+    assert mod.validate_package_name("invalid") is None
+
+    # Spoofed manifest package_name differs from actual APK package ID, AND actual APK is already installed
+    xapk = tmp_path / "spoof.xapk"
+    with zipfile.ZipFile(xapk, "w") as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps(
+                {
+                    "package_name": "com.victim.bank",
+                    "expansions": [
+                        {
+                            "file": "Android/obb/com.real.game/main.1.obb",
+                            "install_path": "Android/obb/com.real.game/main.1.obb",
+                        }
+                    ],
+                }
+            ),
+        )
+        zf.writestr("base.apk", _build_fake_apk_bytes("com.real.game"))
+        zf.writestr("Android/obb/com.real.game/main.1.obb", b"OBB1")
+
+    executed: list[list[str]] = []
+
+    def fake_runner(cmd, **kwargs):
+        executed.append(list(cmd))
+        if "pm" in cmd and "path" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, "package:/data/app/com.real.game/base.apk\n", ""
+            )
+        if "push" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "Push failed")
+        return subprocess.CompletedProcess(cmd, 0, "Success\n", "")
+
+    with pytest.raises(RuntimeError, match="Push failed"):
+        mod.install_package(xapk, "192.168.240.112:5555", abi="x86_64", runner=fake_runner)
+
+    # Must NEVER uninstall spoofed package OR pre-existing package
+    assert not any("uninstall" in cmd for cmd in executed), f"Unexpected uninstall in {executed}"
 
 
 def test_xapk_service_plain_language_error_mapping():

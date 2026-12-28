@@ -18,6 +18,7 @@ import re
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,7 @@ from pathlib import Path
 from typing import Callable, Iterable, Sequence
 
 SUPPORTED_EXTENSIONS = (".apk", ".apks", ".apkm", ".xapk")
+_ANDROID_PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
 MAX_EXTRACT_BYTES = int(os.environ.get("WAYDROID_AIO_XAPK_MAX_BYTES", str(8 * 1024 * 1024 * 1024)))
 
 DEFAULT_ABI_PRIORITY = ("x86_64", "arm64-v8a", "armeabi-v7a", "x86", "armeabi")
@@ -119,6 +121,165 @@ def _validate_remote_obb_path(raw_path: str) -> str:
     if ".." in parts:
         raise ValueError(f"Remote OBB path contains traversal: {raw_path!r}")
     return norm
+
+
+def validate_package_name(package_name: str | None) -> str | None:
+    """Validate an Android application package ID against strict dotted-identifier rules."""
+    if not isinstance(package_name, str):
+        return None
+    cleaned = package_name.strip()
+    if not cleaned or len(cleaned) > 255 or not _ANDROID_PACKAGE_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _parse_axml_package_name(raw: bytes) -> str | None:
+    """Extract the `package` attribute from an Android binary XML (AXML) AndroidManifest.xml."""
+    if len(raw) < 8:
+        return None
+    res_type, hdr_size, _total_size = struct.unpack_from("<HHI", raw, 0)
+    if res_type != 0x0003:  # RES_XML_TYPE
+        return None
+
+    strings: list[str] = []
+    pos = hdr_size
+    while pos + 8 <= len(raw):
+        ctype, chdr_size, csize = struct.unpack_from("<HHI", raw, pos)
+        if csize < 8 or pos + csize > len(raw):
+            break
+        if ctype == 0x0001 and csize >= 28:  # RES_STRING_POOL_TYPE
+            str_count, _style_count, flags, strings_start, _styles_start = struct.unpack_from(
+                "<IIIII", raw, pos + 8
+            )
+            is_utf8 = bool(flags & (1 << 8))
+            offsets_base = pos + chdr_size
+            pool_base = pos + strings_start
+            for i in range(str_count):
+                off_pos = offsets_base + i * 4
+                if off_pos + 4 > pos + csize:
+                    break
+                (soff,) = struct.unpack_from("<I", raw, off_pos)
+                sp = pool_base + soff
+                if sp >= pos + csize:
+                    strings.append("")
+                    continue
+                if is_utf8:
+                    # Skip UTF-16 char length (1 or 2 bytes)
+                    if sp >= pos + csize:
+                        strings.append("")
+                        continue
+                    b0 = raw[sp]
+                    sp += 2 if (b0 & 0x80) else 1
+                    if sp >= pos + csize:
+                        strings.append("")
+                        continue
+                    b1 = raw[sp]
+                    if b1 & 0x80:
+                        if sp + 1 >= pos + csize:
+                            strings.append("")
+                            continue
+                        byte_len = ((b1 & 0x7F) << 8) | raw[sp + 1]
+                        sp += 2
+                    else:
+                        byte_len = b1
+                        sp += 1
+                    strings.append(raw[sp : sp + byte_len].decode("utf-8", errors="replace"))
+                else:
+                    if sp + 2 > pos + csize:
+                        strings.append("")
+                        continue
+                    (char_len,) = struct.unpack_from("<H", raw, sp)
+                    sp += 2
+                    if char_len & 0x8000:
+                        if sp + 2 > pos + csize:
+                            strings.append("")
+                            continue
+                        (low,) = struct.unpack_from("<H", raw, sp)
+                        char_len = ((char_len & 0x7FFF) << 16) | low
+                        sp += 2
+                    strings.append(
+                        raw[sp : sp + char_len * 2].decode("utf-16-le", errors="replace")
+                    )
+        elif ctype == 0x0102 and csize >= 36:  # RES_XML_START_ELEMENT_TYPE
+            ext_pos = pos + chdr_size
+            if ext_pos + 20 <= pos + csize:
+                _ns, name_idx, attr_start, attr_size, attr_count = struct.unpack_from(
+                    "<IIHHH", raw, ext_pos
+                )
+                elem_name = strings[name_idx] if 0 <= name_idx < len(strings) else ""
+                if elem_name == "manifest" and attr_size >= 20:
+                    abase = ext_pos + attr_start
+                    for i in range(attr_count):
+                        apos = abase + i * attr_size
+                        if apos + 20 > pos + csize:
+                            break
+                        _ans, aname_idx, raw_val_idx, _vsize, _v0, vtype, vdata = (
+                            struct.unpack_from("<IIIHBBi", raw, apos)
+                        )
+                        aname = strings[aname_idx] if 0 <= aname_idx < len(strings) else ""
+                        if aname == "package":
+                            if 0 <= raw_val_idx < len(strings):
+                                return validate_package_name(strings[raw_val_idx])
+                            if vtype == 0x03 and 0 <= vdata < len(strings):
+                                return validate_package_name(strings[vdata])
+        pos += csize
+    return None
+
+
+def extract_apk_package_name(apk_path: Path) -> str | None:
+    """Derive and validate the Android package ID from an APK's AndroidManifest.xml."""
+    try:
+        with zipfile.ZipFile(apk_path, "r") as zf:
+            if "AndroidManifest.xml" in zf.namelist():
+                raw = zf.read("AndroidManifest.xml")
+                parsed = _parse_axml_package_name(raw)
+                if parsed:
+                    return parsed
+    except (OSError, zipfile.BadZipFile, struct.error):
+        pass
+    for tool in ("aapt2", "aapt"):
+        binary = shutil.which(tool)
+        if not binary:
+            continue
+        try:
+            proc = subprocess.run(
+                [binary, "dump", "badging", str(apk_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15.0,
+            )
+            if proc.returncode == 0 and proc.stdout:
+                m = re.search(r"package:\s+name='([^']+)'", proc.stdout)
+                if m:
+                    return validate_package_name(m.group(1))
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None
+
+
+def _is_package_installed(
+    runner: Callable[..., subprocess.CompletedProcess],
+    adb_bin: str,
+    serial: str,
+    package_name: str,
+) -> bool | None:
+    """Return True if `package_name` is already installed on device, False if absent, None if unknown."""
+    valid_pkg = validate_package_name(package_name)
+    if not valid_pkg:
+        return None
+    try:
+        proc = _run_adb(
+            runner,
+            [adb_bin, "-s", serial, "shell", "pm", "path", valid_pkg],
+            timeout=20.0,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out = (proc.stdout or "").strip()
+    if proc.returncode == 0 and any(line.startswith("package:") for line in out.splitlines()):
+        return True
+    return False
 
 
 def detect_device_abis(
@@ -544,6 +705,17 @@ def install_package(
         if not dry_run:
             apk_installed = False
             pushed_obbs: list[str] = []
+            # Only consider uninstall rollback if we can derive a valid package ID directly
+            # from the base APK AND verify it was not already installed prior to this install.
+            verified_rollback_pkg: str | None = None
+            if len(plan.adb_commands) > 1 and plan.apk_files:
+                base_apk = next((p for p in plan.apk_files if is_base_apk(p)), plan.apk_files[0])
+                apk_pkg = extract_apk_package_name(base_apk)
+                if apk_pkg is not None:
+                    already_present = _is_package_installed(runner, adb_bin, serial, apk_pkg)
+                    if already_present is False:
+                        verified_rollback_pkg = apk_pkg
+
             for idx, cmd in enumerate(plan.adb_commands):
                 is_mkdir = len(cmd) >= 5 and cmd[3] == "shell" and cmd[4] == "mkdir"
                 cmd_timeout = 30.0 if is_mkdir else 300.0
@@ -554,7 +726,7 @@ def install_package(
                         runner,
                         adb_bin,
                         serial,
-                        plan.package_name if apk_installed else None,
+                        verified_rollback_pkg if apk_installed else None,
                         pushed_obbs,
                     )
                     raise RuntimeError(
@@ -567,7 +739,7 @@ def install_package(
                             runner,
                             adb_bin,
                             serial,
-                            plan.package_name if apk_installed else None,
+                            verified_rollback_pkg if apk_installed else None,
                             pushed_obbs,
                         )
                     err_detail = (proc.stderr or proc.stdout or "").strip()
@@ -601,11 +773,12 @@ def _rollback_partial_install(
             )
         except Exception:
             pass
-    if package_name:
+    valid_pkg = validate_package_name(package_name)
+    if valid_pkg:
         try:
             _run_adb(
                 runner,
-                [adb_bin, "-s", serial, "uninstall", package_name],
+                [adb_bin, "-s", serial, "uninstall", valid_pkg],
                 timeout=60.0,
             )
         except Exception:

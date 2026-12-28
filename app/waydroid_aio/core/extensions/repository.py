@@ -231,7 +231,13 @@ class ExtensionRepository:
                         if pkg.extension_id not in installed:
                             installed[pkg.extension_id] = pkg
                     except Exception as exc:
-                        logger.warning("Skipping unreadable legacy record %s: %s", desc_path, exc)
+                        backup = backup_corrupt_file(desc_path)
+                        logger.warning(
+                            "Skipping unreadable legacy record %s (%s); backup=%s",
+                            desc_path,
+                            exc,
+                            backup,
+                        )
 
             return installed
 

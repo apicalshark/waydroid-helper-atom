@@ -564,3 +564,168 @@ def test_apprun_portable_xdg_isolation(tmp_path: Path) -> None:
         str(portable / "xdg" / "data"),
         "keyfile",
     ]
+
+
+def test_slice2_instance_store_full_copy_id_truncation_reset_and_disk_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from waydroid_aio.core.base_image_service import _commit_generation
+    from waydroid_aio.core.instance_store import InstanceStore
+
+    store = InstanceStore(aio_home=tmp_path)
+    # Long name collision must truncate base ID to stay <= 32 chars
+    long_name = "a" * 32
+    c1 = store.create_instance(long_name)
+    c2 = store.create_instance(long_name)
+    assert len(c1.id) <= 32
+    assert len(c2.id) <= 32
+    assert c1.id != c2.id
+
+    # Update all optional fields and verify clone + backup/restore preserve them
+    store.update_instance(
+        c1.id,
+        cpu_cores=4,
+        ram_limit_mb=4096,
+        fps_limit=60,
+        device_profile="Pixel 8 Pro",
+        custom_brand="Google",
+        custom_model="Pixel 8 Pro",
+        clipboard_sync=False,
+        capture_dir="/tmp/captures",
+    )
+    (c1.instance_dir(tmp_path) / "data" / "sample.bin").write_bytes(b"x" * 1024)
+
+    cloned = store.clone_instance(c1.id, "Cloned Full")
+    assert cloned.cpu_cores == 4
+    assert cloned.ram_limit_mb == 4096
+    assert cloned.fps_limit == 60
+    assert cloned.device_profile == "Pixel 8 Pro"
+    assert cloned.custom_brand == "Google"
+    assert cloned.custom_model == "Pixel 8 Pro"
+    assert cloned.clipboard_sync is False
+    assert cloned.capture_dir == "/tmp/captures"
+
+    backup_archive = tmp_path / "c1.tar.gz"
+    store.export_instance_backup(c1.id, backup_archive)
+    restored = store.import_instance_backup(backup_archive, name="Restored Full")
+    assert restored.cpu_cores == 4
+    assert restored.ram_limit_mb == 4096
+    assert restored.fps_limit == 60
+    assert restored.device_profile == "Pixel 8 Pro"
+    assert restored.clipboard_sync is False
+    assert restored.capture_dir == "/tmp/captures"
+
+    # Disk usage & host free space & reset_instance
+    usage = asyncio.run(store.get_instance_disk_usage_async(c1.id))
+    assert usage >= 1024
+    assert store.get_host_free_space() > 0
+
+    default_data = store.aio_home / "instances" / "default" / "data" / "dirty.txt"
+    default_data.write_text("dirty", encoding="utf-8")
+    store.reset_instance("default")
+    assert not default_data.exists()
+    assert (store.aio_home / "instances" / "default" / "waydroid.cfg").is_file()
+
+    # record_image_variant preserves generation symlink
+    pool = tmp_path / "images"
+    s = tmp_path / "sys.img"
+    v = tmp_path / "vnd.img"
+    s.write_bytes(b"SYS")
+    v.write_bytes(b"VND")
+    _commit_generation(pool, s, v, {"system_type": "GAPPS"})
+    assert (pool / "image-meta.json").is_symlink()
+    store.record_image_variant("VANILLA", target_dir=pool)
+    assert (pool / "image-meta.json").is_symlink()
+    assert (
+        json.loads((pool / "image-meta.json").read_text(encoding="utf-8"))["system_type"]
+        == "VANILLA"
+    )
+
+
+def test_slice2_base_image_range_resume_and_diagnostics_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import os
+
+    from waydroid_aio.core.base_image_service import BaseImageService, OtaEntry
+    from waydroid_aio.core.diagnostics_service import (
+        collect_diagnostics_summary,
+        redact_sensitive_text,
+    )
+    from waydroid_aio.entrypoint import configure_portable_env
+
+    payload = b"0123456789ABCDEF" * 32
+    sha = hashlib.sha256(payload).hexdigest()
+    entry = OtaEntry(
+        url="https://example.com/sys.zip",
+        sha256=sha,
+        filename="sys.zip",
+        size=len(payload),
+    )
+    dest_zip = tmp_path / "sys.zip"
+    part_path = tmp_path / "sys.zip.part"
+    part_path.write_bytes(payload[:64])
+
+    seen_ranges: list[str | None] = []
+
+    class _PartialResp(io.BytesIO):
+        status = 206
+        headers = {"Content-Length": str(len(payload) - 64)}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def fake_open(req, *, timeout):
+        seen_ranges.append(req.get_header("Range"))
+        return _PartialResp(payload[64:])
+
+    monkeypatch.setattr("waydroid_aio.core.base_image_service._open_https_url", fake_open)
+    svc = BaseImageService(arch="x86_64")
+    svc._download_verified_zip(
+        entry,
+        dest_zip,
+        label="system image",
+        base_fraction=0.0,
+        span_fraction=1.0,
+        progress_cb=None,
+        log_cb=None,
+        cancel_event=None,
+        resume_part_path=part_path,
+    )
+    assert seen_ranges == ["bytes=64-"]
+    assert dest_zip.read_bytes() == payload
+    assert not part_path.exists()
+
+    # Diagnostics redaction
+    redacted = redact_sensitive_text(
+        f"home={Path.home()} aio={tmp_path} Authorization: Bearer secret1234567890 token=abc123 /run/user/1000",
+        aio_home=tmp_path,
+    )
+    assert "<AIO_HOME>" in redacted
+    assert "secret1234567890" not in redacted
+    assert "abc123" not in redacted
+    assert "/run/user/<UID>" in redacted
+    summary = collect_diagnostics_summary(aio_home=tmp_path)
+    assert summary["aio_home"] == "<AIO_HOME>"
+
+    # Direct launch portable env isolation
+    portable_dir = tmp_path / "direct-portable"
+    monkeypatch.setenv("WAYDROID_AIO_HOME", str(portable_dir))
+    for k in (
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
+        "ANDROID_USER_HOME",
+        "GSETTINGS_BACKEND",
+    ):
+        monkeypatch.delenv(k, raising=False)
+    assert configure_portable_env() is True
+    assert os.environ["ANDROID_USER_HOME"] == str(portable_dir / "xdg" / "android")
+    assert os.environ["GSETTINGS_BACKEND"] == "keyfile"

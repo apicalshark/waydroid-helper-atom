@@ -17,7 +17,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 from waydroid_aio.build_features import APP_ID, VERSION
-from waydroid_aio.core.atomic_fs import atomic_write_json
+from waydroid_aio.core.atomic_fs import atomic_write_json, backup_corrupt_file
 from waydroid_aio.core.bridge_client import BridgeClient, BridgeError
 from waydroid_aio.core.host import bundled_tool_path
 from waydroid_aio.core.instance_service import InstanceService, SessionState
@@ -94,8 +94,19 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             return {}
         try:
             data = json.loads(self._prefs_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except Exception:
+            if not isinstance(data, dict):
+                raise ValueError("Manager preferences root must be a JSON object")
+            return data
+        except (ValueError, json.JSONDecodeError) as exc:
+            backup = backup_corrupt_file(self._prefs_path)
+            logger.warning(
+                "Corrupt manager preferences %s (%s); backup=%s",
+                self._prefs_path,
+                exc,
+                backup,
+            )
+            return {}
+        except OSError:
             return {}
 
     def _write_pref(self, key: str, value: object) -> None:

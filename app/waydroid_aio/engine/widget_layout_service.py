@@ -8,7 +8,7 @@ import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable
 
-from waydroid_aio.core.atomic_fs import atomic_write_json
+from waydroid_aio.core.atomic_fs import atomic_write_json, backup_corrupt_file
 from waydroid_aio.core.log import logger
 from waydroid_aio.engine.core.runtime import ControllerRuntimeContext
 from waydroid_aio.engine.widget_layout_key_codec import (
@@ -114,10 +114,16 @@ class WidgetLayoutService:
             logger.error("Layout file does not exist: %s", file_path)
             return None
 
-        with open(path, "r", encoding="utf-8") as f:
-            layout_data = json.load(f)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                layout_data = json.load(f)
+        except json.JSONDecodeError as exc:
+            backup = backup_corrupt_file(path)
+            logger.error("Corrupt layout file %s (%s); backup=%s", path, exc, backup)
+            return None
 
-        if "widgets" not in layout_data:
+        if not isinstance(layout_data, dict) or "widgets" not in layout_data:
+            backup_corrupt_file(path)
             logger.error("Invalid layout file format: missing widgets")
             return None
 
