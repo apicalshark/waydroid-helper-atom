@@ -2004,7 +2004,16 @@ def test_bridge_umask_repair_stale_serve_detection_and_waydroid_log_tail(tmp_pat
     monkeypatch.setattr(client, "_rpc", _fresh_rpc)
     assert asyncio.run(client.ping_session()) is True
 
-    # 4. EmbeddedSession._read_container_log_tail() reads <inst_dir>/waydroid.log when present.
+    # 4. EmbeddedSession._read_container_log_tail() reads <inst_dir>/waydroid.log and lxc.log
+    # with labeled per-file tails, and patch 04 writes lxc.log + chmods logs in finally:.
+    p4_text = (REPO_ROOT / "patches" / "waydroid" / "04-multi-instance-dbus-lxc.patch").read_text(
+        encoding="utf-8"
+    )
+    assert '"-o", lxc_log, "-l", "WARN"' in p4_text
+    assert "finally:\n+" in p4_text
+    assert "os.chmod(args.log, 0o644)" in p4_text
+    assert "os.chmod(lxc_log, 0o644)" in p4_text
+
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setenv("WAYDROID_AIO_HOME", str(tmp_path / "aio"))
     monkeypatch.setenv("WAYDROID_AIO_INSTANCE", "default")
@@ -2019,6 +2028,20 @@ def test_bridge_umask_repair_stale_serve_detection_and_waydroid_log_tail(tmp_pat
     session = es_mod.EmbeddedSession(instance_id="default", slot=0)
     try:
         tail = session._read_container_log_tail()
+        assert "[waydroid.log]" in tail
         assert "lxc-start: waydroid-slot0: failed to mount rootfs" in tail
+
+        class _FakeLauncher:
+            def stderr_text(self) -> str:
+                return "[23:54:57] Starting waydroid session"
+
+            def stdout_text(self) -> str:
+                return ""
+
+        session.launcher = _FakeLauncher()
+        combined_detail = session._startup_failure_detail()
+        assert "[waydroid.log]" in combined_detail
+        assert "Starting waydroid session" in combined_detail
     finally:
+        session.launcher = None
         session.release_display()

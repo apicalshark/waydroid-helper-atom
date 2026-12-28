@@ -83,24 +83,28 @@ class EmbeddedSession:
             if inst_dir_raw
             else (resolve_aio_home() / "instances" / self.service.instance_id)
         )
+        runtime_dir = Path(f"/run/waydroid-aio/slot-{self.service.slot}")
         candidates = [
-            Path(f"/run/waydroid-aio/slot-{self.service.slot}/waydroid-container.log"),
-            inst_dir / "waydroid.log",
+            ("lxc.log", runtime_dir / "lxc.log"),
+            ("waydroid-container.log", runtime_dir / "waydroid-container.log"),
+            ("waydroid.log", inst_dir / "waydroid.log"),
         ]
-        parts: list[str] = []
-        for log_path in candidates:
+        found: list[tuple[str, str]] = []
+        for label, log_path in candidates:
             try:
                 text = log_path.read_text(encoding="utf-8", errors="replace").strip()
             except OSError:
                 continue
             if text:
-                parts.append(text[-max_chars:] if len(text) > max_chars else text)
-        if not parts:
+                found.append((label, text))
+        if not found:
             return ""
-        combined = " | ".join(parts)
-        if len(combined) > max_chars:
-            return combined[-max_chars:]
-        return combined
+        per_file = max(120, max_chars // len(found))
+        sections = [
+            f"[{label}] {text[-per_file:] if len(text) > per_file else text}"
+            for label, text in found
+        ]
+        return " | ".join(sections)
 
     def _launcher_output_tail(self, max_chars: int = 500) -> str:
         if self.launcher is None:
@@ -109,6 +113,12 @@ class EmbeddedSession:
         if len(output) > max_chars:
             return output[-max_chars:]
         return output
+
+    def _startup_failure_detail(self) -> str:
+        parts = [
+            part for part in (self._read_container_log_tail(), self._launcher_output_tail()) if part
+        ]
+        return " | ".join(parts)
 
     async def start(self, *, dpi=None):
         status = await self.status()
@@ -159,8 +169,7 @@ class EmbeddedSession:
                     if status.container_service_state == "STOPPED":
                         stopped_service_polls += 1
                         if stopped_service_polls >= 3:
-                            container_log = self._read_container_log_tail()
-                            detail = container_log or self._launcher_output_tail()
+                            detail = self._startup_failure_detail()
                             logger.warning(
                                 "Waydroid container service stopped during startup on %s (%s)",
                                 self.socket,
@@ -179,9 +188,7 @@ class EmbeddedSession:
                     if display == self.socket and status.container_state == "STOPPED":
                         stopped_container_polls += 1
                         if stopped_container_polls >= 3:
-                            container_log = self._read_container_log_tail()
-                            launcher_output = self._launcher_output_tail()
-                            detail = container_log or launcher_output
+                            detail = self._startup_failure_detail()
                             logger.warning(
                                 "Waydroid container stopped during startup on %s (%s)",
                                 self.socket,
