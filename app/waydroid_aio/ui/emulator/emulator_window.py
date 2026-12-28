@@ -183,7 +183,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self._sync_hint_opacity(self.preferences, "emulator-hint-opacity")
         self.profiles.load_initial()
 
-        self.mini_width = None
+        self.mini_width: int | None = None
         self._pending_resize = 0
         self.android_tasks: AndroidTasks | None = None
         self.host_ime = HostIme(self)
