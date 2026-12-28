@@ -9,6 +9,12 @@ from collections.abc import Callable
 from gettext import gettext as _
 from pathlib import Path
 
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gdk", "4.0")
+
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from waydroid_aio.build_features import GAMEPAD
@@ -47,8 +53,14 @@ from waydroid_aio.engine.mapping_profiles import ProfileWorkspace
 from waydroid_aio.engine.mapping_profiles_dialog import MappingProfilesDialog
 from waydroid_aio.engine.mapping_window_base import MappingWindowBase
 from waydroid_aio.engine.viewport import EmulatorViewport
+from waydroid_aio.ui.a11y import set_accessible_label
 from waydroid_aio.ui.diagnostics_dialog import DiagnosticsDialog
 from waydroid_aio.ui.manager.gsf_dialog import GsfDialog
+from waydroid_aio.ui.shortcuts import (
+    EMULATOR_SHORTCUTS,
+    present_shortcuts_dialog,
+    register_window_accelerators,
+)
 
 from .device_settings_dialog import DeviceSettingsDialog
 from .drop_zone_overlay import DropZoneOverlay
@@ -309,15 +321,46 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self.transfer_banner = Adw.Banner(revealed=False)
         self.transfer_banner.connect("button-clicked", self._on_transfer_banner_action)
 
+        # Native Adw.ToastOverlay wrapping the emulator viewport
+        self.toast_overlay = Adw.ToastOverlay()
+        self.toast_overlay.set_child(frame)
+
+        # Compact bottom ActionBar for <560px Android navigation and Mini Mode exit
+        self.compact_nav_bar = Gtk.ActionBar(revealed=False)
+        compact_nav_box = Gtk.Box(spacing=4, valign=Gtk.Align.CENTER)
+        compact_nav_box.add_css_class("linked")
+        for icon, tip, keycode in (
+            ("android-back-symbolic", _("Android Back"), AKeyCode.AKEYCODE_BACK),
+            ("android-home-symbolic", _("Android Home"), AKeyCode.AKEYCODE_HOME),
+            ("android-recent-symbolic", _("Recent Apps"), AKeyCode.AKEYCODE_APP_SWITCH),
+        ):
+            nav_btn = Gtk.Button(icon_name=icon, tooltip_text=tip, focus_on_click=False)
+            set_accessible_label(nav_btn, tip)
+            nav_btn.connect("clicked", lambda *_a, k=keycode: self.send_key(k))
+            compact_nav_box.append(nav_btn)
+        self.compact_nav_bar.pack_start(compact_nav_box)
+
+        self._exit_mini_btn = Gtk.Button(
+            label=_("Exit Mini Mode"),
+            visible=False,
+            focus_on_click=False,
+        )
+        self._exit_mini_btn.add_css_class("suggested-action")
+        self._exit_mini_btn.connect("clicked", lambda *_: self.toggle_mini())
+        self.compact_nav_bar.pack_end(self._exit_mini_btn)
+
         toolbar_view = Adw.ToolbarView()
         toolbar_view.add_top_bar(self.toolbar.widget)
         toolbar_view.add_top_bar(self.transfer_banner)
-        toolbar_view.set_content(frame)
+        toolbar_view.set_content(self.toast_overlay)
+        toolbar_view.add_bottom_bar(self.compact_nav_bar)
 
         decoration = Gtk.Overlay()
         decoration.set_child(toolbar_view)
         self.resize_handles = self._add_resize_handles(decoration)
         self.set_content(decoration)
+
+        register_window_accelerators(self.get_application(), EMULATOR_SHORTCUTS)
 
         self.set_resizable(True)
         remembered = self.preferences.get_int("emulator-window-width")
@@ -366,6 +409,28 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self.startup = None
         self.connect("map", self._on_map)
         self.switch_mode(self.MAPPING_MODE)
+
+    def show_notification(
+        self,
+        text: str,
+        *,
+        duration_ms: int = 2500,
+        action_label: str | None = None,
+        on_action: Callable[[], None] | None = None,
+    ) -> None:
+        """Display a native Libadwaita Adw.Toast over the emulator viewport."""
+        if not hasattr(self, "toast_overlay") or self.toast_overlay is None:
+            super().show_notification(text, duration_ms=duration_ms)
+            return
+        toast = Adw.Toast.new(text)
+        toast.set_timeout(max(1, round(duration_ms / 1000)))
+        if action_label and on_action is not None:
+            toast.set_button_label(action_label)
+            toast.connect("button-clicked", lambda *_: on_action())
+        self.toast_overlay.add_toast(toast)
+
+    def open_shortcuts_dialog(self) -> None:
+        present_shortcuts_dialog(self, on_fallback_toast=self.show_notification)
 
     def _window_title(self) -> str:
         return _("Waydroid AIO — {name}").format(name=self.instance_name)
@@ -822,6 +887,12 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         ):
             self.cycle_profile(1 if keyval == Gdk.KEY_bracketright else -1)
             return True
+        if mods & Gdk.ModifierType.CONTROL_MASK and keyval in (Gdk.KEY_Tab, Gdk.KEY_ISO_Left_Tab):
+            if mods & Gdk.ModifierType.SHIFT_MASK or keyval == Gdk.KEY_ISO_Left_Tab:
+                self.toolbar.tabs.select_previous_tab()
+            else:
+                self.toolbar.tabs.select_next_tab()
+            return True
         if keyval == Gdk.KEY_F9:
             if mods & Gdk.ModifierType.SHIFT_MASK:
                 self.tools.toggle_record()
@@ -838,6 +909,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             self.toggle_fullscreen()
             return True
         if keyval == Gdk.KEY_Escape and self.is_fullscreen():
+            if self.toolbar.has_open_popover():
+                return False
             self.toggle_fullscreen()
             return True
         return False
@@ -880,12 +953,23 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
     def toggle_mini(self) -> None:
         if self.is_fullscreen():
             self.unfullscreen()
+        if self.is_maximized():
+            self.unmaximize()
         if self.mini_width is None:
             self.mini_width = self.windowed_width
             self._set_width(360)
         else:
             width, self.mini_width = self.mini_width, None
             self._set_width(width)
+        self._sync_compact_bar()
+
+    def _sync_compact_bar(self) -> None:
+        if not hasattr(self, "compact_nav_bar"):
+            return
+        in_mini = self.mini_width is not None
+        is_compact = self.toolbar.tabs.compact or in_mini
+        self._exit_mini_btn.set_visible(in_mini)
+        self.compact_nav_bar.set_revealed(is_compact and not self.is_fullscreen())
 
     def _on_offload_setting_changed(self, settings: Gio.Settings, key: str) -> None:
         self.viewport.set_offload_enabled(settings.get_boolean(key))
@@ -911,8 +995,13 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             ("sw", start, end, "TOP_RIGHT"),
             ("se", end, end, "TOP_LEFT"),
         ):
-            thickness = 14 if horizontal != fill and vertical != fill else 7
+            is_top = vertical == start
+            is_corner = horizontal != fill and vertical != fill
+            thickness = 4 if is_top else (14 if is_corner else 7)
             handle = Gtk.Box(halign=horizontal, valign=vertical)
+            if cursor in ("w", "e"):
+                # Keep side resize handles clear of header bar buttons
+                handle.set_margin_top(46)
             handle.set_size_request(
                 -1 if horizontal == fill else thickness,
                 -1 if vertical == fill else thickness,
@@ -1580,7 +1669,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             geometry = monitor.get_geometry()
             max_width = min(geometry.width - 24, (geometry.height - 100) * map_w // map_h)
         self.toolbar.set_compact(min(width, max_width) < 560)
-        self.toolbar.fit_menubar(max(360, min(round(width), max_width)))
+        self._sync_compact_bar()
         min_width = max(360, self.toolbar.widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0])
         self.windowed_width = max(min_width, min(round(width), max_width))
         height = round(self.windowed_width * map_h / map_w)
@@ -1641,6 +1730,18 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self.transfer_coordinator.off("changed", self._sync_transfer_banner)
         self.transfer_coordinator.off("completed", self._on_transfer_completed)
         self.transfer_coordinator.off("failed", self._on_transfer_failed)
+        if getattr(self, "_host_clipboard_handler", 0):
+            display = self.get_display()
+            if display is not None:
+                try:
+                    display.get_clipboard().disconnect(self._host_clipboard_handler)
+                except Exception:
+                    pass
+            self._host_clipboard_handler = 0
+        if hasattr(self, "menu_manager") and self.menu_manager is not None:
+            self.menu_manager.cleanup()
+        if hasattr(self, "style_manager") and self.style_manager is not None:
+            self.style_manager.cleanup()
         self.on_clear_widgets(None)
         try:
             self.recorder.stop()

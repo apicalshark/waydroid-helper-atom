@@ -19,6 +19,7 @@ from waydroid_aio.core.perf_metrics import (
     format_renderer_name,
     parse_surfaceflinger_page_flips,
 )
+from waydroid_aio.ui.a11y import set_accessible_label
 
 
 class HudMode(str, Enum):
@@ -49,8 +50,10 @@ class PerfHudOverlay(Gtk.Box):
             valign=Gtk.Align.START,
             margin_top=10,
             margin_start=10,
+            accessible_role=Gtk.AccessibleRole.STATUS,
         )
         self.add_css_class("osd")
+        set_accessible_label(self, "Performance HUD")
 
         slot = instance_slot
         if slot is None:
@@ -83,8 +86,7 @@ class PerfHudOverlay(Gtk.Box):
         self._fps_label.add_css_class("numeric")
         inner.append(self._fps_label)
 
-        self._sep1 = Gtk.Label(label="|")
-        self._sep1.add_css_class("dimmed")
+        self._sep1 = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
         inner.append(self._sep1)
 
         self._res_label = Gtk.Label(label="CPU --% · RAM --")
@@ -92,8 +94,7 @@ class PerfHudOverlay(Gtk.Box):
         self._res_label.add_css_class("numeric")
         inner.append(self._res_label)
 
-        self._sep2 = Gtk.Label(label="|")
-        self._sep2.add_css_class("dimmed")
+        self._sep2 = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
         inner.append(self._sep2)
 
         self._gpu_label = Gtk.Label(label=self._gpu_text)

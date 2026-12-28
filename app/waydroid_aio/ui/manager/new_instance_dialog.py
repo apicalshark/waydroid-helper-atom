@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Callable
 from gettext import gettext as _
 
@@ -14,6 +15,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk
 
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
+from waydroid_aio.ui.a11y import set_accessible_label
 
 DISPLAY_PRESETS: list[tuple[str, int, int, int]] = [
     (_("Landscape 1080p (1920×1080 · 240 dpi)"), 1920, 1080, 240),
@@ -32,29 +34,36 @@ class NewInstanceDialog(Adw.Dialog):
         *,
         clone_source: InstanceConfig | None = None,
         on_created: Callable[[InstanceConfig], None] | None = None,
+        is_running_fn: Callable[[str], bool] | None = None,
     ) -> None:
         super().__init__(
             title=_("Clone Android Instance") if clone_source else _("New Android Instance"),
             content_width=480,
-            content_height=540,
+            content_height=560,
         )
         self.store = store
         self.clone_source = clone_source
         self._on_created = on_created
+        self._is_running_fn = is_running_fn
         self._instances = store.list_instances()
         self._busy = False
+        self._cancel_event: threading.Event | None = None
 
+        self.toast_overlay = Adw.ToastOverlay()
         toolbar_view = Adw.ToolbarView()
         header = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
 
-        self.cancel_btn = Gtk.Button(label=_("Cancel"))
-        self.cancel_btn.connect("clicked", lambda *_: self.close())
+        self.cancel_btn = Gtk.Button(label=_("_Cancel"), use_underline=True)
+        self.cancel_btn.connect("clicked", self._on_cancel_clicked)
         header.pack_start(self.cancel_btn)
 
         self.busy_spinner = Adw.Spinner(visible=False)
         header.pack_end(self.busy_spinner)
 
-        self.create_btn = Gtk.Button(label=_("Clone") if clone_source else _("Create"))
+        self.create_btn = Gtk.Button(
+            label=_("_Clone") if clone_source else _("C_reate"),
+            use_underline=True,
+        )
         self.create_btn.add_css_class("suggested-action")
         self.create_btn.connect("clicked", self._on_submit)
         header.pack_end(self.create_btn)
@@ -65,6 +74,7 @@ class NewInstanceDialog(Adw.Dialog):
         # Instance Details group
         basic_group = Adw.PreferencesGroup(title=_("Android Instance Details"))
         self.name_row = Adw.EntryRow(title=_("Instance Name"))
+        self.name_row.connect("entry-activated", lambda *_: self._on_submit(self.create_btn))
         try:
             next_slot = store.allocate_slot()
         except ValueError:
@@ -150,11 +160,20 @@ class NewInstanceDialog(Adw.Dialog):
             valign=Gtk.Align.CENTER,
         )
         browse_btn.add_css_class("flat")
+        set_accessible_label(browse_btn, _("Browse for Custom Images Directory"))
         browse_btn.connect("clicked", self._on_browse_images_dir)
         self.images_path_row.add_suffix(browse_btn)
         self.images_path_row.set_visible(has_custom)
         image_group.add(self.images_path_row)
         page.add(image_group)
+
+        # Inline clone progress group
+        self.progress_group = Adw.PreferencesGroup(visible=False)
+        progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.progress_bar = Gtk.ProgressBar(show_text=True, text=_("Cloning…"))
+        progress_box.append(self.progress_bar)
+        self.progress_group.add(progress_box)
+        page.add(self.progress_group)
 
         self.error_label = Gtk.Label(visible=False, wrap=True, xalign=0)
         self.error_label.add_css_class("error")
@@ -163,12 +182,15 @@ class NewInstanceDialog(Adw.Dialog):
         page.add(error_group)
 
         toolbar_view.set_content(page)
-        self.set_child(toolbar_view)
+        self.toast_overlay.set_child(toolbar_view)
+        self.set_child(self.toast_overlay)
+        self.set_default_widget(self.create_btn)
+        self.connect("closed", self._on_closed)
 
     def _on_mode_changed(self, row: Adw.ComboRow, _pspec) -> None:
         is_clone = row.get_selected() == 1
         self.source_row.set_visible(is_clone)
-        self.create_btn.set_label(_("Clone") if is_clone else _("Create"))
+        self.create_btn.set_label(_("_Clone") if is_clone else _("C_reate"))
 
     def _on_preset_changed(self, row: Adw.ComboRow, _pspec) -> None:
         idx = min(int(row.get_selected()), len(DISPLAY_PRESETS) - 1)
@@ -195,19 +217,39 @@ class NewInstanceDialog(Adw.Dialog):
 
         dialog.select_folder(parent, None, on_picked)
 
+    def _show_validation_error(self, message: str) -> None:
+        self.error_label.set_label(message)
+        self.error_label.set_visible(True)
+        self.toast_overlay.add_toast(Adw.Toast.new(message))
+
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
         self.create_btn.set_sensitive(not busy)
-        self.cancel_btn.set_sensitive(not busy)
+        self.name_row.set_sensitive(not busy)
+        self.mode_row.set_sensitive(not busy)
+        self.source_row.set_sensitive(not busy)
         self.busy_spinner.set_visible(busy)
+        self.progress_group.set_visible(busy)
+        self.set_can_close(not busy)
+        self.cancel_btn.set_label(_("Cancel Clone") if busy else _("_Cancel"))
+
+    def _on_cancel_clicked(self, _button: Gtk.Button) -> None:
+        if self._busy and self._cancel_event is not None:
+            self._cancel_event.set()
+            self.progress_bar.set_text(_("Cancelling…"))
+            return
+        self.close()
+
+    def _on_closed(self, _dialog: Adw.Dialog) -> None:
+        if self._cancel_event is not None:
+            self._cancel_event.set()
 
     def _on_submit(self, _button: Gtk.Button) -> None:
         if self._busy:
             return
         name = self.name_row.get_text().strip()
         if not name:
-            self.error_label.set_label(_("Please enter a name for the Android Instance."))
-            self.error_label.set_visible(True)
+            self._show_validation_error(_("Please enter a name for the Android Instance."))
             return
 
         self.error_label.set_visible(False)
@@ -222,6 +264,13 @@ class NewInstanceDialog(Adw.Dialog):
         if self.mode_row.get_selected() == 1 and self._instances:
             src_idx = min(int(self.source_row.get_selected()), len(self._instances) - 1)
             source = self._instances[src_idx]
+            if (self._is_running_fn and self._is_running_fn(source.id)) or (
+                self.store.has_active_mounts(source.id)
+            ):
+                self._show_validation_error(
+                    _("Stop '{name}' before cloning it.").format(name=source.name)
+                )
+                return
             asyncio.create_task(self._do_clone(source.id, name, custom_images, width, height, dpi))
             return
 
@@ -234,8 +283,7 @@ class NewInstanceDialog(Adw.Dialog):
                 images_path=custom_images,
             )
         except Exception as exc:
-            self.error_label.set_label(str(exc))
-            self.error_label.set_visible(True)
+            self._show_validation_error(str(exc))
             return
 
         if self._on_created:
@@ -251,7 +299,19 @@ class NewInstanceDialog(Adw.Dialog):
         height: int,
         dpi: int,
     ) -> None:
+        self._cancel_event = threading.Event()
+        self.progress_bar.set_fraction(0.0)
+        self.progress_bar.set_text(_("Cloning…"))
         self._set_busy(True)
+
+        def _on_progress(fraction: float, message: str) -> None:
+            def _apply() -> bool:
+                self.progress_bar.set_fraction(max(0.0, min(1.0, fraction)))
+                self.progress_bar.set_text(message)
+                return GLib.SOURCE_REMOVE
+
+            GLib.idle_add(_apply)
+
         try:
             created = await asyncio.to_thread(
                 self.store.clone_instance,
@@ -261,12 +321,15 @@ class NewInstanceDialog(Adw.Dialog):
                 width=width,
                 height=height,
                 dpi=dpi,
+                progress_cb=_on_progress,
+                cancel_event=self._cancel_event,
             )
         except Exception as exc:
+            self._cancel_event = None
             self._set_busy(False)
-            self.error_label.set_label(str(exc))
-            self.error_label.set_visible(True)
+            self._show_validation_error(str(exc))
             return
+        self._cancel_event = None
         self._set_busy(False)
         if self._on_created:
             self._on_created(created)

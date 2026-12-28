@@ -47,7 +47,8 @@ def test_instance_manager_has_adaptive_breakpoint_batch_bar_and_shortcuts() -> N
 
 def test_instance_row_has_accessible_labels_on_icon_buttons() -> None:
     text = (UI_DIR / "manager" / "instance_row.py").read_text(encoding="utf-8")
-    assert text.count("Gtk.AccessibleProperty.LABEL") >= 7
+    assert text.count("set_accessible_label(") >= 5
+    assert "Gio.Menu" in text
 
 
 def test_modern_gtk4_adwaita_apis_used_in_engine_and_ui() -> None:

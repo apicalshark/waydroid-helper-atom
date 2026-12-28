@@ -11,10 +11,15 @@ from gettext import gettext as _
 from pathlib import Path
 
 import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+
 from gi.repository import Adw, Gio, GLib, GObject, Gtk, Pango
 
 from waydroid_aio.engine.emulator_location import Place, coordinate_pair
 from waydroid_aio.engine.emulator_preferences import add_spin
+from waydroid_aio.ui.a11y import set_accessible_label
 
 try:
     gi.require_version("Shumate", "1.0")
@@ -119,6 +124,7 @@ class VirtualLocationWindow(Adw.Dialog):
             tooltip_text=_("Location History"),
             popover=self.history_popover,
         )
+        set_accessible_label(history_button, _("Location History"))
         header.pack_end(history_button)
         self.history_popover.connect("show", self._show_history)
 
@@ -128,6 +134,7 @@ class VirtualLocationWindow(Adw.Dialog):
             tooltip_text=_("Favorite Locations"),
             popover=self.favorites_popover,
         )
+        set_accessible_label(favorites_button, _("Favorite Locations"))
         header.pack_end(favorites_button)
         self.favorites_popover.connect("show", self._show_favorites)
 
@@ -138,7 +145,27 @@ class VirtualLocationWindow(Adw.Dialog):
             tooltip_text=_("GPX / KML Route Playback"),
             popover=self.route_popover,
         )
+        set_accessible_label(route_button, _("GPX or KML Route Playback"))
         header.pack_end(route_button)
+
+        loc_actions = Gio.SimpleActionGroup()
+        clear_act = Gio.SimpleAction.new("clear", None)
+        clear_act.connect("activate", lambda *_: self._change(False))
+        loc_actions.add_action(clear_act)
+        save_fav_act = Gio.SimpleAction.new("save-favorite", None)
+        save_fav_act.connect("activate", lambda *_: self._save_current_favorite())
+        loc_actions.add_action(save_fav_act)
+        self.insert_action_group("location", loc_actions)
+        loc_menu = Gio.Menu()
+        loc_menu.append(_("Save Current Location to Favorites"), "location.save-favorite")
+        loc_menu.append(_("Clear Virtual Location"), "location.clear")
+        loc_more = Gtk.MenuButton(
+            icon_name="view-more-symbolic",
+            tooltip_text=_("Location Actions"),
+            menu_model=loc_menu,
+        )
+        set_accessible_label(loc_more, _("Location Actions"))
+        header.pack_end(loc_more)
 
         self.loading = Adw.Spinner(visible=False)
         if Shumate is not None:
@@ -170,12 +197,13 @@ class VirtualLocationWindow(Adw.Dialog):
         self.clear_button.connect("clicked", lambda *_: self._change(False))
         footer.append(self.clear_button)
 
-        self.apply_button = Gtk.Button(label=_("Set Location"))
+        self.apply_button = Gtk.Button(label=_("_Set Location"), use_underline=True)
         self.apply_button.add_css_class("suggested-action")
         self.apply_button.connect("clicked", lambda *_: self._change(True))
         footer.append(self.apply_button)
 
         view.add_bottom_bar(footer)
+        self.set_default_widget(self.apply_button)
         if service.history:
             self._select(service.history[0], center=True)
         self._sync()

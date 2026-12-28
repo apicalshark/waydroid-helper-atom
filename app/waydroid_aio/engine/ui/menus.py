@@ -8,13 +8,14 @@ from gettext import gettext as _
 from typing import Any, Protocol
 
 import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+
 from gi.repository import Gdk, Gtk
 
 from waydroid_aio.core.log import logger
 from waydroid_aio.engine.ui.layout_file_actions import LayoutFileActions
-
-gi.require_version("Gtk", "4.0")
-gi.require_version("Gdk", "4.0")
 
 
 class WidgetSource(Protocol):
@@ -112,6 +113,16 @@ class ContextMenuManager:
         rect.height = 1
         self._popover.set_pointing_to(rect)
         self._popover.popup()
+
+    def cleanup(self) -> None:
+        """Pop down and unparent the context popover on window teardown."""
+        if self._popover is not None:
+            try:
+                self._popover.popdown()
+                self._popover.unparent()
+            except Exception:
+                pass
+            self._popover = None
 
     def _create_popover(self) -> None:
         self._popover = Gtk.Popover()

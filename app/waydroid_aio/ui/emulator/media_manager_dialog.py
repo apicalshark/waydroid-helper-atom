@@ -411,7 +411,13 @@ class MediaManagerDialog(Adw.Dialog):
         self.local_media_dir.mkdir(parents=True, exist_ok=True)
         gfile = Gio.File.new_for_path(str(self.local_media_dir))
         launcher = Gtk.FileLauncher.new(gfile)
-        launcher.launch(self._parent, None, None, None)
+        root = self.get_root()
+        parent = (
+            self._parent
+            if isinstance(self._parent, Gtk.Window)
+            else (root if isinstance(root, Gtk.Window) else None)
+        )
+        launcher.launch(parent, None, None, None)
 
     def _on_location_selected(self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow | None) -> None:
         if row is None:

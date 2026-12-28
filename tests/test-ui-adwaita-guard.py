@@ -280,3 +280,38 @@ def test_all_ui_modules_recursive_pure_adwaita_and_no_deprecated_apis():
         text = path.read_text(encoding="utf-8")
         for api in FORBIDDEN_DEPRECATED_APIS:
             assert api not in text, f"Deprecated GTK4/Adw API {api!r} found in {path}"
+
+
+def test_accessibility_helper_and_ast_hig_guards():
+    """Verify shared a11y/shortcuts modules, PerfHudOverlay status role, and native Gio.Menu chrome."""
+    a11y_path = UI_DIR / "a11y.py"
+    shortcuts_path = UI_DIR / "shortcuts.py"
+    assert a11y_path.is_file(), "Missing shared ui/a11y.py helper"
+    assert shortcuts_path.is_file(), "Missing shared ui/shortcuts.py registry"
+
+    a11y_text = a11y_path.read_text(encoding="utf-8")
+    assert "AccessibleProperty.LABEL" in a11y_text
+    assert "AccessibleRelation.LABELLED_BY" in a11y_text
+    assert "announce" in a11y_text
+
+    perf_text = (EMULATOR_DIR / "perf_hud_overlay.py").read_text(encoding="utf-8")
+    assert "AccessibleRole.STATUS" in perf_text
+    assert 'Gtk.Label(label="|")' not in perf_text
+
+    gamepad_text = (PKG_DIR / "engine" / "gamepad_settings.py").read_text(encoding="utf-8")
+    assert "present_subpage" not in gamepad_text
+    assert "close_subpage" not in gamepad_text
+
+    # AST check: InstanceManagerWindow and EmulatorToolbar must not define manual menubar builders
+    mgr_tree = ast.parse((MANAGER_DIR / "instance_manager_window.py").read_text(encoding="utf-8"))
+    mgr_funcs = {n.name for n in ast.walk(mgr_tree) if isinstance(n, ast.FunctionDef)}
+    assert "_build_icon_menu_button" not in mgr_funcs
+
+    tb_tree = ast.parse((EMULATOR_DIR / "emulator_toolbar.py").read_text(encoding="utf-8"))
+    tb_funcs = {n.name for n in ast.walk(tb_tree) if isinstance(n, ast.FunctionDef)}
+    assert "_text_menu" not in tb_funcs
+
+    # Verify application metadata is set in entrypoint.py
+    ep_text = ENTRYPOINT_FILE.read_text(encoding="utf-8")
+    assert "GLib.set_application_name" in ep_text
+    assert "GLib.set_prgname" in ep_text
