@@ -306,27 +306,32 @@ _stage_verified_appdir() {
     fi
 
     # Validate manifest entries before staging.
-    local found_bridge=0 line digest rel_path
+    local found_bridge=0 line digest rel_path manifest_err=""
     while IFS= read -r line || [[ -n "$line" ]]; do
         [[ -n "$line" ]] || continue
         if [[ ! "$line" =~ ^([0-9a-f]{64})[[:space:]][[:space:]](.+)$ ]]; then
-            rm -f "$tmp_manifest"
-            die "Malformed line in runtime manifest."
+            manifest_err="Malformed line in runtime manifest."
+            break
         fi
         digest="${BASH_REMATCH[1]}"
         rel_path="${BASH_REMATCH[2]}"
         if [[ "$rel_path" == /* || "$rel_path" == *..* || "$rel_path" == ./* ]]; then
-            rm -f "$tmp_manifest"
-            die "Unsafe relative path in runtime manifest: $rel_path"
+            manifest_err="Unsafe relative path in runtime manifest: $rel_path"
+            break
         fi
         if [[ "$rel_path" == "bin/waydroid-aio-bridge" ]]; then
             found_bridge=1
             if [[ -n "$self_hash" && "$digest" != "$self_hash" ]]; then
-                rm -f "$tmp_manifest"
-                die "Runtime manifest bin/waydroid-aio-bridge digest does not match running bridge."
+                manifest_err="Runtime manifest bin/waydroid-aio-bridge digest does not match running bridge."
+                break
             fi
         fi
     done < "$tmp_manifest"
+
+    if [[ -n "$manifest_err" ]]; then
+        rm -f "$tmp_manifest"
+        die "$manifest_err"
+    fi
 
     if (( found_bridge == 0 )); then
         rm -f "$tmp_manifest"

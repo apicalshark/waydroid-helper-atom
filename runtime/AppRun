@@ -219,9 +219,9 @@ _is_verified_root_file() {
 # and root-pinned manifest are verified root-owned regular files and the installed
 # bridge SHA-256 equals $APPDIR/bin/waydroid-aio-bridge.
 resolve_bridge_bin() {
-    _polkit_bridge="${1:-/usr/local/libexec/waydroid-aio-bridge}"
-    _polkit_policy="${2:-/usr/share/polkit-1/actions/io.github.waydroid_aio.Desktop.bridge.policy}"
-    _polkit_manifest="${3:-/usr/local/libexec/waydroid-aio-runtime.sha256}"
+    _polkit_bridge="/usr/local/libexec/waydroid-aio-bridge"
+    _polkit_policy="/usr/share/polkit-1/actions/io.github.waydroid_aio.Desktop.bridge.policy"
+    _polkit_manifest="/usr/local/libexec/waydroid-aio-runtime.sha256"
     _bundled_bridge="$APPDIR/bin/waydroid-aio-bridge"
 
     if _is_verified_root_file "$_polkit_bridge" 1 \
