@@ -372,6 +372,26 @@ _dbus_policy_matches() {
     [ "$_rendered" = "$_installed" ]
 }
 
+# Match container.appdir against either raw APPDIR or the manifest-hashed staged directory path.
+_container_appdir_matches() {
+    _appdir_file="$1"
+    _raw_appdir="$2"
+    [ -f "$_appdir_file" ] || return 1
+    _recorded=$(cat "$_appdir_file" 2>/dev/null || true)
+    [ -n "$_recorded" ] || return 1
+    if [ "$_recorded" = "$_raw_appdir" ]; then
+        return 0
+    fi
+    _manifest="$_raw_appdir/share/waydroid-aio/runtime-manifest.sha256"
+    if [ -f "$_manifest" ] && [ ! -L "$_manifest" ]; then
+        _mhash=$(sha256sum -- "$_manifest" 2>/dev/null | awk '{print $1}')
+        if [ -n "$_mhash" ] && [ "$_recorded" = "/run/waydroid-aio/staged-appdir/$_mhash" ]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
 needs_bridge=0
 dbus_src="$APPDIR/share/dbus-1/system.d/id.waydro.Container.conf"
 dbus_dst="/etc/dbus-1/system.d/id.waydro.Container.conf"
@@ -380,8 +400,7 @@ if [ -f "$dbus_src" ] && ! _dbus_policy_matches "$dbus_src" "$dbus_dst"; then
     needs_bridge=1
 elif ! "$APPDIR/bin/python3" "$APPDIR/bin/waydroid" status 2>/dev/null | grep -q "Container service:[[:space:]]*RUNNING"; then
     needs_bridge=1
-elif [ ! -f "$WAYDROID_AIO_RUNTIME_DIR/container.appdir" ] \
-    || [ "$(cat "$WAYDROID_AIO_RUNTIME_DIR/container.appdir" 2>/dev/null || true)" != "$APPDIR" ]; then
+elif ! _container_appdir_matches "$WAYDROID_AIO_RUNTIME_DIR/container.appdir" "$APPDIR"; then
     needs_bridge=1
 fi
 

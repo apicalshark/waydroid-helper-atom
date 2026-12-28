@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from gettext import gettext as _
 from pathlib import Path
@@ -11,11 +12,25 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gtk
+from gi.repository import Adw, GLib, Gtk
 
-from waydroid_aio.core.extensions.manager import probe_bwrap_binary
+from waydroid_aio.core.display_presets import DISPLAY_PRESETS
+from waydroid_aio.core.extensions.manager import probe_bwrap_binary_async
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
-from waydroid_aio.ui.manager.new_instance_dialog import DISPLAY_PRESETS
+
+
+def _detect_binder_status() -> tuple[bool, str]:
+    """Check kernel binder availability consistently with DiagnosticsService."""
+    for dev in ("/dev/binderfs", "/dev/binder", "/dev/anbox-binder", "/dev/vndbinder"):
+        if Path(dev).exists():
+            return True, _("Detected ({path})").format(path=dev)
+    try:
+        fs_text = Path("/proc/filesystems").read_text(encoding="utf-8")
+        if "binder" in fs_text:
+            return True, _("Detected (binderfs filesystem registered)")
+    except OSError:
+        pass
+    return False, _("Not detected — load binder_linux before starting Android Instances.")
 
 
 class SetupWizardDialog(Adw.Dialog):
@@ -26,7 +41,7 @@ class SetupWizardDialog(Adw.Dialog):
         parent: Gtk.Window,
         store: InstanceStore,
         *,
-        on_open_images: Callable[[], None],
+        on_open_images: Callable[..., None],
         on_open_diagnostics: Callable[[], None],
         on_finished: Callable[[InstanceConfig | None], None] | None = None,
     ) -> None:
@@ -41,6 +56,7 @@ class SetupWizardDialog(Adw.Dialog):
         self._on_open_diagnostics = on_open_diagnostics
         self._on_finished = on_finished
         self._step = 0
+        self._preset_modified = False
 
         self.toast_overlay = Adw.ToastOverlay()
         tv = Adw.ToolbarView()
@@ -79,6 +95,14 @@ class SetupWizardDialog(Adw.Dialog):
         self.toast_overlay.set_child(tv)
         self.set_child(self.toast_overlay)
         self._sync_nav()
+        GLib.idle_add(self._schedule_step1_checks)
+
+    def _schedule_step1_checks(self) -> bool:
+        try:
+            asyncio.create_task(self._refresh_host_checks_async(force_refresh=False))
+        except RuntimeError:
+            pass
+        return GLib.SOURCE_REMOVE
 
     def _build_step1_host_checks(self) -> Gtk.Widget:
         page = Adw.PreferencesPage()
@@ -87,36 +111,35 @@ class SetupWizardDialog(Adw.Dialog):
             description=_("Verify your Linux host has the kernel and sandbox support needed."),
         )
 
-        binder_ok = Path("/dev/binderfs").exists() or Path("/dev/binder").exists()
-        binder_row = Adw.ActionRow(
+        self._binder_icon = Gtk.Image(icon_name="content-loading-symbolic")
+        self._binder_row = Adw.ActionRow(
             title=_("Linux Binder Kernel Support"),
-            subtitle=(
-                _("Detected (/dev/binderfs or /dev/binder)")
-                if binder_ok
-                else _("Not detected — load binder_linux before starting Android Instances.")
-            ),
+            subtitle=_("Checking kernel binder support…"),
             use_markup=False,
         )
-        binder_row.add_suffix(
-            Gtk.Image(icon_name="emblem-ok-symbolic" if binder_ok else "dialog-warning-symbolic")
-        )
-        group.add(binder_row)
+        self._binder_row.add_suffix(self._binder_icon)
+        group.add(self._binder_row)
 
-        bwrap_path, bwrap_detail = probe_bwrap_binary()
-        bwrap_usable = bwrap_path is not None
-        bwrap_row = Adw.ActionRow(
+        self._bwrap_icon = Gtk.Image(icon_name="content-loading-symbolic")
+        self._bwrap_row = Adw.ActionRow(
             title=_("Bubblewrap Sandbox (Extensions)"),
-            subtitle=(
-                _("Ready ({path})").format(path=bwrap_path)
-                if bwrap_usable
-                else (bwrap_detail or _("Not available — Extensions require bubblewrap."))
-            ),
+            subtitle=_("Checking Bubblewrap sandbox…"),
             use_markup=False,
         )
-        bwrap_row.add_suffix(
-            Gtk.Image(icon_name="emblem-ok-symbolic" if bwrap_usable else "dialog-warning-symbolic")
+        self._bwrap_row.add_suffix(self._bwrap_icon)
+        group.add(self._bwrap_row)
+
+        recheck_row = Adw.ActionRow(
+            title=_("Re-check Host Readiness"),
+            subtitle=_("Re-run kernel binder and Bubblewrap checks after installing packages."),
         )
-        group.add(bwrap_row)
+        self._recheck_btn = Gtk.Button(label=_("Re-check"), valign=Gtk.Align.CENTER)
+        self._recheck_btn.connect(
+            "clicked",
+            lambda *_: asyncio.create_task(self._refresh_host_checks_async(force_refresh=True)),
+        )
+        recheck_row.add_suffix(self._recheck_btn)
+        group.add(recheck_row)
 
         diag_row = Adw.ActionRow(
             title=_("Detailed Host Diagnostics"),
@@ -129,6 +152,28 @@ class SetupWizardDialog(Adw.Dialog):
 
         page.add(group)
         return page
+
+    async def _refresh_host_checks_async(self, *, force_refresh: bool = False) -> None:
+        self._recheck_btn.set_sensitive(False)
+        try:
+            binder_ok, binder_msg = await asyncio.to_thread(_detect_binder_status)
+            self._binder_row.set_subtitle(binder_msg)
+            self._binder_icon.set_from_icon_name(
+                "emblem-ok-symbolic" if binder_ok else "dialog-warning-symbolic"
+            )
+
+            bwrap_path, bwrap_detail = await probe_bwrap_binary_async(force_refresh=force_refresh)
+            bwrap_usable = bwrap_path is not None
+            self._bwrap_row.set_subtitle(
+                _("Ready ({path})").format(path=bwrap_path)
+                if bwrap_usable
+                else (bwrap_detail or _("Not available — Extensions require bubblewrap."))
+            )
+            self._bwrap_icon.set_from_icon_name(
+                "emblem-ok-symbolic" if bwrap_usable else "dialog-warning-symbolic"
+            )
+        finally:
+            self._recheck_btn.set_sensitive(True)
 
     def _build_step2_base_images(self) -> Gtk.Widget:
         page = Adw.PreferencesPage()
@@ -145,12 +190,18 @@ class SetupWizardDialog(Adw.Dialog):
         )
         dl_btn = Gtk.Button(label=_("Download / Import Images…"), valign=Gtk.Align.CENTER)
         dl_btn.add_css_class("suggested-action")
-        dl_btn.connect("clicked", lambda *_: self._on_open_images())
+        dl_btn.connect("clicked", lambda *_: self._open_images_with_callback())
         self.pool_status_row.add_suffix(dl_btn)
         group.add(self.pool_status_row)
         self.refresh_pool_status()
         page.add(group)
         return page
+
+    def _open_images_with_callback(self) -> None:
+        try:
+            self._on_open_images(on_complete_extra=self.refresh_pool_status)
+        except TypeError:
+            self._on_open_images()
 
     def refresh_pool_status(self) -> None:
         ready = self.store.has_base_images()
@@ -172,9 +223,21 @@ class SetupWizardDialog(Adw.Dialog):
         group.add(self.inst_name_row)
 
         preset_labels = [label for label, _, _, _ in DISPLAY_PRESETS]
+        if existing:
+            cur = existing[0]
+            preset_labels = [
+                _("Keep Existing ({w}×{h} · {dpi} dpi)").format(
+                    w=cur.width, h=cur.height, dpi=cur.dpi
+                ),
+                *preset_labels,
+            ]
+        self._has_existing_keep_option = bool(existing)
         self.preset_row = Adw.ComboRow(
             title=_("Display Preset"),
             model=Gtk.StringList.new(preset_labels),
+        )
+        self.preset_row.connect(
+            "notify::selected", lambda *_: setattr(self, "_preset_modified", True)
         )
         group.add(self.preset_row)
         page.add(group)
@@ -195,7 +258,9 @@ class SetupWizardDialog(Adw.Dialog):
         )
         self.title_widget.set_subtitle(subtitles[self._step])
         self.back_btn.set_visible(self._step > 0)
-        self.skip_btn.set_visible(self._step == 0)
+        # Keep exit control visible on all steps so users can always leave onboarding cleanly.
+        self.skip_btn.set_visible(True)
+        self.skip_btn.set_label(_("Skip") if self._step == 0 else _("Close"))
         self.next_btn.set_label(_("Finish") if self._step == 2 else _("Next"))
 
     def _on_next_clicked(self, _btn: Gtk.Button) -> None:
@@ -203,15 +268,31 @@ class SetupWizardDialog(Adw.Dialog):
             self._go(self._step + 1)
             return
         name = self.inst_name_row.get_text().strip() or "Default"
-        idx = min(int(self.preset_row.get_selected()), len(DISPLAY_PRESETS) - 1)
-        _lbl, width, height, dpi = DISPLAY_PRESETS[idx]
+        raw_idx = int(self.preset_row.get_selected())
         try:
             existing = self.store.list_instances()
             if existing:
-                cfg = self.store.update_instance(
-                    existing[0].id, name=name, width=width, height=height, dpi=dpi
-                )
+                cur = existing[0]
+                if self._has_existing_keep_option and raw_idx == 0:
+                    if name != cur.name:
+                        cfg = self.store.update_instance(cur.id, name=name)
+                    else:
+                        cfg = cur
+                else:
+                    preset_idx = max(
+                        0,
+                        min(
+                            raw_idx - (1 if self._has_existing_keep_option else 0),
+                            len(DISPLAY_PRESETS) - 1,
+                        ),
+                    )
+                    _lbl, width, height, dpi = DISPLAY_PRESETS[preset_idx]
+                    cfg = self.store.update_instance(
+                        cur.id, name=name, width=width, height=height, dpi=dpi
+                    )
             else:
+                preset_idx = max(0, min(raw_idx, len(DISPLAY_PRESETS) - 1))
+                _lbl, width, height, dpi = DISPLAY_PRESETS[preset_idx]
                 cfg = self.store.create_instance(name, width=width, height=height, dpi=dpi)
         except Exception as exc:
             self.toast_overlay.add_toast(Adw.Toast.new(str(exc)))

@@ -17,6 +17,7 @@ from waydroid_aio.core.gsf_service import (
     GsfError,
     GsfErrorKind,
     GsfRecoveryAction,
+    GsfTarget,
     clear_google_services,
     prepare_gsf_instance,
     retrieve_gsf_id,
@@ -39,6 +40,7 @@ class GsfDialog(Adw.Dialog):
         instance_cfg=None,
         bridge=None,
         instances: list[tuple[str, InstanceService]] | None = None,
+        targets: list[GsfTarget] | None = None,
         on_start_instance=None,
         on_open_emulator=None,
         on_open_extensions=None,
@@ -54,6 +56,15 @@ class GsfDialog(Adw.Dialog):
         self._instance_name = instance_name or service.instance_id
         self._instance_cfg = instance_cfg
         self._bridge = bridge
+        self._targets: list[GsfTarget] = list(targets or [])
+        self._active_target: GsfTarget | None = next(
+            (t for t in self._targets if t.service.instance_id == service.instance_id),
+            self._targets[0] if self._targets else None,
+        )
+        if self._active_target is not None:
+            self.service = self._active_target.service
+            self._instance_cfg = self._active_target.config
+            self._instance_name = self._active_target.label
         self._instances = instances or []
         self._on_start_instance = on_start_instance
         self._on_open_emulator = on_open_emulator
@@ -97,7 +108,42 @@ class GsfDialog(Adw.Dialog):
             spacing=12,
             halign=Gtk.Align.CENTER,
         )
-        if len(self._instances) > 1:
+        if len(self._targets) > 1:
+            picker_group = Adw.PreferencesGroup()
+            labels = [t.label for t in self._targets]
+            picker = Adw.ComboRow(
+                title=_("Android Instance"),
+                model=Gtk.StringList.new(labels),
+            )
+            current_idx = next(
+                (
+                    i
+                    for i, t in enumerate(self._targets)
+                    if t.service.instance_id == self.service.instance_id
+                ),
+                0,
+            )
+            picker.set_selected(current_idx)
+
+            def _on_pick_target(row: Adw.ComboRow, _pspec) -> None:
+                idx = row.get_selected()
+                if 0 <= idx < len(self._targets):
+                    chosen = self._targets[idx]
+                    self._active_target = chosen
+                    self.service = chosen.service
+                    self._instance_cfg = chosen.config
+                    self._instance_name = chosen.label
+                    self._start_page.set_description(
+                        _(
+                            "Retrieve the Google Services Framework (GSF) Android ID for Android Instance "
+                            "'{instance}' so you can register it with Google."
+                        ).format(instance=self._instance_name)
+                    )
+
+            picker.connect("notify::selected", _on_pick_target)
+            picker_group.add(picker)
+            outer.append(picker_group)
+        elif len(self._instances) > 1:
             picker_group = Adw.PreferencesGroup()
             labels = [label for label, _svc in self._instances]
             picker = Adw.ComboRow(
@@ -276,10 +322,14 @@ class GsfDialog(Adw.Dialog):
                 btn.connect("clicked", self._on_start_clicked)
             elif action == GsfRecoveryAction.START_INSTANCE and callable(self._on_start_instance):
                 btn = Gtk.Button(label=_("Start Instance"))
-                btn.connect("clicked", lambda *_: (self.close(), self._on_start_instance()))
+                btn.connect(
+                    "clicked", lambda *_: self._invoke_target_callback(self._on_start_instance)
+                )
             elif action == GsfRecoveryAction.OPEN_EMULATOR and callable(self._on_open_emulator):
                 btn = Gtk.Button(label=_("Open Emulator Window"))
-                btn.connect("clicked", lambda *_: (self.close(), self._on_open_emulator()))
+                btn.connect(
+                    "clicked", lambda *_: self._invoke_target_callback(self._on_open_emulator)
+                )
             elif action == GsfRecoveryAction.OPEN_EXTENSIONS and callable(self._on_open_extensions):
                 btn = Gtk.Button(label=_("Open Extensions"))
                 btn.connect("clicked", lambda *_: (self.close(), self._on_open_extensions()))
@@ -297,6 +347,18 @@ class GsfDialog(Adw.Dialog):
         close_btn = Gtk.Button(label=_("Close"))
         close_btn.connect("clicked", lambda *_: self.close())
         self._error_actions_box.append(close_btn)
+
+    def _invoke_target_callback(self, cb) -> None:
+        target_cfg = (
+            self._active_target.config if self._active_target is not None else self._instance_cfg
+        )
+        self.close()
+        if not callable(cb):
+            return
+        try:
+            cb(target_cfg)
+        except TypeError:
+            cb()
 
     def _show_toast(self, message: str) -> None:
         self._toast_overlay.add_toast(Adw.Toast.new(message))

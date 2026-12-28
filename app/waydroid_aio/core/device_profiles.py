@@ -3,13 +3,32 @@
 from __future__ import annotations
 
 import configparser
-import io
 import json
 import os
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
-from .atomic_fs import atomic_write_text, file_lock
+from .atomic_fs import locked_ini_update
+
+_SERIAL_ALPHABET = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+
+def generate_device_identity() -> dict[str, str]:
+    """Generate fresh per-instance Android serial and device identity properties."""
+    serial = "".join(secrets.choice(_SERIAL_ALPHABET) for _ in range(16))
+    device_id = secrets.token_hex(8)
+    return {
+        "ro.serialno": serial,
+        "ro.boot.serialno": serial,
+        "persist.waydroid.device_id": device_id,
+    }
+
+
+def regenerate_device_identity_in_cfg(waydroid_cfg: Path) -> dict[str, str]:
+    """Atomically write freshly generated serial/device identity properties into `waydroid.cfg`."""
+    identity = generate_device_identity()
+    return apply_device_profile_to_cfg(waydroid_cfg, identity)
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,12 +92,8 @@ def apply_device_profile_to_cfg(
     model_override: str = "",
 ) -> dict[str, str]:
     """Atomically apply device spoofing properties and custom brand/model overrides to `waydroid.cfg`."""
-    lock_path = waydroid_cfg.with_name(f"{waydroid_cfg.name}.lock")
-    with file_lock(lock_path):
-        cfg = configparser.ConfigParser(interpolation=None)
-        cfg.optionxform = str  # type: ignore[assignment]
-        if waydroid_cfg.is_file():
-            cfg.read(waydroid_cfg, encoding="utf-8")
+
+    def _mutate(cfg: configparser.ConfigParser) -> dict[str, str]:
         if not cfg.has_section("properties"):
             cfg.add_section("properties")
 
@@ -104,8 +119,6 @@ def apply_device_profile_to_cfg(
         if model and "\n" not in model:
             cfg.set("properties", "ro.product.model", model)
             applied["ro.product.model"] = model
-
-        buf = io.StringIO()
-        cfg.write(buf)
-        atomic_write_text(waydroid_cfg, buf.getvalue())
         return applied
+
+    return locked_ini_update(waydroid_cfg, _mutate)

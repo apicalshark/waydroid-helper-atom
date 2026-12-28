@@ -51,6 +51,7 @@ class WindowInputRouterDependencies:
     workspace_manager: "WorkspaceManager"
     finish_wheel_zoom: Callable[[], None]
     cancel_zoom: Callable[[], None]
+    delete_selected_widgets: Callable[[], None] | None = None
 
 
 class WindowInputRouter:
@@ -223,7 +224,10 @@ class WindowInputRouter:
             return True
 
         if current_mode == ModeController.EDIT_MODE and keyval == Gdk.KEY_Delete:
-            self._dependencies.workspace_manager.delete_selected_widgets()
+            if callable(self._dependencies.delete_selected_widgets):
+                self._dependencies.delete_selected_widgets()
+            else:
+                self._dependencies.workspace_manager.delete_selected_widgets()
             return True
 
         return False

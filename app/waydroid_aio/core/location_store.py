@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
@@ -214,18 +215,24 @@ def parse_gpx_kml(path: Path) -> list[RouteWaypoint]:
 
 
 class RoutePlaybackController:
-    """Async GPX/KML route playback with configurable speed (m/s) and loop."""
+    """Async GPX/KML route playback with configurable speed (m/s), deadline scheduling, and loop."""
 
     def __init__(
         self,
         on_point: Callable[[StoredPlace], Awaitable[None]],
         *,
         on_progress: Callable[[int, int, bool], None] | None = None,
+        on_error: Callable[[Exception], None] | None = None,
+        on_session_start: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._on_point = on_point
         self._on_progress = on_progress
+        self._on_error = on_error
+        self._on_session_start = on_session_start
         self._task: asyncio.Task[None] | None = None
         self.waypoints: list[RouteWaypoint] = []
+        self.route_name: str = ""
+        self.current_index: int = 0
         self.speed_mps: float = 5.0
         self.loop: bool = False
 
@@ -235,6 +242,8 @@ class RoutePlaybackController:
 
     def load_file(self, path: Path) -> list[RouteWaypoint]:
         self.waypoints = parse_gpx_kml(path)
+        self.route_name = path.name
+        self.current_index = 0
         return self.waypoints
 
     def start(self, *, speed_mps: float | None = None, loop: bool | None = None) -> None:
@@ -251,14 +260,22 @@ class RoutePlaybackController:
         if self._task is not None and not self._task.done():
             self._task.cancel()
         self._task = None
+        self.current_index = 0
         if callable(self._on_progress):
             self._on_progress(0, len(self.waypoints), False)
 
     async def _run(self) -> None:
         total = len(self.waypoints)
         try:
+            if callable(self._on_session_start):
+                await self._on_session_start()
             while True:
+                next_deadline = time.monotonic()
                 for idx, wp in enumerate(self.waypoints):
+                    wait = next_deadline - time.monotonic()
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                    step_anchor = time.monotonic()
                     next_wp = self.waypoints[idx + 1] if idx + 1 < total else wp
                     bearing = (
                         _bearing_degrees(
@@ -276,6 +293,7 @@ class RoutePlaybackController:
                         bearing=bearing,
                     )
                     await self._on_point(place)
+                    self.current_index = idx + 1
                     if callable(self._on_progress):
                         self._on_progress(idx + 1, total, True)
                     if idx + 1 < total:
@@ -283,13 +301,17 @@ class RoutePlaybackController:
                             wp.latitude, wp.longitude, next_wp.latitude, next_wp.longitude
                         )
                         delay = max(0.1, min(10.0, dist / max(0.5, self.speed_mps)))
-                        await asyncio.sleep(delay)
+                        next_deadline = step_anchor + delay
                 if not self.loop:
                     break
                 await asyncio.sleep(0.5)
         except asyncio.CancelledError:
             raise
+        except Exception as exc:
+            if callable(self._on_error):
+                self._on_error(exc)
         finally:
             self._task = None
+            self.current_index = 0
             if callable(self._on_progress):
                 self._on_progress(0, total, False)

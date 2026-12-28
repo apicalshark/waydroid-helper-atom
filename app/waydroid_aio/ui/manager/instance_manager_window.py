@@ -20,10 +20,17 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk
 from waydroid_aio.build_features import APP_ID, VERSION
 from waydroid_aio.core.atomic_fs import atomic_write_json, backup_corrupt_file, locked_update
 from waydroid_aio.core.bridge_client import BridgeClient, BridgeError
+from waydroid_aio.core.gsf_service import GsfTarget
 from waydroid_aio.core.host import bundled_tool_path
 from waydroid_aio.core.instance_service import InstanceService, SessionState
-from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
+from waydroid_aio.core.instance_store import (
+    InstanceConfig,
+    InstanceOperationCancelled,
+    InstanceStore,
+)
 from waydroid_aio.core.log import logger
+from waydroid_aio.core.sync_bus import SyncBus
+from waydroid_aio.core.transfer_controller import SingleFlightTransferController
 from waydroid_aio.ui.a11y import set_accessible_label
 from waydroid_aio.ui.diagnostics_dialog import DiagnosticsDialog
 from waydroid_aio.ui.shortcuts import (
@@ -73,7 +80,15 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         self._banner_states: dict[str, tuple[int, str, str, object]] = {}
         self._active_banner_key: str | None = None
         self._archive_cancel_event: threading.Event | None = None
+        self._transfer_controller = SingleFlightTransferController()
         self._actions: dict[str, Gio.SimpleAction] = {}
+        self._sync_bus = SyncBus(
+            instance_id="manager",
+            slot=-1,
+            instance_name="Instance Manager",
+            role="manager",
+        )
+        self._boss_hidden: bool = False
 
         self._install_actions()
         self._build_ui()
@@ -148,8 +163,11 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             ("batch-stop", lambda *_: asyncio.create_task(self.batch_stop_selected())),
             ("batch-delete", lambda *_: self.confirm_batch_delete_selected()),
             ("stop-all", lambda *_: asyncio.create_task(self.stop_all_running())),
+            ("arrange-windows", lambda *_: self.open_arrange_windows_dialog()),
+            ("boss-key", lambda *_: self.toggle_boss_key()),
             ("download-images", lambda *_: self.open_base_image_dialog()),
             ("refresh", lambda *_: asyncio.create_task(self.probe_all_status())),
+            ("search", lambda *_: self._toggle_search()),
             ("toggle-search", lambda *_: self._toggle_search()),
             ("retrieve-gsf", lambda *_: self.open_gsf_dialog()),
             ("setup-wizard", lambda *_: self.open_setup_wizard()),
@@ -167,7 +185,10 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
 
     def _toggle_search(self) -> None:
         if hasattr(self, "search_toggle") and self.search_toggle.get_visible():
-            self.search_toggle.set_active(not self.search_toggle.get_active())
+            next_state = not self.search_toggle.get_active()
+            self.search_toggle.set_active(next_state)
+            if next_state and hasattr(self, "search_entry"):
+                self.search_entry.grab_focus()
 
     # --- Authoritative per-instance busy state ---
 
@@ -235,6 +256,8 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         sel_section.append(_("Select All Instances"), "manager.select-all")
         sel_section.append(_("Clear Selection"), "manager.clear-selection")
         sel_section.append(_("Stop All Running"), "manager.stop-all")
+        sel_section.append(_("Arrange Emulator Windows…"), "manager.arrange-windows")
+        sel_section.append(_("Boss Key (Hide / Restore Windows)"), "manager.boss-key")
         sel_section.append(_("Refresh Status"), "manager.refresh")
         primary_menu.append_section(None, sel_section)
 
@@ -426,7 +449,8 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
     def _on_cancel_archive(self, _btn: Gtk.Button) -> None:
         if self._archive_cancel_event is not None:
             self._archive_cancel_event.set()
-            self._archive_progress.set_text(_("Cancelling…"))
+        self._transfer_controller.cancel()
+        self._archive_progress.set_text(_("Cancelling…"))
 
     def _select_all_instances(self) -> None:
         self._selected_ids = set(self._rows.keys())
@@ -452,21 +476,49 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         )
         content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
 
-        # Compact action bar
+        # Compact action bar (single batch bar lives at the bottom; keep top bar clean)
         action_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-
-        self.batch_start_btn = Gtk.Button(label=_("Batch Start"))
-        self.batch_start_btn.add_css_class("suggested-action")
-        self.batch_start_btn.set_sensitive(False)
-        self.batch_start_btn.set_action_name("manager.batch-start")
-        action_bar.append(self.batch_start_btn)
 
         self.stop_all_btn = Gtk.Button(label=_("Stop All"))
         self.stop_all_btn.set_action_name("manager.stop-all")
         action_bar.append(self.stop_all_btn)
 
+        self._status_filter = "all"
+        self._status_filter_dd = Gtk.DropDown(
+            model=Gtk.StringList.new([_("All"), _("Running"), _("Stopped")]),
+            tooltip_text=_("Filter by status"),
+        )
+        self._status_filter_dd.connect("notify::selected", self._on_filter_or_sort_changed)
+        action_bar.append(self._status_filter_dd)
+
+        self._sort_mode = "slot"
+        self._sort_dd = Gtk.DropDown(
+            model=Gtk.StringList.new([_("Sort: Slot"), _("Sort: Name"), _("Sort: Status")]),
+            tooltip_text=_("Sort Android Instances"),
+        )
+        self._sort_dd.connect("notify::selected", self._on_filter_or_sort_changed)
+        action_bar.append(self._sort_dd)
+
+        self._stagger_spin = Gtk.SpinButton.new_with_range(0.0, 10.0, 0.5)
+        self._stagger_spin.set_digits(1)
+        raw_stagger = self._read_prefs().get("batch_stagger_sec", 0.0)
+        self._stagger_spin.set_value(
+            float(raw_stagger) if isinstance(raw_stagger, (int, float, str)) else 0.0
+        )
+        self._stagger_spin.set_tooltip_text(_("Batch launch stagger delay (seconds)"))
+        self._stagger_spin.connect(
+            "value-changed",
+            lambda sb: self._write_pref("batch_stagger_sec", round(sb.get_value(), 1)),
+        )
+        action_bar.append(self._stagger_spin)
+
         spacer = Gtk.Box(hexpand=True)
         action_bar.append(spacer)
+
+        self.disk_free_label = Gtk.Label(valign=Gtk.Align.CENTER)
+        self.disk_free_label.add_css_class("dimmed")
+        self.disk_free_label.add_css_class("caption")
+        action_bar.append(self.disk_free_label)
 
         self.pool_summary = Gtk.Label(valign=Gtk.Align.CENTER)
         self.pool_summary.add_css_class("dimmed")
@@ -575,14 +627,20 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         target_instance: InstanceConfig | None = None,
         reason: str | None = None,
         auto_import: bool = False,
+        on_complete_extra: object | None = None,
     ) -> None:
+        def _on_done() -> None:
+            self._on_base_images_updated()
+            if callable(on_complete_extra):
+                on_complete_extra()
+
         dialog = BaseImageDialog(
             self,
             self.store,
             bridge=self.bridge,
             target_instance=target_instance,
             reason=reason,
-            on_complete=self._on_base_images_updated,
+            on_complete=_on_done,
         )
         dialog.present(self)
         if auto_import:
@@ -712,12 +770,32 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         self._search_text = query.strip().casefold()
         self._apply_search_filter()
 
+    def _on_filter_or_sort_changed(self, *_args) -> None:
+        filter_modes = ("all", "running", "stopped")
+        sort_modes = ("slot", "name", "status")
+        f_idx = self._status_filter_dd.get_selected()
+        s_idx = self._sort_dd.get_selected()
+        self._status_filter = filter_modes[f_idx] if 0 <= f_idx < len(filter_modes) else "all"
+        new_sort = sort_modes[s_idx] if 0 <= s_idx < len(sort_modes) else "slot"
+        if new_sort != self._sort_mode:
+            self._sort_mode = new_sort
+            self.refresh_instances(refresh_extensions=False)
+        else:
+            self._apply_search_filter()
+
     def _apply_search_filter(self) -> None:
         """Filter mounted InstanceRow widgets in place without rebuilding them."""
         visible_count = 0
+        status_filter = getattr(self, "_status_filter", "all")
         for row in self._rows.values():
             cfg = row.config
-            matches = (
+            is_running = self._running_map.get(cfg.id, (False, None))[0]
+            status_ok = (
+                status_filter == "all"
+                or (status_filter == "running" and is_running)
+                or (status_filter == "stopped" and not is_running)
+            )
+            matches = status_ok and (
                 not self._search_text
                 or self._search_text in cfg.name.casefold()
                 or self._search_text in cfg.id.casefold()
@@ -730,12 +808,23 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
 
     # --- Instance list ---
 
+    def _sorted_instances(self, instances: list[InstanceConfig]) -> list[InstanceConfig]:
+        mode = getattr(self, "_sort_mode", "slot")
+        if mode == "name":
+            return sorted(instances, key=lambda c: (c.name.casefold(), c.slot))
+        if mode == "status":
+            return sorted(
+                instances,
+                key=lambda c: (not self._running_map.get(c.id, (False, None))[0], c.slot),
+            )
+        return sorted(instances, key=lambda c: c.slot)
+
     def refresh_instances(self, *, refresh_extensions: bool = True) -> None:
         for old_row in list(self._rows.values()):
             self.instances_group.remove(old_row)
         self._rows.clear()
 
-        instances = self.store.list_instances()
+        instances = self._sorted_instances(self.store.list_instances())
         valid_ids = {cfg.id for cfg in instances}
         self._selected_ids.intersection_update(valid_ids)
 
@@ -759,6 +848,8 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 on_clone=lambda c: self.open_new_instance_dialog(clone_source=c),
                 on_delete=self.confirm_delete_instance,
                 on_backup=self.open_backup_instance_dialog,
+                on_reset=self.confirm_reset_instance,
+                on_export_shortcut=self.export_instance_shortcut,
                 on_select_changed=self._on_row_select_changed,
             )
             row.set_selected(cfg.id in self._selected_ids, notify=False)
@@ -769,8 +860,118 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
 
         self._apply_search_filter()
         self._update_batch_button()
+        try:
+            asyncio.create_task(self._refresh_storage_usage_async(instances))
+        except RuntimeError:
+            pass
         if refresh_extensions:
             self.extension_view.refresh_instances()
+
+    async def _refresh_storage_usage_async(self, instances: list[InstanceConfig]) -> None:
+        import shutil
+
+        try:
+            usage = await asyncio.to_thread(shutil.disk_usage, self.store.aio_home)
+            free_gb = usage.free / (1024**3)
+            if hasattr(self, "disk_free_label"):
+                self.disk_free_label.set_label(_("{gb:.1f} GB free").format(gb=free_gb))
+        except OSError:
+            pass
+
+        for cfg in instances:
+            if cfg.id not in self._rows:
+                continue
+            try:
+                bytes_used = await self.store.get_instance_disk_usage_async(cfg.id)
+                if bytes_used >= 1024**3:
+                    lbl = f"{bytes_used / (1024**3):.1f} GB"
+                elif bytes_used >= 1024**2:
+                    lbl = f"{bytes_used / (1024**2):.0f} MB"
+                else:
+                    lbl = f"{max(1, bytes_used // 1024)} KB"
+                if row := self._rows.get(cfg.id):
+                    row.set_disk_usage_label(lbl)
+            except Exception:
+                pass
+
+    def export_instance_shortcut(self, cfg: InstanceConfig) -> None:
+        import re
+        import shlex
+        import sys
+
+        from waydroid_aio.core.atomic_fs import atomic_write_text
+        from waydroid_aio.core.host import bundled_tool_path
+
+        try:
+            xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+            target_dir = (
+                Path(xdg_data) / "applications"
+                if xdg_data
+                else Path.home() / ".local" / "share" / "applications"
+            )
+            target_dir.mkdir(parents=True, exist_ok=True)
+            safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", cfg.id.strip() or "default")
+            launcher_bin = bundled_tool_path("waydroid-aio")
+            if launcher_bin:
+                exec_cmd = (
+                    f"{shlex.quote(launcher_bin)} --emulator --instance {shlex.quote(cfg.id)}"
+                )
+            else:
+                exec_cmd = (
+                    f"{shlex.quote(sys.executable)} -m waydroid_aio.entrypoint "
+                    f"--emulator --instance {shlex.quote(cfg.id)}"
+                )
+            desktop_file = target_dir / f"waydroid-aio-instance-{safe_id}.desktop"
+            content = (
+                "[Desktop Entry]\n"
+                "Type=Application\n"
+                f"Name={cfg.name} (Waydroid AIO)\n"
+                f"Comment=Launch Android Instance {cfg.name}\n"
+                f"Exec={exec_cmd}\n"
+                "Icon=io.github.waydroid_aio.Desktop\n"
+                "Terminal=false\n"
+                "Categories=Game;Emulator;\n"
+                f"X-Waydroid-AIO-Instance={cfg.id}\n"
+            )
+            atomic_write_text(desktop_file, content, mode=0o755)
+            self.show_toast(_("Saved desktop shortcut: {name}").format(name=desktop_file.name))
+        except Exception as exc:
+            self.show_toast(_("Could not export shortcut: {err}").format(err=exc))
+
+    def confirm_reset_instance(self, cfg: InstanceConfig) -> None:
+        if self._running_map.get(cfg.id, (False, None))[0]:
+            self.show_toast(_("Stop {name} before resetting its data.").format(name=cfg.name))
+            return
+        dialog = Adw.AlertDialog(
+            heading=_("Reset Data for {name}?").format(name=cfg.name),
+            body=_(
+                "This wipes installed apps and Android user data for {name} while keeping "
+                "its configuration and Input Profiles."
+            ).format(name=cfg.name),
+        )
+        dialog.add_response("cancel", _("Cancel"))
+        dialog.add_response("reset", _("Reset Data"))
+        dialog.set_response_appearance("reset", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect(
+            "response",
+            lambda _d, r: (
+                asyncio.create_task(self._reset_instance_async(cfg)) if r == "reset" else None
+            ),
+        )
+        dialog.present(self)
+
+    async def _reset_instance_async(self, cfg: InstanceConfig) -> None:
+        self._set_instance_busy(cfg.id, _("Resetting…"))
+        try:
+            await asyncio.to_thread(self.store.reset_instance, cfg.id)
+            self.show_toast(_("Reset Android user data for {name}").format(name=cfg.name))
+            self.refresh_instances(refresh_extensions=False)
+        except Exception as exc:
+            self.show_toast(_("Reset failed: {err}").format(err=exc))
+        finally:
+            self._set_instance_busy(cfg.id, None)
 
     def _on_row_select_changed(self, cfg: InstanceConfig, selected: bool) -> None:
         if selected:
@@ -797,10 +998,6 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         if act := self._actions.get("batch-delete"):
             act.set_enabled(has_deletable_sel)
 
-        self.batch_start_btn.set_sensitive(count > 0)
-        self.batch_start_btn.set_label(
-            _("Batch Start ({n})").format(n=count) if count > 0 else _("Batch Start")
-        )
         if hasattr(self, "batch_bar"):
             self._batch_count_label.set_label(_("{n} selected").format(n=count))
             self.batch_bar.set_revealed(count > 0 and on_instances_tab)
@@ -812,6 +1009,10 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         if self.store.last_recovery_warning:
             self.show_toast(self.store.last_recovery_warning)
         self._schedule_status_probe()
+        try:
+            asyncio.create_task(self._start_sync_bus())
+        except RuntimeError:
+            pass
         prefs = self._read_prefs()
         if not bool(prefs.get("setup_wizard_done", False)) and not self.store.has_base_images():
             self.open_setup_wizard()
@@ -835,18 +1036,140 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
 
     def _on_close_request(self, *_args) -> bool:
         self._save_window_geometry()
+        if self._archive_cancel_event is not None:
+            self._archive_cancel_event.set()
+        self._transfer_controller.cancel()
         if self._status_poll_id:
             GLib.source_remove(self._status_poll_id)
             self._status_poll_id = 0
+        try:
+            asyncio.create_task(self._sync_bus.stop())
+        except RuntimeError:
+            pass
         self.bridge.stop_session_sync()
         return False
 
+    async def _start_sync_bus(self) -> None:
+        try:
+            await self._sync_bus.start()
+        except Exception as exc:
+            logger.debug("Manager SyncBus could not start: %s", exc)
+
+    def _primary_monitor_geometry(self) -> tuple[int, int]:
+        sw, sh = 1920, 1080
+        display = self.get_display()
+        if display is not None:
+            monitors = display.get_monitors()
+            if monitors.get_n_items() > 0:
+                geom = monitors.get_item(0).get_geometry()
+                sw, sh = max(640, geom.width), max(480, geom.height)
+        return sw, sh
+
+    def open_arrange_windows_dialog(self) -> None:
+        dialog = Adw.Dialog(
+            title=_("Arrange Emulator Windows"),
+            content_width=400,
+            content_height=320,
+        )
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(Adw.HeaderBar())
+        page = Adw.PreferencesPage()
+        group = Adw.PreferencesGroup(
+            title=_("Layout Options"),
+            description=_("Tile or cascade all running Emulator Windows via Sync Group."),
+        )
+
+        modes = ("grid", "diagonal")
+        mode_row = Adw.ComboRow(
+            title=_("Layout Mode"),
+            model=Gtk.StringList.new([_("Grid"), _("Diagonal Cascade")]),
+        )
+        mode_row.set_selected(0)
+
+        cols_row = Adw.SpinRow.new_with_range(0, 6, 1)
+        cols_row.set_title(_("Grid Columns"))
+        cols_row.set_subtitle(_("0 = automatic based on window count"))
+        cols_row.set_value(0)
+
+        spacing_row = Adw.SpinRow.new_with_range(0, 48, 4)
+        spacing_row.set_title(_("Window Spacing (px)"))
+        spacing_row.set_value(12)
+
+        group.add(mode_row)
+        group.add(cols_row)
+        group.add(spacing_row)
+        page.add(group)
+
+        btn_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            halign=Gtk.Align.END,
+            margin_top=12,
+            margin_bottom=12,
+            margin_start=16,
+            margin_end=16,
+        )
+        cancel_btn = Gtk.Button(label=_("Cancel"))
+        cancel_btn.connect("clicked", lambda *_: dialog.close())
+        apply_btn = Gtk.Button(label=_("Arrange"))
+        apply_btn.add_css_class("suggested-action")
+
+        def _on_apply(*_args) -> None:
+            mode = modes[int(mode_row.get_selected())]
+            cols = int(cols_row.get_value())
+            spacing = int(spacing_row.get_value())
+            sw, sh = self._primary_monitor_geometry()
+            sent = self._sync_bus.send_window_command(
+                "arrange",
+                mode=mode,
+                screen_width=sw,
+                screen_height=sh,
+                cols=cols,
+                spacing=spacing,
+            )
+            if sent:
+                self.show_toast(
+                    _("Sent {mode} arrangement to running Emulator Windows").format(mode=mode)
+                )
+            else:
+                self.show_toast(_("No running Emulator Windows are connected to Sync Group."))
+            dialog.close()
+
+        apply_btn.connect("clicked", _on_apply)
+        btn_box.append(cancel_btn)
+        btn_box.append(apply_btn)
+
+        toolbar.set_content(page)
+        toolbar.add_bottom_bar(btn_box)
+        dialog.set_child(toolbar)
+        dialog.present(self)
+
+    def toggle_boss_key(self) -> None:
+        self._boss_hidden = not self._boss_hidden
+        sent = self._sync_bus.send_window_command("boss_key", hidden=self._boss_hidden)
+        if not sent:
+            self._boss_hidden = not self._boss_hidden
+            self.show_toast(_("No running Emulator Windows are connected to Sync Group."))
+            return
+        self.show_toast(
+            _("Boss Key: hid Emulator Windows")
+            if self._boss_hidden
+            else _("Boss Key: restored Emulator Windows")
+        )
+
+    def _should_poll_status(self) -> bool:
+        if not self.get_mapped() or not self.is_active():
+            return False
+        if hasattr(self, "view_stack") and self.view_stack.get_visible_child_name() != "instances":
+            return False
+        return True
+
     def _on_window_active_changed(self, *_args) -> None:
-        if self.is_active():
+        if self._should_poll_status():
             self._schedule_status_probe()
 
     def _on_status_poll_tick(self) -> bool:
-        if self.get_mapped() and not self._probing_status:
+        if self._should_poll_status() and not self._probing_status:
             self._schedule_status_probe()
         return GLib.SOURCE_CONTINUE
 
@@ -1066,7 +1389,12 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         for cfg in instances:
             self._set_instance_busy(cfg.id, None)
         await self.probe_all_status()
+        stagger_sec = (
+            float(self._stagger_spin.get_value()) if hasattr(self, "_stagger_spin") else 0.0
+        )
         for idx, cfg in enumerate(instances):
+            if idx > 0 and stagger_sec > 0.0:
+                await asyncio.sleep(stagger_sec)
             self.launch_emulator_window(cfg, open_packages=open_packages if idx == 0 else None)
 
     async def stop_instance(
@@ -1253,6 +1581,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             self._show_bridge_error(_("Could Not Delete Android Instance"), exc)
 
     def open_backup_instance_dialog(self, cfg: InstanceConfig) -> None:
+        if self._transfer_controller.is_busy:
+            self.show_toast(_("Another backup or restore transfer is already in progress."))
+            return
         if self._running_map.get(cfg.id, (False, None))[0] or self.store.has_active_mounts(cfg.id):
             self.show_toast(_("Stop '{name}' before creating a backup.").format(name=cfg.name))
             return
@@ -1269,40 +1600,69 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 dest = Path(gfile.get_path())
             except GLib.Error:
                 return
-            asyncio.create_task(self._backup_instance_async(cfg, dest))
+            self._start_backup_transfer(cfg, dest)
 
         dialog.save(self, None, on_saved)
 
-    async def _backup_instance_async(self, cfg: InstanceConfig, dest: Path) -> None:
-        self._set_instance_busy(cfg.id, _("Backing up…"))
-        self._archive_cancel_event = threading.Event()
-        self._archive_progress.set_fraction(0.0)
-        self._archive_progress.set_text(_("Backing up '{name}'…").format(name=cfg.name))
-        self._archive_revealer.set_reveal_child(True)
+    def _start_backup_transfer(self, cfg: InstanceConfig, dest: Path) -> None:
+        cancel_event = threading.Event()
 
-        def _on_progress(fraction: float, message: str) -> None:
-            def _apply() -> bool:
-                self._archive_progress.set_fraction(max(0.0, min(1.0, fraction)))
-                self._archive_progress.set_text(message)
-                return GLib.SOURCE_REMOVE
+        async def _preflight() -> None:
+            if self._running_map.get(cfg.id, (False, None))[0] or await asyncio.to_thread(
+                self.store.has_active_mounts, cfg.id
+            ):
+                raise RuntimeError(
+                    _("Stop '{name}' before creating a backup.").format(name=cfg.name)
+                )
 
-            GLib.idle_add(_apply)
+        async def _run(gen: int, _ctrl_cancel: asyncio.Event) -> Path:
+            self._archive_cancel_event = cancel_event
+            self._set_instance_busy(cfg.id, _("Backing up…"))
+            self._archive_progress.set_fraction(0.0)
+            self._archive_progress.set_text(_("Backing up '{name}'…").format(name=cfg.name))
+            self._archive_revealer.set_reveal_child(True)
 
-        try:
-            out = await asyncio.to_thread(
-                self.store.export_instance_backup,
-                cfg.id,
-                dest,
-                progress_cb=_on_progress,
-                cancel_event=self._archive_cancel_event,
-            )
-            self.show_toast(_("Saved backup to {name}").format(name=out.name))
-        except Exception as exc:
-            self._show_error_dialog(_("Backup Failed"), str(exc))
-        finally:
-            self._archive_cancel_event = None
-            self._archive_revealer.set_reveal_child(False)
-            self._set_instance_busy(cfg.id, None)
+            def _on_progress(fraction: float, message: str) -> None:
+                def _apply() -> bool:
+                    if self._transfer_controller.generation != gen:
+                        return GLib.SOURCE_REMOVE
+                    self._archive_progress.set_fraction(max(0.0, min(1.0, fraction)))
+                    self._archive_progress.set_text(message)
+                    return GLib.SOURCE_REMOVE
+
+                GLib.idle_add(_apply)
+
+            try:
+                return await asyncio.to_thread(
+                    self.store.export_instance_backup,
+                    cfg.id,
+                    dest,
+                    progress_cb=_on_progress,
+                    cancel_event=cancel_event,
+                )
+            except InstanceOperationCancelled:
+                raise asyncio.CancelledError() from None
+            finally:
+                if self._transfer_controller.generation == gen:
+                    self._archive_cancel_event = None
+                    self._archive_revealer.set_reveal_child(False)
+                    self._set_instance_busy(cfg.id, None)
+
+        gen = self._transfer_controller.start(
+            "export",
+            cfg.name,
+            _run,
+            preflight=_preflight,
+            on_success=lambda out: self.show_toast(
+                _("Saved backup to {name}").format(name=out.name)
+            ),
+            on_cancelled=lambda: self.show_toast(
+                _("Backup of '{name}' cancelled.").format(name=cfg.name)
+            ),
+            on_error=lambda exc: self._show_error_dialog(_("Backup Failed"), str(exc)),
+        )
+        if gen is None:
+            self.show_toast(_("Another backup or restore transfer is already in progress."))
 
     @staticmethod
     def _build_backup_filters() -> Gio.ListStore:
@@ -1318,6 +1678,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         return filters
 
     def open_restore_backup_dialog(self) -> None:
+        if self._transfer_controller.is_busy:
+            self.show_toast(_("Another backup or restore transfer is already in progress."))
+            return
         dialog = Gtk.FileDialog(
             title=_("Restore Android Instance Backup"),
             filters=self._build_backup_filters(),
@@ -1331,42 +1694,61 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 archive = Path(gfile.get_path())
             except GLib.Error:
                 return
-            asyncio.create_task(self._restore_backup_async(archive))
+            self._start_restore_transfer(archive)
 
         dialog.open(self, None, on_opened)
 
-    async def _restore_backup_async(self, archive: Path) -> None:
-        self._archive_cancel_event = threading.Event()
-        self._archive_progress.set_fraction(0.0)
-        self._archive_progress.set_text(_("Restoring {name}…").format(name=archive.name))
-        self._archive_revealer.set_reveal_child(True)
+    def _start_restore_transfer(self, archive: Path) -> None:
+        cancel_event = threading.Event()
 
-        def _on_progress(fraction: float, message: str) -> None:
-            def _apply() -> bool:
-                self._archive_progress.set_fraction(max(0.0, min(1.0, fraction)))
-                self._archive_progress.set_text(message)
-                return GLib.SOURCE_REMOVE
+        async def _run(gen: int, _ctrl_cancel: asyncio.Event) -> InstanceConfig:
+            self._archive_cancel_event = cancel_event
+            self._archive_progress.set_fraction(0.0)
+            self._archive_progress.set_text(_("Restoring {name}…").format(name=archive.name))
+            self._archive_revealer.set_reveal_child(True)
 
-            GLib.idle_add(_apply)
+            def _on_progress(fraction: float, message: str) -> None:
+                def _apply() -> bool:
+                    if self._transfer_controller.generation != gen:
+                        return GLib.SOURCE_REMOVE
+                    self._archive_progress.set_fraction(max(0.0, min(1.0, fraction)))
+                    self._archive_progress.set_text(message)
+                    return GLib.SOURCE_REMOVE
 
-        try:
-            restored = await asyncio.to_thread(
-                self.store.import_instance_backup,
-                archive,
-                progress_cb=_on_progress,
-                cancel_event=self._archive_cancel_event,
-            )
+                GLib.idle_add(_apply)
+
+            try:
+                return await asyncio.to_thread(
+                    self.store.import_instance_backup,
+                    archive,
+                    progress_cb=_on_progress,
+                    cancel_event=cancel_event,
+                )
+            except InstanceOperationCancelled:
+                raise asyncio.CancelledError() from None
+            finally:
+                if self._transfer_controller.generation == gen:
+                    self._archive_cancel_event = None
+                    self._archive_revealer.set_reveal_child(False)
+
+        def _on_restored(restored: InstanceConfig) -> None:
             self.refresh_instances()
             self.show_toast(
                 _("Restored Android Instance '{name}' (slot {slot})").format(
                     name=restored.name, slot=restored.slot
                 )
             )
-        except Exception as exc:
-            self._show_error_dialog(_("Restore Failed"), str(exc))
-        finally:
-            self._archive_cancel_event = None
-            self._archive_revealer.set_reveal_child(False)
+
+        gen = self._transfer_controller.start(
+            "import",
+            archive.name,
+            _run,
+            on_success=_on_restored,
+            on_cancelled=lambda: self.show_toast(_("Backup restore cancelled.")),
+            on_error=lambda exc: self._show_error_dialog(_("Restore Failed"), str(exc)),
+        )
+        if gen is None:
+            self.show_toast(_("Another backup or restore transfer is already in progress."))
 
     def open_gsf_dialog(self, cfg: InstanceConfig | None = None) -> None:
         target = cfg
@@ -1382,10 +1764,11 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             self.show_toast(_("No Android Instance available"))
             return
         service = InstanceService(instance_id=target.id, slot=target.slot)
-        all_instances = [
-            (
-                f"{inst.name} (slot {inst.slot})",
-                InstanceService(instance_id=inst.id, slot=inst.slot),
+        targets = [
+            GsfTarget(
+                config=inst,
+                service=InstanceService(instance_id=inst.id, slot=inst.slot),
+                label=f"{inst.name} (slot {inst.slot})",
             )
             for inst in self.store.list_instances()
         ]
@@ -1395,9 +1778,15 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             instance_name=target.name,
             instance_cfg=target,
             bridge=self.bridge,
-            instances=all_instances,
-            on_start_instance=lambda t=target: asyncio.create_task(self.start_instances([t])),
-            on_open_emulator=lambda t=target: self.launch_emulator_window(t),
+            targets=targets,
+            on_start_instance=lambda selected_cfg=target: (
+                asyncio.create_task(self.start_instances([selected_cfg]))
+                if selected_cfg is not None
+                else None
+            ),
+            on_open_emulator=lambda selected_cfg=target: (
+                self.launch_emulator_window(selected_cfg) if selected_cfg is not None else None
+            ),
             on_open_extensions=lambda: self.view_stack.set_visible_child_name("extensions"),
             on_open_diagnostics=self.open_diagnostics,
         )
@@ -1546,12 +1935,17 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             self.search_entry.set_placeholder_text(_("Search Android Instances…"))
             self._search_text = self.search_entry.get_text().strip().casefold()
             self._apply_search_filter()
+            self._schedule_status_probe()
         elif self.search_toggle.get_active():
             self.search_toggle.set_active(False)
         self._update_batch_button()
 
     def open_diagnostics(self) -> None:
-        dialog = DiagnosticsDialog(self, aio_home=self.store.aio_home)
+        dialog = DiagnosticsDialog(
+            self,
+            aio_home=self.store.aio_home,
+            on_open_images=self.open_base_image_dialog,
+        )
         dialog.present(self)
 
     def open_shortcuts_dialog(self) -> None:

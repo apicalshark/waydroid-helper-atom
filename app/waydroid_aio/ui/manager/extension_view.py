@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from gettext import gettext as _
 
 import gi
@@ -14,7 +15,7 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, GLib, Gtk
 
 from waydroid_aio.core.bridge_client import BridgeClient
-from waydroid_aio.core.extensions.manager import ExtensionManager, probe_bwrap_binary
+from waydroid_aio.core.extensions.manager import ExtensionManager, probe_bwrap_binary_async
 from waydroid_aio.core.extensions.models import Extension, ExtensionManagerState
 from waydroid_aio.core.instance_service import InstanceService
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
@@ -38,6 +39,16 @@ FEATURED_FALLBACK: list[tuple[str, str, str]] = [
 ]
 
 
+@dataclass
+class _InstanceOpSnapshot:
+    visible: bool = False
+    status: str = ""
+    fraction: float = 0.0
+    progress_text: str = ""
+    logs: list[str] = field(default_factory=list)
+    expanded: bool = False
+
+
 class ExtensionView(Adw.PreferencesPage):
     """Instance-scoped extension catalog and installer backed by ExtensionManager."""
 
@@ -55,6 +66,7 @@ class ExtensionView(Adw.PreferencesPage):
         self._instances: list[InstanceConfig] = []
         self._selected_instance: InstanceConfig | None = None
         self._managers: dict[str, ExtensionManager] = {}
+        self._op_snapshots: dict[str, _InstanceOpSnapshot] = {}
         self._active_manager: ExtensionManager | None = None
         self._ext_rows: list[Gtk.Widget] = []
         self._row_action_buttons: list[Gtk.Button] = []
@@ -186,10 +198,17 @@ class ExtensionView(Adw.PreferencesPage):
         self.add(self.ext_group)
 
         self.refresh_instances()
-        self._refresh_bwrap_preflight()
+        GLib.idle_add(self._schedule_bwrap_preflight)
 
-    def _refresh_bwrap_preflight(self) -> bool:
-        path, detail = probe_bwrap_binary()
+    def _schedule_bwrap_preflight(self) -> bool:
+        try:
+            asyncio.create_task(self._refresh_bwrap_preflight_async())
+        except RuntimeError:
+            pass
+        return GLib.SOURCE_REMOVE
+
+    async def _refresh_bwrap_preflight_async(self, *, force_refresh: bool = False) -> bool:
+        path, detail = await probe_bwrap_binary_async(force_refresh=force_refresh)
         self._bwrap_available = path is not None
         self._bwrap_error = detail or ""
         if self._bwrap_available:
@@ -204,7 +223,10 @@ class ExtensionView(Adw.PreferencesPage):
         return self._bwrap_available
 
     def _on_recheck_bwrap(self, _banner: Adw.Banner) -> None:
-        if self._refresh_bwrap_preflight():
+        asyncio.create_task(self._recheck_bwrap_async())
+
+    async def _recheck_bwrap_async(self) -> None:
+        if await self._refresh_bwrap_preflight_async(force_refresh=True):
             self._emit_toast(_("Bubblewrap sandbox is ready."))
         else:
             self._emit_toast(
@@ -319,6 +341,32 @@ class ExtensionView(Adw.PreferencesPage):
             else:
                 btn.set_sensitive(sensitive)
 
+    def _snapshot_for(self, instance_id: str) -> _InstanceOpSnapshot:
+        snap = self._op_snapshots.get(instance_id)
+        if snap is None:
+            snap = _InstanceOpSnapshot()
+            self._op_snapshots[instance_id] = snap
+        return snap
+
+    def _replay_op_snapshot(self, mgr: ExtensionManager) -> None:
+        snap = self._op_snapshots.get(mgr.instance_cfg.id)
+        if snap is None or not snap.visible:
+            self.progress_group.set_visible(False)
+            self.op_status_label.set_label("")
+            self.op_progress.set_fraction(0.0)
+            self.op_progress.set_text("")
+            self.op_log_buffer.set_text("")
+            self.op_log_expander.set_expanded(False)
+            self.op_cancel_btn.set_visible(False)
+        else:
+            self.progress_group.set_visible(True)
+            self.op_status_label.set_label(snap.status)
+            self.op_progress.set_fraction(max(0.0, min(1.0, snap.fraction)))
+            self.op_progress.set_text(snap.progress_text)
+            self.op_log_buffer.set_text("\n".join(snap.logs) + ("\n" if snap.logs else ""))
+            self.op_log_expander.set_expanded(snap.expanded)
+        self._sync_op_panel(mgr)
+
     def _sync_op_panel(self, mgr: ExtensionManager) -> None:
         op_state = mgr.operation_state
         if op_state is not None:
@@ -341,6 +389,13 @@ class ExtensionView(Adw.PreferencesPage):
     def refresh_instances(self) -> None:
         previous_id = self._selected_instance.id if self._selected_instance else None
         self._instances = self.store.list_instances()
+        valid_ids = {inst.id for inst in self._instances}
+        for stale_id in [iid for iid in self._managers if iid not in valid_ids]:
+            self._managers.pop(stale_id, None)
+            self._op_snapshots.pop(stale_id, None)
+        for inst in self._instances:
+            if inst.id in self._managers:
+                self._managers[inst.id].instance_cfg = inst
         labels = [f"{inst.name} ({inst.id} · slot {inst.slot})" for inst in self._instances]
         self._suppress_instance_signal = True
         try:
@@ -419,7 +474,7 @@ class ExtensionView(Adw.PreferencesPage):
 
         mgr = self._get_or_create_manager(instance)
         self._active_manager = mgr
-        self._sync_op_panel(mgr)
+        self._replay_op_snapshot(mgr)
         self._schedule_rebuild()
 
         if mgr.state == ExtensionManagerState.UNINITIALIZED:
@@ -468,32 +523,46 @@ class ExtensionView(Adw.PreferencesPage):
             self._schedule_rebuild()
 
     def _on_op_started(self, mgr: ExtensionManager, ext_id: str, kind: str) -> None:
+        ext_name = self._display_name(mgr, ext_id)
+        snap = self._snapshot_for(mgr.instance_cfg.id)
+        snap.visible = True
+        snap.logs.clear()
+        snap.fraction = 0.0
+        snap.progress_text = f"{kind} {ext_name}…"
+        snap.status = _("Running {kind} for '{ext}'…").format(kind=kind, ext=ext_name)
+        snap.expanded = False
         if mgr is self._active_manager:
-            ext_name = self._display_name(mgr, ext_id)
             self.progress_group.set_visible(True)
             self.op_log_buffer.set_text("")
             self.op_progress.set_fraction(0.0)
-            self.op_progress.set_text(f"{kind} {ext_name}…")
-            self.op_status_label.set_label(
-                _("Running {kind} for '{ext}'…").format(kind=kind, ext=ext_name)
-            )
+            self.op_progress.set_text(snap.progress_text)
+            self.op_status_label.set_label(snap.status)
             self._sync_op_panel(mgr)
             self._set_row_buttons_sensitive(False)
 
     def _on_op_progress(
         self, mgr: ExtensionManager, ext_id: str, message: str, fraction: float
     ) -> None:
+        ext_name = self._display_name(mgr, ext_id)
+        clamped = max(0.0, min(1.0, float(fraction)))
+        snap = self._snapshot_for(mgr.instance_cfg.id)
+        snap.visible = True
+        snap.status = f"{ext_name}: {message}"
+        snap.fraction = clamped
+        snap.progress_text = f"{clamped * 100:.0f}%"
         if mgr is self._active_manager:
-            ext_name = self._display_name(mgr, ext_id)
             self.progress_group.set_visible(True)
-            self.catalog_row.set_subtitle(f"{ext_name}: {message}")
-            self.op_status_label.set_label(f"{ext_name}: {message}")
-            clamped = max(0.0, min(1.0, float(fraction)))
+            self.catalog_row.set_subtitle(snap.status)
+            self.op_status_label.set_label(snap.status)
             self.op_progress.set_fraction(clamped)
-            self.op_progress.set_text(f"{clamped * 100:.0f}%")
+            self.op_progress.set_text(snap.progress_text)
             self._sync_op_panel(mgr)
 
     def _on_op_log(self, mgr: ExtensionManager, line: str) -> None:
+        snap = self._snapshot_for(mgr.instance_cfg.id)
+        snap.logs.append(line)
+        if len(snap.logs) > 2000:
+            del snap.logs[:-2000]
         if mgr is self._active_manager:
             end_iter = self.op_log_buffer.get_end_iter()
             self.op_log_buffer.insert(end_iter, line + "\n")
@@ -504,13 +573,16 @@ class ExtensionView(Adw.PreferencesPage):
         self, mgr: ExtensionManager, ext_id: str, kind: str, notices: object = None
     ) -> None:
         ext_name = self._display_name(mgr, ext_id)
+        snap = self._snapshot_for(mgr.instance_cfg.id)
+        snap.visible = True
+        snap.fraction = 1.0
+        snap.progress_text = _("Completed")
+        snap.status = _("Extension '{ext}' {kind} completed.").format(ext=ext_name, kind=kind)
         if mgr is self._active_manager:
             self.op_cancel_btn.set_visible(False)
             self.op_progress.set_fraction(1.0)
-            self.op_progress.set_text(_("Completed"))
-            self.op_status_label.set_label(
-                _("Extension '{ext}' {kind} completed.").format(ext=ext_name, kind=kind)
-            )
+            self.op_progress.set_text(snap.progress_text)
+            self.op_status_label.set_label(snap.status)
             self._schedule_rebuild()
         self._emit_toast(_("Extension '{ext}' {kind} completed").format(ext=ext_name, kind=kind))
         if notices:
@@ -531,15 +603,19 @@ class ExtensionView(Adw.PreferencesPage):
 
     def _on_op_failed(self, mgr: ExtensionManager, ext_id: str, error: str) -> None:
         ext_name = self._display_name(mgr, ext_id)
+        snap = self._snapshot_for(mgr.instance_cfg.id)
+        snap.visible = True
+        snap.progress_text = _("Failed")
+        snap.status = _("Extension '{ext}' failed: {error}").format(ext=ext_name, error=error)
+        snap.expanded = True
         if mgr is self._active_manager:
             self.op_cancel_btn.set_visible(False)
             self.progress_group.set_visible(True)
-            self.op_progress.set_text(_("Failed"))
-            self.op_status_label.set_label(
-                _("Extension '{ext}' failed: {error}").format(ext=ext_name, error=error)
-            )
+            self.op_progress.set_text(snap.progress_text)
+            self.op_status_label.set_label(snap.status)
             self.op_log_expander.set_expanded(True)
             self._set_row_buttons_sensitive(True)
+            self._schedule_rebuild()
         self._emit_toast(_("Extension '{ext}' failed: {error}").format(ext=ext_name, error=error))
 
     def _clear_ext_rows(self) -> None:
@@ -745,7 +821,14 @@ class ExtensionView(Adw.PreferencesPage):
         mgr = self._active_manager
         if mgr is None or mgr.is_busy():
             return
-        if not self._refresh_bwrap_preflight():
+        asyncio.create_task(self._prepare_and_trigger_install(mgr, extension_id, release_id))
+
+    async def _prepare_and_trigger_install(
+        self, mgr: ExtensionManager, extension_id: str, release_id: str
+    ) -> None:
+        if mgr.is_busy():
+            return
+        if not await self._refresh_bwrap_preflight_async():
             self._emit_toast(
                 _(
                     "Cannot install extensions: bubblewrap (bwrap) sandbox is unavailable ({detail})."
@@ -770,10 +853,16 @@ class ExtensionView(Adw.PreferencesPage):
             dialog.set_default_response("cancel")
             dialog.set_close_response("cancel")
 
-            def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
-                if resp == "replace":
+            def _on_resp(
+                _d: Adw.AlertDialog,
+                resp: str,
+                target_mgr: ExtensionManager = mgr,
+                target_ext: str = extension_id,
+                target_rel: str = release_id,
+            ) -> None:
+                if resp == "replace" and not target_mgr.is_busy():
                     self._emit_toast(_("Installing extension '{ext}'…").format(ext=ext_name))
-                    asyncio.create_task(self._run_install(mgr, extension_id, release_id))
+                    asyncio.create_task(self._run_install(target_mgr, target_ext, target_rel))
 
             dialog.connect("response", _on_resp)
             dialog.present(self._present_parent())
@@ -812,15 +901,22 @@ class ExtensionView(Adw.PreferencesPage):
         dialog.set_default_response("cancel")
         dialog.set_close_response("cancel")
 
-        def _on_resp(_d: Adw.AlertDialog, resp: str) -> None:
+        def _on_resp(
+            _d: Adw.AlertDialog,
+            resp: str,
+            target_mgr: ExtensionManager = mgr,
+            target_ext: str = extension_id,
+        ) -> None:
             if resp == "uninstall":
-                self._trigger_uninstall(extension_id)
+                self._trigger_uninstall(target_ext, target_mgr=target_mgr)
 
         dialog.connect("response", _on_resp)
         dialog.present(self._present_parent())
 
-    def _trigger_uninstall(self, extension_id: str) -> None:
-        mgr = self._active_manager
+    def _trigger_uninstall(
+        self, extension_id: str, *, target_mgr: ExtensionManager | None = None
+    ) -> None:
+        mgr = target_mgr or self._active_manager
         if mgr is None or mgr.is_busy():
             return
         ext_name = self._display_name(mgr, extension_id)

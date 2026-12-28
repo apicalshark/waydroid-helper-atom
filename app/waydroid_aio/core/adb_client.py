@@ -115,7 +115,8 @@ class AdbClient:
                 if on_unauthorized is not None:
                     on_unauthorized()
                     on_unauthorized = None
-                deadline = loop.time() + timeout
+                if loop.time() >= deadline:
+                    raise TimeoutError(f"ADB {self.serial}: {state}")
             elif loop.time() >= deadline:
                 raise TimeoutError(f"ADB {self.serial}: {state}")
             elif state == "offline":

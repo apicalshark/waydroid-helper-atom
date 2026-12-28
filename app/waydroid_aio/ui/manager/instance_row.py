@@ -32,6 +32,8 @@ class InstanceRow(Adw.ActionRow):
         on_clone: Callable[[InstanceConfig], None],
         on_delete: Callable[[InstanceConfig], None],
         on_backup: Callable[[InstanceConfig], None] | None = None,
+        on_reset: Callable[[InstanceConfig], None] | None = None,
+        on_export_shortcut: Callable[[InstanceConfig], None] | None = None,
         on_select_changed: Callable[[InstanceConfig, bool], None] | None = None,
     ) -> None:
         super().__init__(use_markup=False)
@@ -40,6 +42,8 @@ class InstanceRow(Adw.ActionRow):
         self._ip_address = ip_address
         self._busy = False
         self._busy_label: str | None = None
+        self._disk_usage_label: str = ""
+        self._last_render_key: tuple[object, ...] | None = None
         self._on_select_changed = on_select_changed
 
         self.set_title(config.name)
@@ -108,6 +112,18 @@ class InstanceRow(Adw.ActionRow):
             self._backup_action.connect("activate", lambda *_: on_backup(self.config))
             row_group.add_action(self._backup_action)
 
+        self._shortcut_action: Gio.SimpleAction | None = None
+        if on_export_shortcut is not None:
+            self._shortcut_action = Gio.SimpleAction.new("export-shortcut", None)
+            self._shortcut_action.connect("activate", lambda *_: on_export_shortcut(self.config))
+            row_group.add_action(self._shortcut_action)
+
+        self._reset_action: Gio.SimpleAction | None = None
+        if on_reset is not None:
+            self._reset_action = Gio.SimpleAction.new("reset", None)
+            self._reset_action.connect("activate", lambda *_: on_reset(self.config))
+            row_group.add_action(self._reset_action)
+
         self._delete_action = Gio.SimpleAction.new("delete", None)
         self._delete_action.connect("activate", lambda *_: on_delete(self.config))
         row_group.add_action(self._delete_action)
@@ -119,10 +135,15 @@ class InstanceRow(Adw.ActionRow):
         manage_section.append(_("Clone Android Instance…"), "row.clone")
         if on_backup is not None:
             manage_section.append(_("Back Up Android Instance…"), "row.backup")
+        if on_export_shortcut is not None:
+            manage_section.append(_("Export Desktop Shortcut"), "row.export-shortcut")
         menu.append_section(None, manage_section)
+        danger_section = Gio.Menu()
+        if on_reset is not None:
+            danger_section.append(_("Reset Instance Data…"), "row.reset")
         if config.id != "default":
-            danger_section = Gio.Menu()
             danger_section.append(_("Delete Android Instance…"), "row.delete")
+        if danger_section.get_n_items() > 0:
             menu.append_section(None, danger_section)
 
         self.more_btn = Gtk.MenuButton(
@@ -160,17 +181,43 @@ class InstanceRow(Adw.ActionRow):
 
     def set_busy(self, busy: bool, label: str | None = None) -> None:
         """Toggle per-row spinner and disable lifecycle buttons while an operation runs."""
+        new_label = label if busy else None
+        if self._busy == busy and self._busy_label == new_label:
+            return
         self._busy = busy
-        self._busy_label = label if busy else None
+        self._busy_label = new_label
         self.busy_spinner.set_visible(busy)
         self._refresh_controls()
 
+    def set_disk_usage_label(self, label: str) -> None:
+        if self._disk_usage_label == label:
+            return
+        self._disk_usage_label = label
+        self._refresh_controls()
+
     def set_runtime_state(self, *, running: bool, ip_address: str | None = None) -> None:
+        if (
+            self._last_render_key is not None
+            and self._running == running
+            and self._ip_address == ip_address
+        ):
+            return
         self._running = running
         self._ip_address = ip_address
         self._refresh_controls()
 
     def _refresh_controls(self) -> None:
+        render_key = (
+            self._running,
+            self._ip_address,
+            self._busy,
+            self._busy_label,
+            self._disk_usage_label,
+        )
+        if render_key == self._last_render_key:
+            return
+        self._last_render_key = render_key
+
         pool_label = _("Shared Pool") if self.config.uses_shared_pool else _("Custom Images")
         if self._busy and self._busy_label:
             state_label = self._busy_label
@@ -183,12 +230,17 @@ class InstanceRow(Adw.ActionRow):
         else:
             state_label = _("Stopped")
 
-        subtitle = (
-            f"{self.config.id} · slot {self.config.slot} · "
-            f"{self.config.width}×{self.config.height} · {self.config.dpi} dpi · "
-            f"{pool_label} · {state_label}"
-        )
-        self.set_subtitle(subtitle)
+        parts = [
+            self.config.id,
+            f"slot {self.config.slot}",
+            f"{self.config.width}×{self.config.height}",
+            f"{self.config.dpi} dpi",
+            pool_label,
+        ]
+        if self._disk_usage_label:
+            parts.append(self._disk_usage_label)
+        parts.append(state_label)
+        self.set_subtitle(" · ".join(parts))
 
         self.start_btn.set_visible(not self._running)
         self.window_btn.set_visible(self._running)
@@ -204,6 +256,8 @@ class InstanceRow(Adw.ActionRow):
         self._clone_action.set_enabled(interactive and not self._running)
         if self._backup_action is not None:
             self._backup_action.set_enabled(interactive and not self._running)
+        if self._reset_action is not None:
+            self._reset_action.set_enabled(interactive and not self._running)
         self._delete_action.set_enabled(
             interactive and (not self._running) and self.config.id != "default"
         )

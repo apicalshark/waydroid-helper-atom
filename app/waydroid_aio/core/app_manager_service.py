@@ -82,6 +82,20 @@ class AppManagerService:
         if "success" not in out.lower():
             raise RuntimeError(out or f"Failed to clear data for {pkg}")
 
+    async def clear_cache(self, package: str) -> None:
+        """Clear app cache directories without wiping login/user data."""
+        pkg = validate_package_name(package)
+        cmd = (
+            f"rm -rf /data/user/0/{pkg}/cache/* /data/user/0/{pkg}/code_cache/* "
+            f"/sdcard/Android/data/{pkg}/cache/*"
+        )
+        await self._adb.device_command("shell", "sh", "-c", cmd, timeout=30)
+
+    async def force_stop(self, package: str) -> None:
+        """Force-stop a running Android app."""
+        pkg = validate_package_name(package)
+        await self._adb.device_command("shell", "am", "force-stop", pkg, timeout=15)
+
     async def launch_app(self, package: str) -> None:
         pkg = validate_package_name(package)
         await self._adb.device_command(
@@ -119,12 +133,13 @@ class AppManagerService:
         launcher_bin = bundled_tool_path("waydroid-aio")
         if launcher_bin:
             exec_cmd = (
-                f"{shlex.quote(launcher_bin)} --emulator --instance {shlex.quote(instance_id)}"
+                f"{shlex.quote(launcher_bin)} --emulator "
+                f"--instance {shlex.quote(instance_id)} --package {shlex.quote(pkg)}"
             )
         else:
             exec_cmd = (
                 f"{shlex.quote(sys.executable)} -m waydroid_aio.entrypoint "
-                f"--emulator --instance {shlex.quote(instance_id)}"
+                f"--emulator --instance {shlex.quote(instance_id)} --package {shlex.quote(pkg)}"
             )
         label = (app_label or InstalledApp(package=pkg).display_name).replace("\n", " ").strip()
         safe_inst_name = instance_name.replace("\n", " ").strip() or instance_id

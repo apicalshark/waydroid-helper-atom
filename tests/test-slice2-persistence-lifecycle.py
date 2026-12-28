@@ -875,7 +875,7 @@ def test_slice4_multiprocess_locked_store_concurrency(tmp_path: Path) -> None:
     parser.read(cfg_path, encoding="utf-8")
     assert parser.get("properties", "persist.waydroid.multi_windows") == "true"
     assert parser.get("properties", "ro.product.model") == "Pixel 8 Pro"
-    assert (tmp_path / "waydroid.cfg.lock").exists()
+    assert (tmp_path / ".waydroid.cfg.lock").exists()
 
     # 4. ExtensionRepository.installed_transaction concurrent saves across 4 subprocesses
     ext_storage = tmp_path / "ext-storage"

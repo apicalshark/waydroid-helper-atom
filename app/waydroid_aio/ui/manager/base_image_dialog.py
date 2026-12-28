@@ -24,6 +24,7 @@ from waydroid_aio.core.base_image_service import (
 from waydroid_aio.core.bridge_client import BridgeClient
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
 from waydroid_aio.core.log import logger
+from waydroid_aio.core.transfer_controller import SingleFlightTransferController
 from waydroid_aio.ui.a11y import set_accessible_label
 
 
@@ -53,6 +54,8 @@ class BaseImageDialog(Adw.Dialog):
         self._on_complete = on_complete
         self._image_service = image_service or BaseImageService()
         self._cancel_event: threading.Event | None = None
+        self._transfer_controller = SingleFlightTransferController()
+        self._version_fetch_gen: int = 0
         self._pulse_id: int = 0
         self._downloading: bool = False
         self._system_type: str = "GAPPS"
@@ -224,7 +227,19 @@ class BaseImageDialog(Adw.Dialog):
         return self.store.image_pool_dir
 
     def _on_variant_toggled(self, _btn: Gtk.CheckButton) -> None:
-        self._system_type = "GAPPS" if self.gapps_radio.get_active() else "VANILLA"
+        new_type = "GAPPS" if self.gapps_radio.get_active() else "VANILLA"
+        if new_type == self._system_type:
+            return
+        self._system_type = new_type
+        self._version_fetch_gen += 1
+        self._sys_versions = ["Latest"]
+        self._vnd_versions = ["Latest"]
+        self.sys_version_model = Gtk.StringList.new(self._sys_versions)
+        self.sys_version_combo.set_model(self.sys_version_model)
+        self.sys_version_combo.set_selected(0)
+        self.vnd_version_model = Gtk.StringList.new(self._vnd_versions)
+        self.vnd_version_combo.set_model(self.vnd_version_model)
+        self.vnd_version_combo.set_selected(0)
 
     def _append_log(self, line: str) -> None:
         end_iter = self.log_buffer.get_end_iter()
@@ -315,8 +330,11 @@ class BaseImageDialog(Adw.Dialog):
         return sys_url, vnd_url, sys_ver, vnd_ver
 
     async def _fetch_versions(self) -> None:
-        if self._downloading:
+        if self._downloading or self._transfer_controller.is_busy:
             return
+        self._version_fetch_gen += 1
+        fetch_gen = self._version_fetch_gen
+        variant = self._system_type
         sys_url = self.sys_ota_entry.get_text().strip() or None
         vnd_url = self.vnd_ota_entry.get_text().strip() or None
         self.fetch_versions_btn.set_sensitive(False)
@@ -324,10 +342,12 @@ class BaseImageDialog(Adw.Dialog):
         try:
             sys_entries, vnd_entries = await asyncio.to_thread(
                 self._image_service.fetch_manifest_versions,
-                self._system_type,
+                variant,
                 system_ota_url=sys_url,
                 vendor_ota_url=vnd_url,
             )
+            if fetch_gen != self._version_fetch_gen or variant != self._system_type:
+                return
             self._sys_versions = ["Latest"] + [e.version or e.filename for e in sys_entries]
             self._vnd_versions = ["Latest"] + [e.version or e.filename for e in vnd_entries]
             self.sys_version_model = Gtk.StringList.new(self._sys_versions)
@@ -342,6 +362,8 @@ class BaseImageDialog(Adw.Dialog):
                 )
             )
         except Exception as exc:
+            if fetch_gen != self._version_fetch_gen:
+                return
             self.status_label.set_label(
                 _("Failed to fetch manifest versions: {err}").format(err=exc)
             )
@@ -350,61 +372,79 @@ class BaseImageDialog(Adw.Dialog):
             self.fetch_versions_btn.set_sensitive(not self._downloading)
 
     async def _start_download(self) -> None:
-        if self._downloading:
+        if self._downloading or self._transfer_controller.is_busy:
             return
-        self._set_busy(True)
-        self._cancel_event = threading.Event()
-        self.log_buffer.set_text("")
-        self.progress.set_fraction(0.0)
-        self.progress.set_text(_("Downloading {variant}…").format(variant=self._system_type))
-        self.status_label.set_label(
-            _(
-                "Downloading and verifying {variant} Android images (approx. 700 MB – 1.2 GB)…"
-            ).format(variant=self._system_type)
-        )
-        self._start_pulse()
+        variant = self._system_type
         target_images_dir = self._target_images_dir()
         sys_url, vnd_url, sys_ver, vnd_ver = self._selected_ota_options()
+        cancel_event = threading.Event()
 
-        try:
-            await asyncio.to_thread(
-                self._image_service.download_images,
-                self._system_type,
-                target_images_dir,
-                progress_cb=self._on_progress_from_thread,
-                log_cb=self._on_log_from_thread,
-                cancel_event=self._cancel_event,
-                system_ota_url=sys_url,
-                vendor_ota_url=vnd_url,
-                system_version=sys_ver,
-                vendor_version=vnd_ver,
+        async def _run(_gen: int, _ctrl_cancel: asyncio.Event) -> None:
+            self._set_busy(True)
+            self._cancel_event = cancel_event
+            self.log_buffer.set_text("")
+            self.progress.set_fraction(0.0)
+            self.progress.set_text(_("Downloading {variant}…").format(variant=variant))
+            self.status_label.set_label(
+                _(
+                    "Downloading and verifying {variant} Android images (approx. 700 MB – 1.2 GB)…"
+                ).format(variant=variant)
             )
+            self._start_pulse()
+            try:
+                await asyncio.to_thread(
+                    self._image_service.download_images,
+                    variant,
+                    target_images_dir,
+                    progress_cb=self._on_progress_from_thread,
+                    log_cb=self._on_log_from_thread,
+                    cancel_event=cancel_event,
+                    system_ota_url=sys_url,
+                    vendor_ota_url=vnd_url,
+                    system_version=sys_ver,
+                    vendor_version=vnd_ver,
+                )
+            except BaseImageCancelledError:
+                raise asyncio.CancelledError() from None
+            finally:
+                self._cancel_event = None
+                self._set_busy(False)
+
+        def _on_success(_res: object) -> None:
             self._stop_pulse()
             self.progress.set_fraction(1.0)
             self.progress.set_text(_("Completed (100%)"))
             self.status_label.set_label(
                 _("Android {variant} images are ready in {path}.").format(
-                    variant=self._system_type, path=target_images_dir
+                    variant=variant, path=target_images_dir
                 )
             )
             if self._on_complete:
                 self._on_complete()
-        except BaseImageCancelledError:
+
+        def _on_cancelled() -> None:
             self._stop_pulse()
             self.progress.set_text(_("Cancelled"))
             self.status_label.set_label(_("Image download was cancelled."))
-        except Exception as exc:
+
+        def _on_error(exc: Exception) -> None:
             self._stop_pulse()
-            logger.exception("Base image download failed")
+            logger.exception("Base image download failed: %s", exc)
             self._append_log(f"\n[ERROR] {exc}\n")
             self.log_expander.set_expanded(True)
             self.progress.set_text(_("Failed"))
             self.status_label.set_label(
                 _("Image download failed: {err}. Check the details below.").format(err=exc)
             )
-        finally:
-            self._cancel_event = None
-            self._set_busy(False)
+
+        self._transfer_controller.start(
+            "ota",
+            variant,
+            _run,
+            on_success=_on_success,
+            on_cancelled=_on_cancelled,
+            on_error=_on_error,
+        )
 
     def _resolve_parent_window(self) -> Gtk.Window | None:
         if self._parent is not None:
@@ -535,6 +575,7 @@ class BaseImageDialog(Adw.Dialog):
     def _cancel_active(self) -> None:
         if self._cancel_event is not None:
             self._cancel_event.set()
+        self._transfer_controller.cancel()
 
     def _confirm_cancel_and_close(self) -> None:
         alert = Adw.AlertDialog(

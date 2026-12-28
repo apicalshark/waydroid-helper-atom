@@ -268,8 +268,11 @@ def test_bridge_run_ext_tx_rejects_traversal_plan(tmp_path):
     )
     assert proc_abs.returncode != 0
 
-    # 3. Valid plan with --dry-run must pass validation cleanly
-    good_plan = tmp_path / "good.json"
+    # 3. Valid plan inside aio_home with --dry-run must pass validation cleanly;
+    # a plan outside aio_home must fail closed even in --dry-run.
+    cache_plan_dir = aio_home / "cache"
+    cache_plan_dir.mkdir(parents=True, exist_ok=True)
+    good_plan = cache_plan_dir / "good.json"
     good_plan.write_text(
         json.dumps(
             {
@@ -281,6 +284,30 @@ def test_bridge_run_ext_tx_rejects_traversal_plan(tmp_path):
         ),
         encoding="utf-8",
     )
+    outside_plan = tmp_path / "outside_good.json"
+    outside_plan.write_text(good_plan.read_text(encoding="utf-8"), encoding="utf-8")
+    proc_outside = subprocess.run(
+        [
+            "bash",
+            str(BRIDGE_SCRIPT),
+            "run-ext-tx",
+            "--appdir",
+            str(appdir),
+            "--aio-home",
+            str(aio_home),
+            "--instance",
+            "default",
+            "--slot",
+            "0",
+            "--plan",
+            str(outside_plan),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_outside.returncode != 0
     proc_good = subprocess.run(
         [
             "bash",
@@ -512,7 +539,8 @@ def test_apk_package_name_validation_in_manager_and_bridge(tmp_path):
     }
     validate_tx_plan_paths(valid_plan, inst_dir)
 
-    valid_plan_file = tmp_path / "valid_apk.json"
+    (aio_home / "cache").mkdir(parents=True, exist_ok=True)
+    valid_plan_file = aio_home / "cache" / "valid_apk.json"
     valid_plan_file.write_text(json.dumps(valid_plan), encoding="utf-8")
     proc_ok = subprocess.run(
         [
@@ -629,7 +657,7 @@ def test_seccomp_allowlist_and_cp_to_data_symlink_rejection(tmp_path: Path) -> N
         "steps": [{"action": "update_seccomp", "allow": ["add_key", "keyctl", "statx"]}]
     }
     validate_tx_plan_paths(good_seccomp, inst_dir, cache_dir=aio_home / "cache")
-    good_plan_file = tmp_path / "good_seccomp.json"
+    good_plan_file = cache_dir / "good_seccomp.json"
     good_plan_file.write_text(json.dumps(good_seccomp), encoding="utf-8")
     proc_ok = subprocess.run(
         [

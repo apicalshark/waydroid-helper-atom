@@ -21,14 +21,25 @@ MappingReleaseCallback = Callable[[KeyCombination, InputEvent | None], bool]
 
 # Shared registry of Emulator Window shortcuts that cannot be captured by mapping controls.
 RESERVED_SHORTCUTS: dict[str, str] = {
-    "F1": "Toggle Input Profile Edit Mode",
+    "F1": "Key Mapping / Input Profile Edit Mode",
     "F2": "Toggle Keymap Hint Overlay",
     "F3": "Toggle Performance HUD",
     "F9": "Take Screenshot",
     "Shift+F9": "Toggle Screen Recording",
     "F11": "Toggle Fullscreen",
+    "F12": "Toggle Control Hints",
     "Alt+F4": "Close Window",
+    "Alt+G": "Toggle Mini Mode",
     "Ctrl+Q": "Quit Application",
+    "Ctrl+0": "Volume Controls",
+    "Ctrl+R": "Rotate Display",
+    "Ctrl+Shift+S": "Pause / Resume Sync Group",
+    "Ctrl+Alt+H": "Boss Key (Hide / Restore Windows)",
+    "Ctrl+Tab": "Switch App Tab",
+    "Ctrl+Shift+Tab": "Previous App Tab",
+    "Ctrl+[": "Previous Input Profile",
+    "Ctrl+]": "Next Input Profile",
+    "Ctrl+?": "Keyboard Shortcuts",
 }
 
 

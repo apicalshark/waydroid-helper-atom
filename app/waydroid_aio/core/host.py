@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 
 APP_ID = "io.github.waydroid_aio.Desktop"
@@ -61,22 +63,49 @@ def host_command(*argv: str, env: dict[str, str] | None = None) -> list[str]:
     return ["flatpak-spawn", "--host", "--watch-bus", *overrides, "--", *argv]
 
 
+def _is_portable_mode(env: Mapping[str, str]) -> bool:
+    """Return True when portable XDG isolation is active (WAYDROID_AIO_PORTABLE/HOME/sibling)."""
+    if env.get("WAYDROID_AIO_PORTABLE") == "1":
+        return True
+    if env.get("WAYDROID_AIO_HOME"):
+        return True
+    appimage = env.get("APPIMAGE")
+    if appimage:
+        try:
+            if (Path(appimage).resolve().parent / "waydroid-aio.portable").is_dir():
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def host_environment(
     overrides: dict[str, str] | None = None, *, system_path: bool = False
 ) -> dict[str, str]:
     """Build a sanitized host environment, stripping AppImage runtime overrides."""
     env = os.environ.copy()
     appdir = _active_appimage_dir()
+    portable = _is_portable_mode(env)
     if appdir:
         if "HOSTPATH" in env:
             env["PATH"] = env["HOSTPATH"]
-        for key in ("HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"):
-            host_key = f"HOST_{key}"
-            if host_key in env:
-                env[key] = env[host_key]
-        portable_config = env.get("REAL_HOME") or env.get("REAL_XDG_CONFIG_HOME")
-        if portable_config and env.get("GSETTINGS_BACKEND") == "keyfile":
-            env.pop("GSETTINGS_BACKEND", None)
+        if not portable:
+            for key in (
+                "HOME",
+                "XDG_CACHE_HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+            ):
+                host_key = f"HOST_{key}"
+                if host_key in env:
+                    env[key] = env[host_key]
+            portable_config = env.get("REAL_HOME") or env.get("REAL_XDG_CONFIG_HOME")
+            if portable_config and env.get("GSETTINGS_BACKEND") == "keyfile":
+                env.pop("GSETTINGS_BACKEND", None)
+        else:
+            if "HOST_HOME" in env:
+                env["HOME"] = env["HOST_HOME"]
 
         app_prefix = f"{appdir}/"
         for key, value in list(env.items()):
@@ -142,9 +171,12 @@ def adb_environment(overrides: dict[str, str] | None = None) -> dict[str, str]:
     if FLATPAK:
         return {**os.environ, **(overrides or {})}
     env = host_environment(overrides, system_path=True)
-    android_user_home = os.environ.get("ANDROID_USER_HOME")
-    if android_user_home and "ANDROID_USER_HOME" not in (overrides or {}):
-        env["ANDROID_USER_HOME"] = android_user_home
+    if "ANDROID_USER_HOME" not in (overrides or {}):
+        android_user_home = os.environ.get("ANDROID_USER_HOME")
+        if not android_user_home and _is_portable_mode(os.environ):
+            android_user_home = str(aio_home_dir() / "xdg" / "android")
+        if android_user_home:
+            env["ANDROID_USER_HOME"] = android_user_home
     appdir = _active_appimage_dir()
     if appdir and not shutil.which("adb", path=env.get("PATH", "")):
         env["PATH"] = (
@@ -206,6 +238,23 @@ def aio_home_dir() -> Path:
             return sibling
     xdg_data = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
     return (Path(xdg_data) / "waydroid-aio").expanduser().resolve()
+
+
+def aio_home_runtime_dir(aio_home: Path | None = None) -> Path:
+    """Resolve a per-aio_home private runtime directory for bridge.sock and sync.sock."""
+    base = (aio_home or aio_home_dir()).expanduser().resolve()
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir:
+        digest = hashlib.sha256(str(base).encode("utf-8")).hexdigest()[:16]
+        sock_dir = Path(runtime_dir) / "waydroid-aio" / digest
+    else:
+        sock_dir = base / "run"
+    try:
+        sock_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(sock_dir, 0o700)
+    except OSError:
+        pass
+    return sock_dir
 
 
 def aio_cache_dir(aio_home: Path | None = None) -> Path:

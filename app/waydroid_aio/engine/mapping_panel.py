@@ -181,6 +181,26 @@ class MappingEditorBar:
         self.widget.pack_end(actions)
         self.title = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         self.widget.pack_start(self.title)
+
+        self._conflict_list = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=6,
+            margin_top=8,
+            margin_bottom=8,
+            margin_start=10,
+            margin_end=10,
+        )
+        self._conflict_popover = Gtk.Popover()
+        self._conflict_popover.set_child(self._conflict_list)
+        self.conflict_btn = Gtk.MenuButton(
+            icon_name="dialog-warning-symbolic",
+            tooltip_text=_("View Duplicate Key Bindings"),
+            popover=self._conflict_popover,
+            visible=False,
+        )
+        self.conflict_btn.add_css_class("warning")
+        actions.append(self.conflict_btn)
+
         self.tools = []
         self.undo_btn = Gtk.Button(icon_name="edit-undo-symbolic", tooltip_text=_("Undo (Ctrl+Z)"))
         self.undo_btn.add_css_class("flat")
@@ -214,19 +234,71 @@ class MappingEditorBar:
         actions.append(cancel)
         self.save = Gtk.Button(label=_("Save"))
         self.save.add_css_class("suggested-action")
-        self.save.connect("clicked", lambda *_: window.finish_profile(True))
+        self.save.connect("clicked", lambda *_: self._request_save())
         actions.append(self.save)
+
+    def _request_save(self):
+        dupes = self.window.key_mapping_manager.find_duplicates()
+        if not dupes:
+            self.window.finish_profile(True)
+            return
+        keys_str = ", ".join(str(k) for k in dupes)
+        dialog = Adw.AlertDialog(
+            heading=_("Save Profile with Duplicate Keys?"),
+            body=_(
+                "The following key(s) are assigned to multiple controls: {keys}. "
+                "Both controls will trigger simultaneously."
+            ).format(keys=keys_str),
+        )
+        dialog.add_response("cancel", _("Review Bindings"))
+        dialog.add_response("save", _("Save Anyway"))
+        dialog.set_response_appearance("save", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog.connect(
+            "response",
+            lambda _d, r: self.window.finish_profile(True) if r == "save" else None,
+        )
+        dialog.present(self.window)
+
+    def _rebuild_conflict_popover(self, dupes) -> None:
+        while child := self._conflict_list.get_first_child():
+            self._conflict_list.remove(child)
+        header = Gtk.Label(label=_("Duplicate Key Bindings"), xalign=0)
+        header.add_css_class("heading")
+        self._conflict_list.append(header)
+        for combo, subs in dupes.items():
+            names = ", ".join(
+                getattr(s.target, "WIDGET_NAME", type(s.target).__name__) for s in subs
+            )
+            lbl = Gtk.Label(
+                label=f"{combo}: {names} ({len(subs)})",
+                xalign=0,
+                wrap=True,
+                max_width_chars=42,
+            )
+            lbl.add_css_class("caption")
+            self._conflict_list.append(lbl)
 
     def sync(self):
         edit = self.window.profiles.edit
         if edit:
             dupes = self.window.key_mapping_manager.find_duplicates()
+            dup_widgets = {sub.target for subs in dupes.values() for sub in subs}
+            for widget in self.window.workspace_manager.iter_widgets():
+                if widget in dup_widgets:
+                    widget.add_css_class("warning")
+                else:
+                    widget.remove_css_class("warning")
             if dupes:
                 self.title.set_text(
                     _("Editing · %s (%d duplicate key(s))") % (edit.name, len(dupes))
                 )
+                self._rebuild_conflict_popover(dupes)
+                self.conflict_btn.set_visible(True)
             else:
                 self.title.set_text(_("Editing profile · %s") % edit.name)
+                self.conflict_btn.set_visible(False)
             self.save.set_sensitive(self.window.profiles.dirty())
             self.undo_btn.set_sensitive(self.window.profiles.can_undo())
             self.redo_btn.set_sensitive(self.window.profiles.can_redo())
@@ -244,7 +316,8 @@ class MappingEditorBar:
         edit = workspace.edit
 
         def update(name):
-            if workspace.edit is edit:
+            if workspace.edit is edit and name != edit.name:
+                workspace.push_undo_snapshot()
                 edit.name = name
                 self.sync()
 

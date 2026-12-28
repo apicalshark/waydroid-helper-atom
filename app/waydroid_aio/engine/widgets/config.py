@@ -408,6 +408,9 @@ class TextAreaConfig(ConfigItem):
 
     max_length: int = 0
     event_bus: EventBus | None = None
+    validator: Callable[[str], list[tuple[int, str]]] | None = None
+    syntax_help: str = ""
+    canvas_pick_hint: str = ""
 
     def bind_event_bus(self, event_bus: EventBus) -> None:
         if self.event_bus is None:
@@ -423,42 +426,91 @@ class TextAreaConfig(ConfigItem):
         data = event.data
         buffer.insert_at_cursor(f" {data['x']},{data['y']}")
 
+    def get_validation_errors(self, value: Any) -> list[tuple[int, str]]:
+        text = str(value) if value is not None else ""
+        if self.max_length > 0 and len(text) > self.max_length:
+            return [(1, f"Text exceeds maximum length ({self.max_length} characters).")]
+        if callable(self.validator):
+            return list(self.validator(text))
+        return []
+
     def create_ui_widget(self, on_change_callback: Callable[[str, Any], None]) -> Gtk.Widget:
         """创建多行文本输入UI控件"""
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
 
         # 标签
         label = Gtk.Label(label=self.label, xalign=0)
+        label.add_css_class("heading")
         label.set_tooltip_text(self.description)
         box.append(label)
+
+        if self.canvas_pick_hint:
+            hint_lbl = Gtk.Label(label=self.canvas_pick_hint, xalign=0, wrap=True)
+            hint_lbl.add_css_class("dimmed")
+            hint_lbl.add_css_class("caption")
+            box.append(hint_lbl)
 
         # 创建文本视图
         text_view = Gtk.TextView()
         text_view.set_accepts_tab(True)  # 允许输入 tab
+        text_view.set_monospace(True)
+        text_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
 
         # 设置初始文本
         buffer = text_view.get_buffer()
         if self.value:
             buffer.set_text(str(self.value))
 
+        # Inline line-numbered validation label
+        error_label = Gtk.Label(xalign=0, wrap=True, visible=False)
+        error_label.add_css_class("error")
+        error_label.add_css_class("caption")
+
+        def _update_validation_ui(text: str) -> None:
+            errs = self.get_validation_errors(text)
+            if errs:
+                preview = "\n".join(f"Line {ln}: {msg}" for ln, msg in errs[:5])
+                if len(errs) > 5:
+                    preview += f"\n… and {len(errs) - 5} more issue(s)"
+                error_label.set_label(preview)
+                error_label.set_visible(True)
+            else:
+                error_label.set_label("")
+                error_label.set_visible(False)
+
         # 连接信号并存储信号ID
-        def on_text_changed(buffer):
-            start, end = buffer.get_bounds()
-            text = buffer.get_text(start, end, True)
+        def on_text_changed(buf):
+            start, end = buf.get_bounds()
+            text = buf.get_text(start, end, True)
+            _update_validation_ui(text)
             on_change_callback(self.key, text)
 
         signal_id = buffer.connect("changed", on_text_changed)
         text_view._config_signal_id = signal_id
+        _update_validation_ui(str(self.value or ""))
 
         # 创建滚动窗口
         scrolled = Gtk.ScrolledWindow()
         scrolled.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        scrolled.set_min_content_height(150)  # 设置最小高度
+        scrolled.set_min_content_height(180)
+        scrolled.set_min_content_width(380)
         scrolled.set_vexpand(True)  # 允许垂直扩展
         scrolled.set_child(text_view)
+        box._textarea_view = text_view  # type: ignore[attr-defined]
 
         # 添加到容器
         box.append(scrolled)
+        box.append(error_label)
+
+        if self.syntax_help:
+            expander = Gtk.Expander(label="Syntax Guide", expanded=False)
+            help_lbl = Gtk.Label(label=self.syntax_help, xalign=0, wrap=True, selectable=True)
+            help_lbl.add_css_class("dimmed")
+            help_lbl.add_css_class("caption")
+            help_lbl.set_margin_top(4)
+            expander.set_child(help_lbl)
+            box.append(expander)
+
         box.set_visible(self.visible)
         box.set_sensitive(self.sensitive)
 
@@ -472,37 +524,41 @@ class TextAreaConfig(ConfigItem):
 
     def get_value_from_ui(self, widget: Gtk.Widget) -> str:
         """从文本视图获取值"""
+        text_view = getattr(widget, "_textarea_view", None)
+        if isinstance(text_view, Gtk.TextView):
+            buffer = text_view.get_buffer()
+            start, end = buffer.get_bounds()
+            return buffer.get_text(start, end, True)
         if isinstance(widget, Gtk.Box):
             scrolled = widget.get_last_child()
             if isinstance(scrolled, Gtk.ScrolledWindow):
-                text_view = scrolled.get_child()
-                if isinstance(text_view, Gtk.TextView):
-                    buffer = text_view.get_buffer()
+                tv = scrolled.get_child()
+                if isinstance(tv, Gtk.TextView):
+                    buffer = tv.get_buffer()
                     start, end = buffer.get_bounds()
                     return buffer.get_text(start, end, True)
         return self.value or ""
 
     def set_value_to_ui(self, widget: Gtk.Widget, value: Any) -> None:
         """设置值到文本视图（不触发信号）"""
-        if isinstance(widget, Gtk.Box):
+        text_view = getattr(widget, "_textarea_view", None)
+        if not isinstance(text_view, Gtk.TextView) and isinstance(widget, Gtk.Box):
             scrolled = widget.get_last_child()
             if isinstance(scrolled, Gtk.ScrolledWindow):
                 text_view = scrolled.get_child()
-                if isinstance(text_view, Gtk.TextView):
-                    buffer = text_view.get_buffer()
-                    # 使用信号ID来阻塞和解除阻塞信号
-                    signal_id = getattr(text_view, "_config_signal_id", None)
-                    if signal_id is not None:
-                        buffer.handler_block(signal_id)
-                    buffer.set_text(str(value) if value is not None else "")
-                    if signal_id is not None:
-                        buffer.handler_unblock(signal_id)
+        if isinstance(text_view, Gtk.TextView):
+            buffer = text_view.get_buffer()
+            signal_id = getattr(text_view, "_config_signal_id", None)
+            if signal_id is not None:
+                buffer.handler_block(signal_id)
+            buffer.set_text(str(value) if value is not None else "")
+            if signal_id is not None:
+                buffer.handler_unblock(signal_id)
 
     def validate(self, value: Any) -> bool:
-        """验证文本长度"""
+        """验证文本长度与语法"""
         try:
-            text = str(value)
-            return len(text) <= self.max_length if self.max_length > 0 else True
+            return len(self.get_validation_errors(value)) == 0
         except Exception:
             logger.exception("Failed to validate textarea config %s", self.key)
             return False
@@ -659,6 +715,37 @@ class ConfigManager(GObject.Object):
     def create_ui(self, parent: Gtk.Widget | None = None) -> Gtk.Widget:
         """Backward-compatible alias for widgets that override config UI."""
         return self.create_ui_panel(parent)
+
+    def snapshot_values(self) -> dict[str, Any]:
+        """Return a shallow copy of current config values for Cancel rollback."""
+        return {key: config.value for key, config in self.configs.items()}
+
+    def restore_values(self, snapshot: dict[str, Any]) -> None:
+        """Rollback config values to a prior snapshot."""
+        self.restoring = True
+        try:
+            for key, value in snapshot.items():
+                if key in self.configs:
+                    self.configs[key].value = value
+                    widget = self._widget_registry.get(key)
+                    if widget is not None:
+                        self._updating_ui = True
+                        try:
+                            self.configs[key].set_value_to_ui(widget, value)
+                        finally:
+                            self._updating_ui = False
+                    self.emit("config-changed", key, value)
+        finally:
+            self.restoring = False
+
+    def has_validation_errors(self) -> bool:
+        """Return True if any live UI widget currently holds an invalid value."""
+        for key, config in self.configs.items():
+            widget = self._widget_registry.get(key)
+            val = config.get_value_from_ui(widget) if widget is not None else config.value
+            if not config.validate(val):
+                return True
+        return False
 
     def collect_values_from_ui(self) -> dict[str, Any]:
         """从UI收集所有配置值"""
@@ -818,6 +905,9 @@ def create_textarea_config(
     visible: bool = True,
     sensitive: bool = True,
     event_bus: EventBus | None = None,
+    validator: Callable[[str], list[tuple[int, str]]] | None = None,
+    syntax_help: str = "",
+    canvas_pick_hint: str = "",
 ) -> TextAreaConfig:
     """创建多行文本输入配置项"""
     return TextAreaConfig(
@@ -827,6 +917,9 @@ def create_textarea_config(
         description=description,
         max_length=max_length,
         event_bus=event_bus,
+        validator=validator,
+        syntax_help=syntax_help,
+        canvas_pick_hint=canvas_pick_hint,
         visible=visible,
         sensitive=sensitive,
     )

@@ -29,6 +29,18 @@
     <key name="emulator-window-width" type="i"><default>0</default></key>
     <key name="emulator-desktop-ime-enabled" type="b"><default>false</default></key>
     <key name="emulator-confirm-close" type="b"><default>true</default></key>
+    <key name="emulator-record-audio-mode" type="s">
+      <choices>
+        <choice value="none"/>
+        <choice value="game"/>
+        <choice value="mic"/>
+        <choice value="both"/>
+      </choices>
+      <default>'game'</default>
+    </key>
+    <key name="emulator-record-fps" type="i"><range min="15" max="60"/><default>30</default></key>
+    <key name="emulator-record-bitrate" type="i"><range min="1000" max="50000"/><default>8000</default></key>
+    <key name="emulator-record-mic-device" type="s"><default>''</default></key>
     <key name="width" type="i">
       <default>640</default>
     </key>

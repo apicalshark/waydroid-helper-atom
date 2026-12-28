@@ -2,7 +2,7 @@ diff --git a/tools/actions/container_manager.py b/tools/actions/container_manage
 index 6e088bb..c276e10 100644
 --- a/tools/actions/container_manager.py
 +++ b/tools/actions/container_manager.py
-@@ -22,9 +22,167 @@ class DbusContainerManager(dbus.service.Object):
+@@ -22,9 +22,225 @@ class DbusContainerManager(dbus.service.Object):
          self.looper = looper
          dbus.service.Object.__init__(self, bus, object_path)
  
@@ -49,6 +49,7 @@ index 6e088bb..c276e10 100644
 +            "user_id",
 +            "group_id",
 +            "host_user",
++            "xdg_data_home",
 +            "xdg_runtime_dir",
 +            "wayland_display",
 +            "pulse_runtime_path",
@@ -115,7 +116,7 @@ index 6e088bb..c276e10 100644
 +                "Invalid lcd_density",
 +            )
 +        wd = clean.get("wayland_display", "")
-+        if wd and not re.fullmatch(r"[A-Za-z0-9._-]+", wd):
++        if wd and ("/" in wd or wd in (".", "..") or not re.fullmatch(r"[A-Za-z0-9._-]+", wd)):
 +            raise dbus.exceptions.DBusException(
 +                "id.waydro.ContainerManager.InvalidArgs",
 +                "Invalid wayland_display",
@@ -148,6 +149,14 @@ index 6e088bb..c276e10 100644
 +                )
 +            try:
 +                st = os.lstat(resolved)
++            except FileNotFoundError:
++                if path_key == "pulse_runtime_path":
++                    clean["pulse_runtime_path"] = ""
++                    continue
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"{path_key} does not exist",
++                )
 +            except OSError as exc:
 +                raise dbus.exceptions.DBusException(
 +                    "id.waydro.ContainerManager.InvalidArgs",
@@ -159,8 +168,57 @@ index 6e088bb..c276e10 100644
 +                    f"{path_key} must be a real directory owned by UID {target_uid}",
 +                )
 +            clean[path_key] = resolved
++        if wd and clean.get("xdg_runtime_dir"):
++            wl_sock = os.path.join(clean["xdg_runtime_dir"], wd)
++            try:
++                wl_st = os.lstat(wl_sock)
++            except FileNotFoundError:
++                wl_st = None
++            except OSError as exc:
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"Unable to inspect Wayland socket: {exc}",
++                ) from exc
++            if wl_st is not None and (stat.S_ISLNK(wl_st.st_mode) or not stat.S_ISSOCK(wl_st.st_mode) or wl_st.st_uid != target_uid):
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"Wayland socket must be a non-symlink socket owned by UID {target_uid}",
++                )
++        if clean.get("pulse_runtime_path"):
++            pa_sock = os.path.join(clean["pulse_runtime_path"], "native")
++            try:
++                pa_st = os.lstat(pa_sock)
++            except FileNotFoundError:
++                pa_st = None
++            except OSError as exc:
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"Unable to inspect PulseAudio socket: {exc}",
++                ) from exc
++            if pa_st is not None and (stat.S_ISLNK(pa_st.st_mode) or not stat.S_ISSOCK(pa_st.st_mode) or pa_st.st_uid != target_uid):
++                raise dbus.exceptions.DBusException(
++                    "id.waydro.ContainerManager.InvalidArgs",
++                    f"PulseAudio socket must be a non-symlink socket owned by UID {target_uid}",
++                )
++        clean["waydroid_user_state"] = tools.config.defaults["work"]
 +        clean["waydroid_data"] = tools.config.defaults["data"]
 +        return clean
++
++    def _restrict_binderfs_mountpoint(self, session):
++        import stat
++        binderfs_dir = tools.config.defaults.get("binderfs", "")
++        if not binderfs_dir:
++            return
++        try:
++            st = os.lstat(binderfs_dir)
++        except OSError:
++            return
++        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
++            try:
++                os.chown(binderfs_dir, int(session["user_id"]), int(session["group_id"]))
++                os.chmod(binderfs_dir, 0o700)
++            except OSError:
++                pass
 +
      @helpers.logging.log_exceptions
      @dbus.service.method("id.waydro.ContainerManager", in_signature='a{ss}', out_signature='', sender_keyword="sender", connection_keyword="conn")
@@ -170,8 +228,9 @@ index 6e088bb..c276e10 100644
          dbus_info = dbus.Interface(conn.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus/Bus", False), "org.freedesktop.DBus")
          uid = dbus_info.GetConnectionUnixUser(sender)
          if str(uid) not in ["0", session["user_id"]]:
-@@ -35,27 +193,31 @@ class DbusContainerManager(dbus.service.Object):
+@@ -35,27 +251,32 @@ class DbusContainerManager(dbus.service.Object):
          do_start(self.args, session)
++        self._restrict_binderfs_mountpoint(session)
  
      @helpers.logging.log_exceptions
 -    @dbus.service.method("id.waydro.ContainerManager", in_signature='b', out_signature='')
@@ -210,7 +269,7 @@ index 6e088bb..c276e10 100644
          if not actions.initializer.is_initialized(self.args):
              raise RuntimeError("Waydroid is not initialized")
          try:
-@@ -119,7 +281,7 @@ def start(args):
+@@ -119,7 +340,7 @@ def start(args):
      _container_manager = DbusContainerManager(mainloop, dbus.SystemBus(), '/ContainerManager', args)
  
      try:
@@ -219,7 +278,7 @@ index 6e088bb..c276e10 100644
      except dbus.exceptions.NameExistsException:
          logging.error("Container service is already running")
          return
-@@ -204,7 +366,7 @@ def do_start(args, session):
+@@ -204,7 +425,7 @@ def do_start(args, session):
      # Create session-specific LXC config file
      helpers.lxc.generate_session_lxc_config(args, session)
      # Backwards compatibility

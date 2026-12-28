@@ -7,11 +7,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import tempfile
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -21,7 +22,13 @@ try:
 except ImportError:  # pragma: no cover - stdlib fallback when httpx is absent
     httpx = None  # type: ignore[assignment]
 
-from ..atomic_fs import atomic_write_json, backup_corrupt_file, file_lock, fsync_dir
+from ..atomic_fs import (
+    async_file_lock,
+    atomic_write_json,
+    backup_corrupt_file,
+    file_lock,
+    fsync_dir,
+)
 from ..http_transport import create_https_async_client, open_https_url, validate_https_url
 from ..instance_store import resolve_aio_home
 from ..log import logger
@@ -353,10 +360,86 @@ class ExtensionRepository:
                     _fsync_record_dirs()
                     raise
 
+    @asynccontextmanager
+    async def async_installed_transaction(
+        self, new: InstalledPackage | None, removed: list[InstalledPackage]
+    ) -> AsyncIterator[Callable[[], Awaitable[None]]]:
+        """Async transaction manager using non-blocking flock and worker-thread disk I/O."""
+        await asyncio.to_thread(self.storage_dir.mkdir, parents=True, exist_ok=True)
+        async with async_file_lock(self.storage_dir / ".installed.lock"):
+            await asyncio.to_thread(self.local_v2_dir.mkdir, parents=True, exist_ok=True)
+            staging_str = await asyncio.to_thread(
+                tempfile.mkdtemp, dir=str(self.storage_dir), prefix=".ext-records-"
+            )
+            staging = Path(staging_str)
+            old_dirs: dict[Path, Path] = {}
+            pending = staging / "new"
+            dest_new: Path | None = None
+            published: Path | None = None
+
+            def _stage() -> Path | None:
+                records = [*removed, new] if new else removed
+                for record in records:
+                    paths = [
+                        self._jailed_record_dir(
+                            self.local_v2_dir, record.extension_id, "extension_id"
+                        )
+                    ]
+                    if record.legacy_dir_name:
+                        paths.append(
+                            self._jailed_record_dir(
+                                self.legacy_local_dir, record.legacy_dir_name, "legacy_dir_name"
+                            )
+                        )
+                    for path in paths:
+                        if path.is_dir() and path not in old_dirs:
+                            old_dirs[path] = staging / str(len(old_dirs))
+                if new:
+                    pending.mkdir()
+                    atomic_write_json(pending / "record.json", new.to_dict())
+                    return self._jailed_record_dir(
+                        self.local_v2_dir, new.extension_id, "extension_id"
+                    )
+                return None
+
+            def _fsync_record_dirs() -> None:
+                fsync_dir(self.local_v2_dir)
+                if self.legacy_local_dir.is_dir():
+                    fsync_dir(self.legacy_local_dir)
+
+            def _commit_sync() -> None:
+                nonlocal published
+                for old, backup in old_dirs.items():
+                    old.rename(backup)
+                if new and dest_new is not None:
+                    pending.rename(dest_new)
+                    published = dest_new
+                _fsync_record_dirs()
+
+            def _rollback_sync() -> None:
+                if published is not None and published.exists():
+                    published.rename(pending)
+                for old, backup in reversed(old_dirs.items()):
+                    if backup.exists():
+                        backup.rename(old)
+                _fsync_record_dirs()
+
+            async def commit() -> None:
+                await asyncio.to_thread(_commit_sync)
+
+            try:
+                dest_new = await asyncio.to_thread(_stage)
+                yield commit
+            except BaseException:
+                await asyncio.to_thread(_rollback_sync)
+                raise
+            finally:
+                await asyncio.to_thread(shutil.rmtree, staging, True)
+
     async def save_installed(self, record: InstalledPackage) -> None:
-        with self.installed_transaction(record, []) as commit:
-            commit()
+        async with self.async_installed_transaction(record, []) as commit:
+            await commit()
 
     async def delete_installed(self, record: InstalledPackage) -> None:
-        with self.installed_transaction(None, [record]) as commit:
-            commit()
+        async with self.async_installed_transaction(None, [record]) as commit:
+            await commit()

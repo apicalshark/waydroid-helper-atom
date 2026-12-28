@@ -601,6 +601,8 @@ install -Dm644 "$env_tmp" "$APPDIR/.env"
 rm -f "$env_tmp"
 
 # Generate and self-verify deterministic SHA-256 manifest for root-staged Host Bridge execution.
+# Restricts coverage to headless Host Bridge binaries, waydroid Python runtime, and core libs
+# while preserving intra-AppDir symlinks (e.g. SONAME links).
 printf '%s\n' "==> Generating deterministic runtime manifest (share/waydroid-aio/runtime-manifest.sha256)..."
 manifest_rel="share/waydroid-aio/runtime-manifest.sha256"
 manifest_path="$APPDIR/$manifest_rel"
@@ -609,27 +611,80 @@ rm -f "$manifest_path"
 manifest_list="$WORK_DIR/runtime-manifest.files"
 : > "$manifest_list"
 appdir_real=$(realpath -- "$APPDIR")
+_emit_manifest_cand() {
+	_cand=$1
+	[ -n "$_cand" ] || return 0
+	if [ -L "$_cand" ]; then
+		[ "$_cand" != "bin/waydroid-aio-bridge" ] || return 0
+		_target_real=$(realpath -- "$_cand" 2>/dev/null || :)
+		case "$_target_real" in
+			"${appdir_real}/"*)
+				if [ -f "$_target_real" ] && [ ! -L "$_target_real" ]; then
+					printf '%s\n' "$_cand"
+				fi
+				;;
+		esac
+	elif [ -f "$_cand" ]; then
+		printf '%s\n' "$_cand"
+	fi
+}
 (
 	cd "$appdir_real"
-	for tree in bin lib lib64 shared; do
+	if [ -d "bin" ] && [ ! -L "bin" ]; then
+		for _bin_item in \
+			bin/waydroid-aio-bridge \
+			bin/waydroid \
+			bin/waydroid.py \
+			bin/python3 \
+			bin/python3.* \
+			bin/nft \
+			bin/dnsmasq \
+			bin/pgrep \
+			bin/init.lxc \
+			bin/lxc-*
+		do
+			[ -e "$_bin_item" ] || [ -L "$_bin_item" ] || continue
+			_emit_manifest_cand "$_bin_item"
+		done
+		if [ -d "bin/tools" ] && [ ! -L "bin/tools" ]; then
+			find bin/tools \( -type f -o -type l \) -print | while IFS= read -r cand; do
+				_emit_manifest_cand "$cand"
+			done
+		fi
+	fi
+	for tree in lib lib64 shared; do
 		if [ -d "$tree" ] && [ ! -L "$tree" ]; then
 			find "$tree" \
-				-path 'bin/fakeroot-tools' -prune -o \
-				\( -type f -o -type l \) -print | while IFS= read -r cand; do
-				[ -n "$cand" ] || continue
-				if [ -L "$cand" ]; then
-					[ "$cand" != "bin/waydroid-aio-bridge" ] || continue
-					target_real=$(realpath -- "$cand" 2>/dev/null || :)
-					case "$target_real" in
-						"${appdir_real}/"*)
-							if [ -f "$target_real" ] && [ ! -L "$target_real" ]; then
-								printf '%s\n' "$cand"
-							fi
-							;;
-					esac
-				elif [ -f "$cand" ]; then
-					printf '%s\n' "$cand"
-				fi
+				\( \
+					-path '*/girepository-1.0' -o \
+					-path '*/gtk-3.0' -o \
+					-path '*/gtk-4.0' -o \
+					-path '*/gdk-pixbuf*' -o \
+					-path '*/dri' -o \
+					-path '*/vulkan' -o \
+					-path '*/share/icons' -o \
+					-path '*/share/themes' -o \
+					-path '*/share/locale' -o \
+					-path '*/site-packages/gi' -o \
+					-path '*/site-packages/cairo' -o \
+					-path '*/site-packages/pywayland' -o \
+					-path '*/gamepad' \
+				\) -prune -o \
+				\( -type f -o -type l \) \
+				! -name 'libgtk*' \
+				! -name 'libadwaita*' \
+				! -name 'libcasilda*' \
+				! -name 'libmanette*' \
+				! -name 'libshumate*' \
+				! -name 'librsvg*' \
+				! -name 'libwebkit*' \
+				! -name 'libvulkan*' \
+				! -name 'libGL*' \
+				! -name 'libEGL*' \
+				! -name 'libLLVM*' \
+				! -name 'libmesa*' \
+				-print | while IFS= read -r cand; do
+				_emit_manifest_cand "$cand"
 			done
 		fi
 	done

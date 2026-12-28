@@ -89,7 +89,10 @@ class VirtualLocation:
         )
         self._store = InstanceLocationStore(inst_root / "helper-config" / "location.json")
         self.favorites_store = LocationFavoritesStore(resolved_home / "location-favorites.json")
-        self.route_player = RoutePlaybackController(self._apply_route_point)
+        self.route_player = RoutePlaybackController(
+            self._apply_route_point,
+            on_session_start=self._verify_route_session,
+        )
         self.serial = None
         self._native = None
         self._lock = asyncio.Lock()
@@ -188,6 +191,19 @@ class VirtualLocation:
             self._enabled = True
             self._persist_state()
 
+    async def _verify_route_session(self) -> None:
+        """Verify GNSS driver and Android Location status once at route playback start."""
+        async with self._lock:
+            if not await self.has_driver():
+                raise RuntimeError(_("The GNSS driver did not start on this device."))
+            serial = self.serial
+            if serial is None:
+                raise RuntimeError(_("Start Android to set a virtual location."))
+            if (
+                await device_command(serial, "shell", "cmd", "location", "is-location-enabled")
+            ).strip() != b"true":
+                raise RuntimeError(_("Turn on Location in Android settings first."))
+
     async def _apply_route_point(self, stored: StoredPlace) -> None:
         place = Place(
             stored.name,
@@ -198,7 +214,7 @@ class VirtualLocation:
             stored.bearing,
         )
         async with self._lock:
-            await self._apply(place)
+            await self._apply(place, verify=False)
             self._enabled = True
 
     async def clear(self):
@@ -226,21 +242,29 @@ class VirtualLocation:
             self._native = True
         return self._native
 
-    async def _write_property(self, value):
+    async def _write_property(self, value, *, verify: bool = True):
         await self.properties.set(_PROPERTY, value)
-        if (
-            await device_command(self.serial, "shell", "getprop", _PROPERTY)
-        ).decode().strip() != value:
-            raise RuntimeError(_("Android did not save the virtual location."))
+        if verify:
+            serial = self.serial
+            if serial is None:
+                raise RuntimeError(_("Start Android to set a virtual location."))
+            if (
+                await device_command(serial, "shell", "getprop", _PROPERTY)
+            ).decode().strip() != value:
+                raise RuntimeError(_("Android did not save the virtual location."))
 
-    async def _apply(self, place):
-        if not await self.has_driver():
-            raise RuntimeError(_("The GNSS driver did not start on this device."))
-        if (
-            await device_command(self.serial, "shell", "cmd", "location", "is-location-enabled")
-        ).strip() != b"true":
-            raise RuntimeError(_("Turn on Location in Android settings first."))
-        await self._write_property(place.gps_property())
+    async def _apply(self, place, *, verify: bool = True):
+        if verify:
+            if not await self.has_driver():
+                raise RuntimeError(_("The GNSS driver did not start on this device."))
+            serial = self.serial
+            if serial is None:
+                raise RuntimeError(_("Start Android to set a virtual location."))
+            if (
+                await device_command(serial, "shell", "cmd", "location", "is-location-enabled")
+            ).strip() != b"true":
+                raise RuntimeError(_("Turn on Location in Android settings first."))
+        await self._write_property(place.gps_property(), verify=verify)
 
 
 EmulatorLocation = VirtualLocation

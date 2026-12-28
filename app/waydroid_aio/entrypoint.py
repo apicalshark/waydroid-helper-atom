@@ -37,6 +37,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Launch in Emulator Window mode (defaults to 'default' instance if --instance is omitted).",
     )
     parser.add_argument(
+        "--package",
+        default=None,
+        help="Android package name to launch inside the Emulator Window once ready.",
+    )
+    parser.add_argument(
         "--version",
         action="version",
         version=f"waydroid-aio {VERSION}",
@@ -261,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
 
     app = Adw.Application(
         application_id=app_id,
-        flags=Gio.ApplicationFlags.HANDLES_OPEN,
+        flags=Gio.ApplicationFlags.HANDLES_OPEN | Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
     )
 
     def on_startup(_app: Adw.Application) -> None:
@@ -287,9 +292,27 @@ def main(argv: list[str] | None = None) -> int:
         if paths and callable(handler):
             handler(paths)
 
+    def on_command_line(
+        application: Adw.Application, command_line: Gio.ApplicationCommandLine
+    ) -> int:
+        raw_argv = command_line.get_arguments()
+        cli_args = parse_args(raw_argv[1:] if len(raw_argv) > 1 else [])
+        win = _ensure_window(application)
+        if cli_args.files:
+            paths = [Path(p) for p in cli_args.files if p]
+            open_handler = getattr(win, "handle_open_files", None)
+            if paths and callable(open_handler):
+                open_handler(paths)
+        if cli_args.package:
+            pkg_handler = getattr(win, "handle_launch_package", None)
+            if callable(pkg_handler):
+                pkg_handler(cli_args.package)
+        return 0
+
     app.connect("startup", on_startup)
     app.connect("activate", on_activate)
     app.connect("open", on_open)
+    app.connect("command-line", on_command_line)
 
     try:
         from gi.events import GLibEventLoopPolicy
@@ -298,7 +321,11 @@ def main(argv: list[str] | None = None) -> int:
     except Exception:
         pass
 
-    run_argv = [sys.argv[0], *(args.files or [])]
+    run_argv = [sys.argv[0]]
+    if args.package:
+        run_argv.extend(["--package", args.package])
+    if args.files:
+        run_argv.extend(args.files)
     return int(app.run(run_argv))
 
 

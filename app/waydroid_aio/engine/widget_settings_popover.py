@@ -121,8 +121,12 @@ class WidgetSettingsPopoverPresenter:
         popover.connect("closed", on_popover_closed)
 
     def _populate_content(self, popover: Gtk.Popover, widget) -> None:
+        from waydroid_aio.engine.widgets.config import TextAreaConfig
+
+        config_manager = widget.get_config_manager()
+        has_textarea = any(isinstance(c, TextAreaConfig) for c in config_manager.configs.values())
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-        main_box.set_size_request(250, -1)
+        main_box.set_size_request(440 if has_textarea else 260, -1)
         popover.set_child(main_box)
 
         title_label = Gtk.Label()
@@ -133,21 +137,64 @@ class WidgetSettingsPopoverPresenter:
         if isinstance(widget, GamepadSkillCasting):
             main_box.append(self._gamepad_skill_settings(widget))
 
-        config_manager = widget.get_config_manager()
         if not config_manager.configs:
             main_box.append(Gtk.Label(label=_("This widget has no settings.")))
             return
 
-        main_box.append(config_manager.create_ui_panel())
-        confirm_button = Gtk.Button(label=_("OK"), halign=Gtk.Align.END)
-        confirm_button.add_css_class("suggested-action")
+        initial_snapshot = config_manager.snapshot_values()
+        confirmed_state = {"confirmed": False}
+        begin_tx = getattr(self.window, "begin_undo_transaction", None)
+        if callable(begin_tx):
+            begin_tx()
 
-        def on_confirm_clicked(btn):
-            config_manager.emit("confirmed")
+        main_box.append(config_manager.create_ui_panel())
+
+        btn_row = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            halign=Gtk.Align.END,
+        )
+        cancel_button = Gtk.Button(label=_("Cancel"))
+        confirm_button = Gtk.Button(label=_("OK"))
+        confirm_button.add_css_class("suggested-action")
+        confirm_button.set_sensitive(not config_manager.has_validation_errors())
+
+        def _on_validated(_mgr, _key, _valid):
+            confirm_button.set_sensitive(not config_manager.has_validation_errors())
+
+        val_handler = config_manager.connect("config-validated", _on_validated)
+
+        def on_cancel_clicked(_btn):
+            config_manager.restore_values(initial_snapshot)
             popover.popdown()
 
+        def on_confirm_clicked(_btn):
+            if config_manager.has_validation_errors():
+                return
+            confirmed_state["confirmed"] = True
+            config_manager.emit("confirmed")
+            commit_tx = getattr(self.window, "commit_undo_transaction", None)
+            if callable(commit_tx):
+                commit_tx()
+            popover.popdown()
+
+        def on_closed_rollback(_p):
+            try:
+                config_manager.disconnect(val_handler)
+            except Exception:
+                pass
+            if not confirmed_state["confirmed"]:
+                config_manager.restore_values(initial_snapshot)
+                cancel_tx = getattr(self.window, "cancel_undo_transaction", None)
+                if callable(cancel_tx):
+                    cancel_tx()
+
+        cancel_button.connect("clicked", on_cancel_clicked)
         confirm_button.connect("clicked", on_confirm_clicked)
-        main_box.append(confirm_button)
+        popover.connect("closed", on_closed_rollback)
+        btn_row.append(cancel_button)
+        btn_row.append(confirm_button)
+        main_box.append(btn_row)
 
     def _gamepad_skill_settings(self, widget):
         from waydroid_aio.engine.emulator_preferences import add_switch_row

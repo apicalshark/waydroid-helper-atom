@@ -25,9 +25,14 @@ def test_default_socket_path_uses_private_xdg_runtime_dir(
     rt_dir = tmp_path / "xdg-rt"
     rt_dir.mkdir(mode=0o700)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(rt_dir))
-    sock = BridgeClient.default_socket_path(aio_home=tmp_path / "aio")
-    assert sock == rt_dir / "waydroid-aio" / "bridge.sock"
-    assert stat.S_IMODE(sock.parent.stat().st_mode) == 0o700
+    aio_a = tmp_path / "aio-a"
+    aio_b = tmp_path / "aio-b"
+    sock_a = BridgeClient.default_socket_path(aio_home=aio_a)
+    sock_b = BridgeClient.default_socket_path(aio_home=aio_b)
+    assert sock_a.name == "bridge.sock"
+    assert sock_a.parent.parent == rt_dir / "waydroid-aio"
+    assert sock_a != sock_b
+    assert stat.S_IMODE(sock_a.parent.stat().st_mode) == 0o700
 
 
 def test_default_socket_path_falls_back_to_aio_home_when_no_xdg_runtime(
@@ -811,3 +816,70 @@ def test_validate_appdir_polkit_fallback_and_soname_symlink_staging(tmp_path: Pa
     res_sb = _run_stage(sym_appdir, sym_bridge_manifest, real_bridge)
     assert res_sb.returncode != 0
     assert "symlinked bin/waydroid-aio-bridge" in res_sb.stderr
+
+
+def test_portable_host_and_adb_environment_preserves_portable_xdg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from waydroid_aio.core.host import adb_environment, host_environment
+
+    aio_home = tmp_path / "portable-home"
+    aio_home.mkdir()
+    monkeypatch.setenv("APPDIR", str(tmp_path / "fake-appdir"))
+    monkeypatch.setenv("WAYDROID_AIO_PORTABLE", "1")
+    monkeypatch.setenv("WAYDROID_AIO_HOME", str(aio_home))
+    monkeypatch.setenv("HOST_HOME", "/home/hostuser")
+    monkeypatch.setenv("HOST_XDG_CONFIG_HOME", "/home/hostuser/.config")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(aio_home / "xdg" / "config"))
+    monkeypatch.setenv("GSETTINGS_BACKEND", "keyfile")
+    monkeypatch.delenv("ANDROID_USER_HOME", raising=False)
+
+    env = host_environment(system_path=True)
+    assert env["XDG_CONFIG_HOME"] == str(aio_home / "xdg" / "config")
+    assert env["GSETTINGS_BACKEND"] == "keyfile"
+    assert env["HOME"] == "/home/hostuser"
+
+    adb_env = adb_environment()
+    assert adb_env["ANDROID_USER_HOME"] == str(aio_home / "xdg" / "android")
+
+
+def test_bridge_validate_instance_path_rejects_symlinked_subdir(tmp_path: Path) -> None:
+    import subprocess
+
+    bridge = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+    aio_home = tmp_path / "aio"
+    inst = aio_home / "instances" / "default"
+    inst.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (inst / "data").symlink_to(outside)
+
+    script = f"source {str(bridge)!r}\nvalidate_instance_path {str(aio_home)!r} default\n"
+    res = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode != 0
+    assert "symlink" in res.stderr.lower()
+
+
+def test_bridge_client_ping_session_rejects_mismatched_aio_home(tmp_path: Path) -> None:
+    aio_a = tmp_path / "aio-a"
+    aio_b = tmp_path / "aio-b"
+    aio_a.mkdir()
+    aio_b.mkdir()
+    sock = tmp_path / "bridge.sock"
+    sock.touch()
+    client = BridgeClient(appdir=Path("/opt/waydroid"), aio_home=aio_a, socket_path=sock)
+
+    client._rpc = AsyncMock(  # type: ignore[method-assign]
+        return_value={"rc": 0, "aio_home": str(aio_b.resolve())}
+    )
+    assert asyncio.run(client.ping_session()) is False
+
+    client._rpc = AsyncMock(  # type: ignore[method-assign]
+        return_value={"rc": 0, "aio_home": str(aio_a.resolve())}
+    )
+    assert asyncio.run(client.ping_session()) is True

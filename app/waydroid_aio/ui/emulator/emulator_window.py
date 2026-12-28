@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 from collections.abc import Callable
@@ -18,11 +19,12 @@ gi.require_version("Gdk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 
 from waydroid_aio.build_features import GAMEPAD
+from waydroid_aio.core.atomic_fs import atomic_write_json
 from waydroid_aio.core.boot_state import BootPhase, BootState, BootStateMachine, RecoveryAction
 from waydroid_aio.core.bridge_client import BridgeClient
 from waydroid_aio.core.eco_mode import EcoModeController, apply_fps_limit
 from waydroid_aio.core.extensions.repository import ExtensionRepository
-from waydroid_aio.core.host import bundled_tool_path
+from waydroid_aio.core.host import bundled_tool_path, host_command, host_environment
 from waydroid_aio.core.instance_service import SessionState
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
 from waydroid_aio.core.log import logger
@@ -66,7 +68,7 @@ from .device_settings_dialog import DeviceSettingsDialog
 from .drop_zone_overlay import DropZoneOverlay
 from .emulator_toolbar import EmulatorToolbar
 from .location_dialog import VirtualLocationWindow
-from .macro_dialog import MacroLibraryDialog, MacroSaveDialog
+from .macro_dialog import MacroLibraryDialog, MacroSaveDialog, format_key_event_hotkey
 from .media_manager_dialog import MediaManagerDialog
 from .perf_hud_overlay import HudMode, PerfHudOverlay
 from .sync_popover import SyncBridge
@@ -173,6 +175,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         profiles_dir = inst_dir / "helper-config" / "profiles"
         self.profiles = ProfileWorkspace(self, profiles_dir)
         self.macro_store = MacroStore(inst_dir / "helper-config" / "macros.json")
+        self._macro_hotkey_map: dict[str, MacroEntry] = {}
+        self._refresh_macro_hotkeys()
         self.boot_state = BootStateMachine()
         self.foreground_package = "home"
         self.profile_dialog: MappingProfilesDialog | None = None
@@ -189,12 +193,17 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self.host_ime = HostIme(self)
         self.ime_setup = DesktopImeSetup(self, self.host_ime)
 
+        self._instance_dir = inst_dir
+        self._geometry_path = inst_dir / "helper-config" / "window-geometry.json"
+        self._boss_hidden: bool = False
+        self._boss_saved_width: int | None = None
         self.sync_bridge = SyncBridge(
             self,
             instance_id=self.instance_id,
             instance_name=self.instance_name,
             slot=self.slot,
             on_state_changed=self._on_sync_state_changed,
+            on_status_changed=self._on_sync_status_changed,
         )
         self.toolbar = EmulatorToolbar(self)
 
@@ -267,6 +276,11 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 self.instance_config.ram_limit_mb if self.instance_config is not None else None,
             ),
             get_serial=lambda: getattr(self.scrcpy_lifecycle.adb_helper, "serial", None),
+            get_eco_settings=lambda: (
+                self.instance_config.fps_limit if self.instance_config is not None else None,
+                self.instance_config.eco_fps_limit if self.instance_config is not None else 15,
+                self.instance_config.eco_cpu_quota if self.instance_config is not None else 25,
+            ),
         )
         self._clipboard_sync_enabled = bool(
             self.instance_config.clipboard_sync if self.instance_config is not None else True
@@ -282,6 +296,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         from waydroid_aio.core.transfer_coordinator import TransferCoordinator
 
         self._pending_open_packages: list[Path] = []
+        self._pending_launch_packages: list[str] = []
+        self._record_timer_id: int = 0
         self._transfer_banner_task_id: str | None = None
         self._transfer_banner_mode: str = "none"
         self.transfer_coordinator = TransferCoordinator(
@@ -362,12 +378,21 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         register_window_accelerators(self.get_application(), EMULATOR_SHORTCUTS)
 
         self.set_resizable(True)
+        saved_geom = self._load_window_geometry()
+        saved_width = saved_geom.get("width") if saved_geom else None
         remembered = self.preferences.get_int("emulator-window-width")
-        self._set_width(
-            remembered
-            if self.preferences.get_boolean("emulator-remember-size") and remembered > 0
-            else self.viewport.DEFAULT_WINDOW_SIZE[0]
+        initial_width = (
+            saved_width
+            if isinstance(saved_width, int) and saved_width >= 360
+            else (
+                remembered
+                if self.preferences.get_boolean("emulator-remember-size") and remembered > 0
+                else self.viewport.DEFAULT_WINDOW_SIZE[0]
+            )
         )
+        self._set_width(initial_width)
+        if saved_geom and saved_geom.get("maximized"):
+            self.maximize()
         self._update_resize_handles()
         self.preferences.connect("changed::emulator-lock-size", self._update_resize_handles)
         self.connect("notify::maximized", self._maximized_changed)
@@ -437,6 +462,38 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
     def _on_sync_state_changed(self, active: bool, count: int) -> None:
         if hasattr(self, "toolbar"):
             self.toolbar.set_sync_indicator(active, count)
+
+    def _on_sync_status_changed(self, status) -> None:
+        if hasattr(self, "toolbar"):
+            self.toolbar.set_sync_status(status)
+
+    def _load_window_geometry(self) -> dict[str, object]:
+        try:
+            if not self._geometry_path.is_file():
+                return {}
+            data = json.loads(self._geometry_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, json.JSONDecodeError):
+            return {}
+
+    def _save_window_geometry(self) -> None:
+        try:
+            raw_w = self.mini_width or getattr(self, "windowed_width", 0) or 0
+            width = int(raw_w)
+            if width < 360:
+                return
+            map_w, map_h = self.viewport.mapping_size
+            height = round(width * map_h / map_w) if map_w > 0 else 0
+            atomic_write_json(
+                self._geometry_path,
+                {
+                    "width": width,
+                    "height": height,
+                    "maximized": bool(self.is_maximized()),
+                },
+            )
+        except OSError as exc:
+            logger.debug("Could not persist window geometry to %s: %s", self._geometry_path, exc)
 
     def _sync_hint_opacity(self, settings, key: str) -> None:
         controller = self.widget_transparency_controller
@@ -632,10 +689,19 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             await asyncio.wait_for(self.server.connected_event.wait(), 20)
             self.boot_state.transition(BootPhase.READY)
             asyncio.create_task(self._reapply_saved_instance_limits(service.adb_helper.serial))
+            self._start_auto_macros()
+            self._sync_host_clipboard_to_android()
             if self._pending_open_packages:
                 queued = list(self._pending_open_packages)
                 self._pending_open_packages.clear()
                 asyncio.create_task(self.drop_zone.install_packages(queued))
+            if self._pending_launch_packages:
+                queued_pkgs = list(self._pending_launch_packages)
+                self._pending_launch_packages.clear()
+                for pkg in queued_pkgs:
+                    asyncio.create_task(
+                        self._launch_android_package(pkg, service.adb_helper.serial)
+                    )
             self.fixed.set_visible(self.server.connected_event.is_set())
             self.viewport.set_mapping_input(self.server.connected_event.is_set())
             self._set_active_display_mode(mode)
@@ -687,12 +753,63 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 self.android_tasks = None
                 self.toolbar.tabs.update_tasks([], 0)
 
+    def _sync_perf_hud_pause(self) -> None:
+        hud = getattr(self, "perf_hud", None)
+        if hud is None:
+            return
+        minimized = False
+        surface = self.get_surface()
+        if surface is not None and hasattr(surface, "get_state"):
+            state = surface.get_state()
+            minimized = bool(
+                state
+                & (
+                    getattr(Gdk.ToplevelState, "MINIMIZED", 0)
+                    | getattr(Gdk.ToplevelState, "SUSPENDED", 0)
+                )
+            )
+        should_pause = self._boss_hidden or minimized or not self.is_active()
+        hud.set_paused(should_pause)
+
+    def _sync_host_clipboard_to_android(self) -> None:
+        if self.server is None or not self.server.connected_event.is_set():
+            return
+        try:
+            display = self.get_display() or Gdk.Display.get_default()
+            if display is None:
+                return
+            clipboard = display.get_clipboard()
+
+            def _on_read(cb, result) -> None:
+                try:
+                    text = cb.read_text_finish(result)
+                except GLib.Error:
+                    return
+                if not text or text == self._last_synced_clipboard:
+                    return
+                if self.server is None or not self.server.connected_event.is_set():
+                    return
+                from waydroid_aio.engine.core.control_msg import SetClipboardMsg
+
+                self._last_synced_clipboard = text
+                try:
+                    self.server.send(SetClipboardMsg(text=text, paste=False).pack())
+                except Exception as exc:
+                    logger.debug("Could not sync clipboard to Android: %s", exc)
+
+            clipboard.read_text_async(None, _on_read)
+        except Exception as exc:
+            logger.debug("Clipboard read unavailable: %s", exc)
+
     def _on_input_focus_changed(self, *_) -> None:
+        self._sync_perf_hud_pause()
         if not self.is_active() or (
             hasattr(self, "get_visible_dialog") and self.get_visible_dialog()
         ):
             self.key_mapping_handler.forget_presses()
             self._release_mapping_input()
+        elif self.is_active():
+            self._sync_host_clipboard_to_android()
 
     def _ime_changed(self, visible: bool) -> None:
         if visible == self.key_mapping_handler.ime_visible:
@@ -903,6 +1020,22 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         if keyval == Gdk.KEY_0 and mods & Gdk.ModifierType.CONTROL_MASK:
             self.toolbar.volume.popup()
             return True
+        if keyval in (Gdk.KEY_s, Gdk.KEY_S) and mods == (
+            Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.SHIFT_MASK
+        ):
+            paused = self.sync_bridge.toggle_pause()
+            if paused is None:
+                self.toolbar.open_sync_popover()
+            elif paused:
+                self.show_notification(_("Sync Group paused (Ctrl+Shift+S to resume)"))
+            else:
+                self.show_notification(_("Sync Group resumed"))
+            return True
+        if keyval in (Gdk.KEY_h, Gdk.KEY_H) and mods == (
+            Gdk.ModifierType.CONTROL_MASK | Gdk.ModifierType.ALT_MASK
+        ):
+            self.trigger_boss_key()
+            return True
         if keyval in (Gdk.KEY_g, Gdk.KEY_G) and mods == Gdk.ModifierType.ALT_MASK:
             self.toggle_mini()
             return True
@@ -914,6 +1047,12 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 return False
             self.toggle_fullscreen()
             return True
+        if not self.key_mapping_handler.ime_visible and self._macro_hotkey_map:
+            hk = format_key_event_hotkey(keyval, state)
+            entry = self._macro_hotkey_map.get(hk) if hk else None
+            if entry is not None:
+                self._play_macro_entry(entry)
+                return True
         return False
 
     def _reveal_fullscreen_control(self, _motion, _x, y) -> None:
@@ -1261,14 +1400,111 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
     def _on_capture_state_changed(self, *_args) -> None:
         if not hasattr(self, "toolbar"):
             return
-        active = self.tools.is_recording or self.recorder.is_recording or self.recorder.is_playing
-        if self.tools.is_recording:
-            self.toolbar.record_pill.set_label(_("Stop Screen Recording"))
-        elif self.recorder.is_recording:
-            self.toolbar.record_pill.set_label(_("Stop Macro Recording"))
-        elif self.recorder.is_playing:
-            self.toolbar.record_pill.set_label(_("Stop Macro"))
+        recording_video = self.tools.is_recording
+        active = recording_video or self.recorder.is_recording or self.recorder.is_playing
+        if recording_video:
+            self._update_recording_pill_label()
+            can_pause = self.tools._host_recorder is not None
+            self.toolbar.record_pause_btn.set_visible(can_pause)
+            if can_pause:
+                paused = self.tools.is_recording_paused
+                self.toolbar.record_pause_btn.set_icon_name(
+                    "media-playback-start-symbolic" if paused else "media-playback-pause-symbolic"
+                )
+                self.toolbar.record_pause_btn.set_tooltip_text(
+                    _("Resume Recording") if paused else _("Pause Recording")
+                )
+            if not self._record_timer_id:
+                self._record_timer_id = GLib.timeout_add(500, self._tick_recording_timer)
+        else:
+            if self._record_timer_id:
+                GLib.source_remove(self._record_timer_id)
+                self._record_timer_id = 0
+            self.toolbar.record_pause_btn.set_visible(False)
+            if self.recorder.is_recording:
+                self.toolbar.record_pill.set_label(_("Stop Macro Recording"))
+            elif self.recorder.is_playing:
+                self.toolbar.record_pill.set_label(_("Stop Macro"))
         self.toolbar.record_pill.set_visible(active)
+        self.toolbar.record_box.set_visible(active)
+
+    def _update_recording_pill_label(self) -> None:
+        secs = int(self.tools.recording_elapsed_seconds)
+        mins, rem = divmod(secs, 60)
+        suffix = _(" (Paused)") if self.tools.is_recording_paused else ""
+        self.toolbar.record_pill.set_label(
+            _("Stop {m:02d}:{s:02d}{suf}").format(m=mins, s=rem, suf=suffix)
+        )
+
+    def _tick_recording_timer(self) -> bool:
+        if not self.tools.is_recording:
+            self._record_timer_id = 0
+            return GLib.SOURCE_REMOVE
+        self._update_recording_pill_label()
+        return GLib.SOURCE_CONTINUE
+
+    def toggle_pause_recording(self) -> None:
+        paused = self.tools.toggle_pause_recording()
+        self.show_notification(_("Recording paused") if paused else _("Recording resumed"))
+
+    def open_recording_settings(self) -> None:
+        from waydroid_aio.core.screen_recorder import AUDIO_MODES, RecordingConfig
+
+        cfg = self.tools.read_recording_config()
+        dialog = Adw.Dialog(
+            title=_("Screen Recording Settings"),
+            content_width=440,
+            content_height=340,
+        )
+        toolbar_view = Adw.ToolbarView()
+        toolbar_view.add_top_bar(Adw.HeaderBar())
+        page = Adw.PreferencesPage()
+        group = Adw.PreferencesGroup(
+            title=_("Host Recording (ffmpeg + PipeWire)"),
+            description=_("Captures unlimited-duration MP4 video with optional host audio mixing."),
+        )
+
+        audio_labels = [
+            _("None (Video Only)"),
+            _("Game Audio"),
+            _("Microphone"),
+            _("Game + Microphone"),
+        ]
+        audio_row = Adw.ComboRow(
+            title=_("Audio Source"),
+            model=Gtk.StringList.new(audio_labels),
+            selected=AUDIO_MODES.index(cfg.audio_mode) if cfg.audio_mode in AUDIO_MODES else 1,
+        )
+        group.add(audio_row)
+
+        fps_row = Adw.SpinRow.new_with_range(15, 60, 5)
+        fps_row.set_title(_("Frame Rate (FPS)"))
+        fps_row.set_value(cfg.fps)
+        group.add(fps_row)
+
+        bitrate_row = Adw.SpinRow.new_with_range(1000, 50000, 1000)
+        bitrate_row.set_title(_("Video Bitrate (kbps)"))
+        bitrate_row.set_value(cfg.bitrate_kbps)
+        group.add(bitrate_row)
+
+        page.add(group)
+        toolbar_view.set_content(page)
+        dialog.set_child(toolbar_view)
+
+        def _on_closed(_d) -> None:
+            idx = audio_row.get_selected()
+            mode = AUDIO_MODES[idx] if 0 <= idx < len(AUDIO_MODES) else "game"
+            self.tools.save_recording_config(
+                RecordingConfig(
+                    audio_mode=mode,
+                    fps=int(fps_row.get_value()),
+                    bitrate_kbps=int(bitrate_row.get_value()),
+                    mic_device=cfg.mic_device,
+                )
+            )
+
+        dialog.connect("closed", _on_closed)
+        dialog.present(self)
 
     def stop_active_capture(self) -> None:
         if self.tools.is_recording:
@@ -1362,6 +1598,34 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             _("Queued {names} — will install once Android Instance is ready.").format(names=names)
         )
 
+    def handle_launch_package(self, package: str) -> None:
+        """Launch an Android package immediately when READY or queue until BootPhase.READY."""
+        from waydroid_aio.core.app_manager_service import validate_package_name
+
+        try:
+            pkg = validate_package_name(package)
+        except ValueError as exc:
+            self.show_notification(str(exc))
+            return
+        serial = getattr(self.scrcpy_lifecycle.adb_helper, "serial", None)
+        if self.boot_state.state.phase == BootPhase.READY and serial:
+            asyncio.create_task(self._launch_android_package(pkg, serial))
+            return
+        if pkg not in self._pending_launch_packages:
+            self._pending_launch_packages.append(pkg)
+        self.show_notification(
+            _("Queued {pkg} — will launch once Android Instance is ready.").format(pkg=pkg)
+        )
+
+    async def _launch_android_package(self, package: str, serial: str) -> None:
+        from waydroid_aio.core.app_manager_service import AppManagerService
+
+        try:
+            await AppManagerService(serial).launch_app(package)
+        except Exception as exc:
+            logger.warning("Failed to launch package %s: %s", package, exc)
+            self.show_notification(_("Could not launch {pkg}: {err}").format(pkg=package, err=exc))
+
     def open_gsf_dialog(self) -> None:
         dialog = GsfDialog(
             self,
@@ -1418,37 +1682,60 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         dialog = DiagnosticsDialog(self, aio_home=self.store.aio_home, serial=serial)
         dialog.present(self)
 
-    def open_macro_library(self) -> None:
-        def _play(entry: MacroEntry) -> None:
-            if entry.recording:
-                try:
-                    decoded = self.recorder.decode_document(entry.recording)
-                except ValueError as exc:
-                    self.show_notification(
-                        _("Could not play macro '{name}': {err}").format(name=entry.name, err=exc)
-                    )
-                    return
-                self.run_device_action(
-                    lambda: self.recorder.play(
-                        decoded,
-                        repeat_count=entry.repeat_count,
-                        infinite=entry.infinite_loop,
-                        interval_ms=entry.interval_ms,
-                        speed=entry.speed,
-                    )
-                )
-            elif entry.commands:
-                self.show_notification(
-                    _(
-                        "'{name}' is a legacy command-only macro and cannot be replayed with the input recorder."
-                    ).format(name=entry.name)
-                )
-            else:
-                self.show_notification(
-                    _("Macro '{name}' has no recorded events.").format(name=entry.name)
-                )
+    def _refresh_macro_hotkeys(self) -> None:
+        from waydroid_aio.core.macro_store import normalize_hotkey
 
-        dialog = MacroLibraryDialog(self, self.macro_store, on_play=_play)
+        mapping: dict[str, MacroEntry] = {}
+        for entry in self.macro_store.list_macros():
+            hk = normalize_hotkey(entry.hotkey)
+            if hk:
+                mapping[hk] = entry
+        self._macro_hotkey_map = mapping
+
+    def _start_auto_macros(self) -> None:
+        for entry in self.macro_store.list_macros():
+            if entry.auto_start and entry.recording:
+                self._play_macro_entry(entry)
+                break
+
+    def _play_macro_entry(self, entry: MacroEntry) -> None:
+        if entry.recording:
+            try:
+                decoded = self.recorder.decode_document(entry.recording)
+            except ValueError as exc:
+                self.show_notification(
+                    _("Could not play macro '{name}': {err}").format(name=entry.name, err=exc)
+                )
+                return
+            self.run_device_action(
+                lambda: self.recorder.play(
+                    decoded,
+                    repeat_count=entry.repeat_count,
+                    infinite=entry.infinite_loop,
+                    interval_ms=entry.interval_ms,
+                    speed=entry.speed,
+                    max_duration_sec=entry.max_duration_sec,
+                )
+            )
+        elif entry.commands:
+            self.show_notification(
+                _(
+                    "'{name}' is a legacy command-only macro and cannot be replayed with the input recorder."
+                ).format(name=entry.name)
+            )
+        else:
+            self.show_notification(
+                _("Macro '{name}' has no recorded events.").format(name=entry.name)
+            )
+
+    def open_macro_library(self) -> None:
+        dialog = MacroLibraryDialog(
+            self,
+            self.macro_store,
+            on_play=self._play_macro_entry,
+            on_record_toggle=self.recorder.toggle,
+            on_changed=self._refresh_macro_hotkeys,
+        )
         dialog.present(self)
 
     def save_recording_to_library(self) -> None:
@@ -1469,6 +1756,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 recording=snapshot,
             )
             self.macro_store.save_macro(entry)
+            self._refresh_macro_hotkeys()
             self.show_notification(_("Saved '{name}' to Macro Library").format(name=name))
 
         dialog = MacroSaveDialog(self, default_name, on_save=_commit)
@@ -1488,10 +1776,20 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             )
 
     def apply_window_arrangement(self, payload: dict) -> None:
-        w = max(320, int(payload.get("width", 640)))
+        w = max(360, int(payload.get("width", 640)))
         h = max(240, int(payload.get("height", 480)))
-        self.unmaximize()
-        self.set_default_size(w, h)
+        if self.is_fullscreen():
+            self.unfullscreen()
+        if self.is_maximized():
+            self.unmaximize()
+        self._cancel_pending_resize()
+        self.mini_width = None
+        map_w, map_h = self.viewport.mapping_size
+        # Compute largest aspect-preserving viewport that fits within the tiled cell (w x h)
+        chrome_h = 48
+        avail_h = max(200, h - chrome_h)
+        target_w = min(w, max(360, round(avail_h * map_w / map_h))) if map_h > 0 else w
+        self._set_width(target_w)
         session_type = os.environ.get("XDG_SESSION_TYPE", "").lower()
         if session_type == "x11":
             x = int(payload.get("x", 0))
@@ -1508,13 +1806,15 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         import shutil
         import subprocess
 
-        wmctrl = shutil.which("wmctrl")
+        env = host_environment(system_path=True)
+        wmctrl = shutil.which("wmctrl", path=env.get("PATH"))
         if wmctrl and self.get_title():
             try:
                 subprocess.Popen(
-                    [wmctrl, "-r", self.get_title(), "-e", f"0,{x},{y},{w},{h}"],
+                    host_command(wmctrl, "-r", self.get_title(), "-e", f"0,{x},{y},{w},{h}"),
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
+                    env=env,
                 )
             except OSError:
                 pass
@@ -1525,14 +1825,16 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             import shutil
             import subprocess
 
-            wmctrl = shutil.which("wmctrl")
+            env = host_environment(system_path=True)
+            wmctrl = shutil.which("wmctrl", path=env.get("PATH"))
             if wmctrl and self.get_title():
                 flag = "add,above" if enabled else "remove,above"
                 try:
                     subprocess.Popen(
-                        [wmctrl, "-r", self.get_title(), "-b", flag],
+                        host_command(wmctrl, "-r", self.get_title(), "-b", flag),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
+                        env=env,
                     )
                     return
                 except OSError:
@@ -1542,14 +1844,31 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         )
 
     def trigger_boss_key(self) -> None:
-        if not self.sync_bridge.request_boss_key(True):
-            self.apply_boss_key(True)
+        target_hidden = not self._boss_hidden
+        if not self.sync_bridge.request_boss_key(target_hidden):
+            self.apply_boss_key(target_hidden)
 
     def apply_boss_key(self, hidden: bool) -> None:
-        if hidden:
+        target = bool(hidden)
+        if target == self._boss_hidden:
+            if not target:
+                self.present()
+            return
+        self._boss_hidden = target
+        self._sync_perf_hud_pause()
+        if target:
+            self._boss_saved_width = getattr(self, "windowed_width", None)
+            self._save_window_geometry()
             self.minimize()
         else:
+            self.unminimize()
             self.present()
+            if (
+                self._boss_saved_width is not None
+                and not self.is_maximized()
+                and not self.is_fullscreen()
+            ):
+                self._set_width(self._boss_saved_width)
 
     def selected_display_mode(self):
         mode = startup_display_mode(self.preferences)
@@ -1721,6 +2040,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self.perf_hud.stop()
         if self.gamepad:
             self.gamepad.close()
+        self._save_window_geometry()
         if self.preferences.get_boolean("emulator-remember-size"):
             self.preferences.set_int(
                 "emulator-window-width", self.mini_width or self.windowed_width

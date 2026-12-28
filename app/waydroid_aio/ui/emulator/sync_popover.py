@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Callable
 from gettext import gettext as _
 from pathlib import Path
 from typing import Any
 
-from gi.repository import Gtk
+from gi.repository import GLib, Gtk
 
 from waydroid_aio.core.sync_bus import (
     SyncBus,
+    SyncConnectionState,
     SyncEvent,
     SyncPeer,
+    SyncRoleState,
+    SyncStatus,
     denormalize_point,
     normalize_point,
 )
@@ -28,6 +32,9 @@ from waydroid_aio.engine.core.event_bus import Event, EventType
 class SyncBridge:
     """Connects an EmulatorWindow's EventBus to the headless `SyncBus`."""
 
+    FAILOVER_GRACE_S: float = 5.0
+    FOLLOWER_ACTIVITY_WINDOW_S: float = 10.0
+
     def __init__(
         self,
         window,
@@ -37,6 +44,7 @@ class SyncBridge:
         slot: int | None = None,
         socket_path: Path | None = None,
         on_state_changed: Callable[[bool, int], None] | None = None,
+        on_status_changed: Callable[[SyncStatus], None] | None = None,
     ) -> None:
         self.window = window
         resolved_id = instance_id or os.environ.get("WAYDROID_AIO_INSTANCE", "default")
@@ -54,21 +62,32 @@ class SyncBridge:
             instance_name=resolved_name,
         )
         self._on_state_changed = on_state_changed
+        self._on_status_changed = on_status_changed
         self.active: bool = False
         self.paused: bool = False
         self.jitter_ms: int = 0
         self.selected_followers: set[str] = set()
         self.peers: list[SyncPeer] = []
         self._peer_listeners: list[Callable[[list[SyncPeer]], None]] = []
+        self._status_listeners: list[Callable[[SyncStatus], None]] = []
         self._started: bool = False
+        self._connection_state: SyncConnectionState = SyncConnectionState.DISCONNECTED
+        self._failover_grace_deadline: float = 0.0
+        self._failover_grace_source: int = 0
+        self._last_remote_input_ts: float = 0.0
+        self._follower_decay_source: int = 0
 
         self.bus.on_peers_changed(self._handle_peers_changed)
         self.bus.on_event(self._handle_remote_event)
         self.bus.on_error(self._handle_bus_error)
+        self.bus.on_connection_state_changed(self._handle_connection_state_changed)
         self._error_listeners: list[Callable[[str], None]] = []
 
     def on_error(self, callback: Callable[[str], None]) -> None:
         self._error_listeners.append(callback)
+
+    def on_status_changed(self, callback: Callable[[SyncStatus], None]) -> None:
+        self._status_listeners.append(callback)
 
     def _handle_bus_error(self, message: str) -> None:
         for cb in list(self._error_listeners):
@@ -76,6 +95,73 @@ class SyncBridge:
 
     def on_peers_changed(self, callback: Callable[[list[SyncPeer]], None]) -> None:
         self._peer_listeners.append(callback)
+
+    @property
+    def status(self) -> SyncStatus:
+        now = time.monotonic()
+        if self.active and self.paused:
+            role = SyncRoleState.PAUSED
+        elif self.active and self.selected_followers:
+            role = SyncRoleState.MASTER
+        elif (
+            self._last_remote_input_ts > 0.0
+            and (now - self._last_remote_input_ts) < self.FOLLOWER_ACTIVITY_WINDOW_S
+        ):
+            role = SyncRoleState.FOLLOWER
+        else:
+            role = SyncRoleState.IDLE
+        return SyncStatus(
+            connection=self._connection_state,
+            role=role,
+            follower_count=len(self.selected_followers),
+            peer_count=len(self.peers),
+        )
+
+    def _cancel_failover_grace(self) -> None:
+        self._failover_grace_deadline = 0.0
+        if self._failover_grace_source:
+            try:
+                GLib.source_remove(self._failover_grace_source)
+            except Exception:
+                pass
+            self._failover_grace_source = 0
+
+    def _start_failover_grace(self) -> None:
+        if not self.selected_followers and not self.active:
+            return
+        self._cancel_failover_grace()
+        self._failover_grace_deadline = time.monotonic() + self.FAILOVER_GRACE_S
+
+        def _on_grace_expired() -> bool:
+            self._failover_grace_source = 0
+            self._failover_grace_deadline = 0.0
+            valid_ids = {p.instance_id for p in self.peers}
+            self.selected_followers.intersection_update(valid_ids)
+            if not self.selected_followers and self.active:
+                self.active = False
+                self.paused = False
+            self.bus.set_targets(self.selected_followers)
+            self._emit_state()
+            return GLib.SOURCE_REMOVE
+
+        self._failover_grace_source = GLib.timeout_add(
+            int(self.FAILOVER_GRACE_S * 1000),
+            _on_grace_expired,
+        )
+
+    def _in_failover_grace(self) -> bool:
+        return (
+            self._failover_grace_deadline > 0.0 and time.monotonic() < self._failover_grace_deadline
+        )
+
+    def _handle_connection_state_changed(self, state: SyncConnectionState) -> None:
+        self._connection_state = state
+        if state in (SyncConnectionState.RECONNECTING, SyncConnectionState.CONNECTING):
+            if self.selected_followers or self.active:
+                self._start_failover_grace()
+        elif state == SyncConnectionState.CONNECTED:
+            self.bus.set_targets(self.selected_followers)
+        self._emit_state()
 
     async def start(self) -> None:
         if self._started:
@@ -87,6 +173,13 @@ class SyncBridge:
         self._started = True
 
     async def stop(self) -> None:
+        self._cancel_failover_grace()
+        if self._follower_decay_source:
+            try:
+                GLib.source_remove(self._follower_decay_source)
+            except Exception:
+                pass
+            self._follower_decay_source = 0
         self.active = False
         self.paused = False
         if self._started:
@@ -96,6 +189,7 @@ class SyncBridge:
                 pass
             self._started = False
         await self.bus.stop()
+        self._connection_state = SyncConnectionState.DISCONNECTED
         self._emit_state()
 
     def set_sync_enabled(self, enabled: bool) -> None:
@@ -107,6 +201,13 @@ class SyncBridge:
     def set_paused(self, paused: bool) -> None:
         self.paused = bool(paused)
         self._emit_state()
+
+    def toggle_pause(self) -> bool | None:
+        """Toggle pause state when sync is active; returns new paused state or None if inactive."""
+        if not self.active:
+            return None
+        self.set_paused(not self.paused)
+        return self.paused
 
     def set_jitter_ms(self, jitter_ms: int) -> None:
         self.jitter_ms = max(0, min(50, int(jitter_ms)))
@@ -131,28 +232,48 @@ class SyncBridge:
         self._emit_state()
 
     def request_arrange(
-        self, mode: str, screen_width: int = 1920, screen_height: int = 1080
+        self,
+        mode: str,
+        screen_width: int = 1920,
+        screen_height: int = 1080,
+        *,
+        cols: int = 0,
+        spacing: int = 12,
     ) -> bool:
         return self.bus.send_window_command(
             "arrange",
             mode=mode,
             screen_width=int(screen_width),
             screen_height=int(screen_height),
+            cols=int(cols),
+            spacing=int(spacing),
         )
 
     def request_boss_key(self, hidden: bool) -> bool:
         return self.bus.send_window_command("boss_key", hidden=bool(hidden))
 
     def _emit_state(self) -> None:
+        current = self.status
         if self._on_state_changed:
             effective = self.active and not self.paused and bool(self.selected_followers)
             self._on_state_changed(effective, len(self.selected_followers))
+        if self._on_status_changed:
+            self._on_status_changed(current)
+        for cb in list(self._status_listeners):
+            cb(current)
 
     def _handle_peers_changed(self, peers: list[SyncPeer]) -> None:
         self.peers = list(peers)
         valid_ids = {p.instance_id for p in self.peers}
-        self.selected_followers.intersection_update(valid_ids)
-        self.bus.set_targets(self.selected_followers)
+        if self._in_failover_grace():
+            if valid_ids:
+                # Re-elected hub reported surviving peers; preserve any matching followers
+                if self.selected_followers.issubset(valid_ids):
+                    self._cancel_failover_grace()
+                self.bus.set_targets(self.selected_followers & valid_ids)
+        else:
+            self.selected_followers.intersection_update(valid_ids)
+            self.bus.set_targets(self.selected_followers)
         for cb in list(self._peer_listeners):
             cb(self.peers)
         self._emit_state()
@@ -208,6 +329,27 @@ class SyncBridge:
             )
         return None
 
+    def _note_follower_activity(self) -> None:
+        was_follower = self.status.role == SyncRoleState.FOLLOWER
+        self._last_remote_input_ts = time.monotonic()
+        if self._follower_decay_source:
+            try:
+                GLib.source_remove(self._follower_decay_source)
+            except Exception:
+                pass
+
+        def _decay() -> bool:
+            self._follower_decay_source = 0
+            self._emit_state()
+            return GLib.SOURCE_REMOVE
+
+        self._follower_decay_source = GLib.timeout_add(
+            int(self.FOLLOWER_ACTIVITY_WINDOW_S * 1000) + 250,
+            _decay,
+        )
+        if not was_follower:
+            self._emit_state()
+
     def _handle_remote_event(self, event: SyncEvent) -> None:
         if event.kind == "window_arrange":
             handler = getattr(self.window, "apply_window_arrangement", None)
@@ -219,8 +361,10 @@ class SyncBridge:
             if callable(handler):
                 handler(bool(event.payload.get("hidden", True)))
             return
-        if not self.window.server.connected_event.is_set():
+        server = getattr(self.window, "server", None)
+        if server is None or not server.connected_event.is_set():
             return
+        self._note_follower_activity()
         host_w, host_h = self.window.screen_geometry.get_host_resolution()
         dev_res = self.window.screen_geometry.get_resolution()
         payload = event.payload
@@ -280,6 +424,11 @@ class SyncPopover(Gtk.Popover):
         title = Gtk.Label(label=_("Sync Group"), xalign=0)
         title.add_css_class("heading")
         box.append(title)
+
+        self.status_lbl = Gtk.Label(xalign=0, wrap=True, visible=False)
+        self.status_lbl.add_css_class("dimmed")
+        self.status_lbl.add_css_class("caption")
+        box.append(self.status_lbl)
 
         self.error_lbl = Gtk.Label(xalign=0, wrap=True, visible=False)
         self.error_lbl.add_css_class("error")
@@ -364,7 +513,31 @@ class SyncPopover(Gtk.Popover):
         self.set_child(box)
         self.controller.on_peers_changed(self._rebuild_peers)
         self.controller.on_error(self._on_bus_error)
+        self.controller.on_status_changed(self._on_status_changed)
         self._rebuild_peers(self.controller.peers)
+        self._on_status_changed(self.controller.status)
+
+    def _on_status_changed(self, status: SyncStatus) -> None:
+        if status.connection == SyncConnectionState.RECONNECTING:
+            self.status_lbl.set_label(_("Reconnecting Sync Group…"))
+            self.status_lbl.set_visible(True)
+        elif status.connection == SyncConnectionState.CONNECTING:
+            self.status_lbl.set_label(_("Connecting to Sync Group…"))
+            self.status_lbl.set_visible(True)
+        elif status.role == SyncRoleState.MASTER:
+            self.status_lbl.set_label(
+                _("Master — syncing to {n} follower(s)").format(n=status.follower_count)
+            )
+            self.status_lbl.set_visible(True)
+        elif status.role == SyncRoleState.PAUSED:
+            self.status_lbl.set_label(_("Sync paused (Ctrl+Shift+S to resume)"))
+            self.status_lbl.set_visible(True)
+        elif status.role == SyncRoleState.FOLLOWER:
+            self.status_lbl.set_label(_("Follower — receiving synced input"))
+            self.status_lbl.set_visible(True)
+        else:
+            self.status_lbl.set_visible(False)
+        self.pause_btn.set_label(_("Resume") if self.controller.paused else _("Pause"))
 
     def _on_select_all(self, _btn: Gtk.Button) -> None:
         self.controller.select_all_followers()

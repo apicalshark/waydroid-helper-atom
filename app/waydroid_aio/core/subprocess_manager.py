@@ -17,6 +17,7 @@ from .host import (
     is_bundled_aio_tool,
     system_command,
 )
+from .streams import communicate_bounded, iter_bounded_lines
 
 
 class SubprocessResult(TypedDict):
@@ -71,10 +72,7 @@ class SubprocessJob:
         buf: deque[bytes],
     ) -> None:
         try:
-            while True:
-                chunk = await stream.readline()
-                if not chunk:
-                    break
+            async for chunk in iter_bounded_lines(stream, max_bytes=256 * 1024, truncate=True):
                 buf.append(chunk)
         except Exception:
             return
@@ -266,13 +264,7 @@ class SubprocessManager:
                 shell=shell,
             )
             try:
-                if timeout is None:
-                    stdout, stderr = await process.communicate()
-                else:
-                    stdout, stderr = await asyncio.wait_for(
-                        process.communicate(),
-                        timeout=timeout,
-                    )
+                stdout, stderr = await communicate_bounded(process, timeout=timeout)
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 if process.returncode is None:
                     process.kill()

@@ -20,6 +20,7 @@ class EcoModeResult:
     enabled: bool
     limits_ok: bool
     audio_ok: bool
+    fps_ok: bool = True
     error: str = ""
     partial: bool = False
 
@@ -80,18 +81,21 @@ class EcoModeController:
         slot: int,
         get_limits: Any,
         get_serial: Any,
+        get_eco_settings: Any | None = None,
         adb_factory: Any | None = None,
     ) -> None:
         self._bridge = bridge
         self._slot = int(slot)
         self._get_limits = get_limits
         self._get_serial = get_serial
+        self._get_eco_settings = get_eco_settings
         self._adb_factory = adb_factory or (lambda serial: AdbClient(serial=serial))
         self._lock = asyncio.Lock()
         self._eco_enabled: bool = False
         self._muted: bool = False
         self._saved_volume: int | None = None
         self._eco_saved_volume: int | None = None
+        self._eco_saved_fps: int | None = None
 
     @property
     def enabled(self) -> bool:
@@ -174,18 +178,39 @@ class EcoModeController:
             logger.warning("Audio mute toggle failed on %s: %s", serial, exc)
             return MuteResult(muted=self._muted, error=str(exc))
 
+    def _read_eco_settings(self) -> tuple[int | None, int, int]:
+        if callable(self._get_eco_settings):
+            try:
+                normal_fps, eco_fps, eco_cpu_quota = self._get_eco_settings()
+                return (
+                    int(normal_fps) if normal_fps else None,
+                    max(0, min(120, int(eco_fps))),
+                    max(5, min(100, int(eco_cpu_quota))),
+                )
+            except Exception as exc:
+                logger.debug("Falling back to default eco settings: %s", exc)
+        return None, 15, 25
+
     async def set_eco_mode(self, enabled: bool) -> EcoModeResult:
         """Apply or revert Eco Mode transactionally with serialized transitions."""
         target = bool(enabled)
         async with self._lock:
             cpu_cores, ram_mb = self._get_limits()
+            normal_fps, eco_fps, eco_cpu_quota = self._read_eco_settings()
             try:
-                await self._bridge.apply_limits(
-                    self._slot,
-                    cpu_cores=cpu_cores,
-                    ram_mb=ram_mb,
-                    eco=target,
-                )
+                import inspect
+
+                sig = inspect.signature(self._bridge.apply_limits)
+                apply_kwargs: dict[str, Any] = {
+                    "cpu_cores": cpu_cores,
+                    "ram_mb": ram_mb,
+                    "eco": target,
+                }
+                if "eco_cpu_quota" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    apply_kwargs["eco_cpu_quota"] = eco_cpu_quota if target else None
+                await self._bridge.apply_limits(self._slot, **apply_kwargs)
             except Exception as exc:
                 err_msg = str(exc) or "Could not apply cgroup v2 CPU/RAM limits."
                 logger.warning("Host Bridge apply_limits failed for Eco Mode=%s: %s", target, exc)
@@ -193,6 +218,7 @@ class EcoModeController:
                     enabled=self._eco_enabled,
                     limits_ok=False,
                     audio_ok=False,
+                    fps_ok=False,
                     error=err_msg,
                     partial=False,
                 )
@@ -204,10 +230,13 @@ class EcoModeController:
                     enabled=self._eco_enabled,
                     limits_ok=True,
                     audio_ok=False,
-                    error="CPU throttling applied, but Android audio is not connected yet.",
+                    fps_ok=False,
+                    error="CPU throttling applied, but Android Instance is not connected over ADB yet.",
                     partial=True,
                 )
 
+            errors: list[str] = []
+            audio_ok = True
             try:
                 if target:
                     vol_info = await self._read_stream3_volume(serial)
@@ -221,17 +250,45 @@ class EcoModeController:
                         await self._write_stream3_volume(serial, self._eco_saved_volume)
                         self._eco_saved_volume = None
                         self._muted = False
-                return EcoModeResult(
-                    enabled=self._eco_enabled,
-                    limits_ok=True,
-                    audio_ok=True,
-                )
             except Exception as exc:
+                audio_ok = False
                 logger.warning("Eco Mode audio step failed on %s: %s", serial, exc)
+                errors.append(f"audio control failed: {exc}")
+
+            fps_ok = True
+            try:
+                client = self._adb_factory(serial)
+                if target:
+                    self._eco_saved_fps = normal_fps
+                    if eco_fps > 0:
+                        fps_ok, fps_msg = await apply_fps_limit(serial, eco_fps, adb=client)
+                        if not fps_ok:
+                            errors.append(fps_msg)
+                else:
+                    restore_fps = (
+                        self._eco_saved_fps if self._eco_saved_fps is not None else normal_fps
+                    )
+                    self._eco_saved_fps = None
+                    fps_ok, fps_msg = await apply_fps_limit(serial, restore_fps, adb=client)
+                    if not fps_ok:
+                        errors.append(fps_msg)
+            except Exception as exc:
+                fps_ok = False
+                logger.warning("Eco Mode FPS step failed on %s: %s", serial, exc)
+                errors.append(f"FPS control failed: {exc}")
+
+            if errors:
                 return EcoModeResult(
                     enabled=self._eco_enabled,
                     limits_ok=True,
-                    audio_ok=False,
-                    error=f"CPU throttling updated, but audio control failed: {exc}",
+                    audio_ok=audio_ok,
+                    fps_ok=fps_ok,
+                    error=f"CPU throttling updated, but {'; '.join(errors)}",
                     partial=True,
                 )
+            return EcoModeResult(
+                enabled=self._eco_enabled,
+                limits_ok=True,
+                audio_ok=True,
+                fps_ok=True,
+            )

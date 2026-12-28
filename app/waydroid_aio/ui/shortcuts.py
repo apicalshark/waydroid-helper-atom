@@ -34,6 +34,7 @@ MANAGER_SHORTCUTS: tuple[ShortcutSpec, ...] = (
 
 EMULATOR_SHORTCUTS: tuple[ShortcutSpec, ...] = (
     ShortcutSpec("emulator", _("Key Mapping"), ("F1",), None),
+    ShortcutSpec("emulator", _("Toggle Performance HUD"), ("F3",), "emulator.perf-hud"),
     ShortcutSpec(
         "emulator",
         _("Cycle Input Profile"),
@@ -42,10 +43,13 @@ EMULATOR_SHORTCUTS: tuple[ShortcutSpec, ...] = (
     ),
     ShortcutSpec("emulator", _("Screenshot"), ("F9",), "emulator.screenshot"),
     ShortcutSpec("emulator", _("Start / Stop Screen Recording"), ("<Shift>F9",), "emulator.record"),
+    ShortcutSpec("emulator", _("Rotate Display"), ("<Control>r",), "emulator.rotate"),
     ShortcutSpec("emulator", _("Toggle Fullscreen"), ("F11",), "emulator.fullscreen"),
     ShortcutSpec("emulator", _("Toggle Control Hints"), ("F12",), None),
     ShortcutSpec("emulator", _("Toggle Mini Mode"), ("<Alt>g",), "emulator.mini"),
     ShortcutSpec("emulator", _("Volume"), ("<Control>0",), "emulator.volume"),
+    ShortcutSpec("emulator", _("Pause / Resume Sync Group"), ("<Control><Shift>s",), None),
+    ShortcutSpec("emulator", _("Boss Key (Hide / Restore)"), ("<Control><Alt>h",), None),
     ShortcutSpec("emulator", _("Switch App Tab"), ("<Control>Tab", "<Control><Shift>Tab"), None),
     ShortcutSpec("emulator", _("Keyboard Shortcuts"), ("<Control>question",), "emulator.shortcuts"),
 )

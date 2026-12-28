@@ -15,85 +15,210 @@ from waydroid_aio.core.device_profiles import (
     DeviceProfile,
     apply_device_profile_to_cfg,
     load_device_profiles,
+    regenerate_device_identity_in_cfg,
+)
+from waydroid_aio.core.display_presets import (
+    DISPLAY_DPI_BOUNDS,
+    DISPLAY_HEIGHT_BOUNDS,
+    DISPLAY_PRESETS,
+    DISPLAY_WIDTH_BOUNDS,
+    match_display_preset,
 )
 from waydroid_aio.core.eco_mode import apply_fps_limit
 from waydroid_aio.core.log import logger
-from waydroid_aio.engine.emulator_display import DisplaySettingsPage
-from waydroid_aio.ui.manager.new_instance_dialog import DISPLAY_PRESETS
+from waydroid_aio.engine.emulator_display import DisplayMode
+from waydroid_aio.engine.emulator_preferences import add_switch
 
 _LIMIT_DEBOUNCE_MS = 300
 
 
-def _build_preboot_display_page(
-    *,
-    instance_cfg,
-    store,
-    on_instance_updated: Callable[[object], None] | None = None,
-) -> Gtk.Widget:
-    page = Adw.PreferencesPage()
-    group = Adw.PreferencesGroup(
-        title=_("Display & Resolution"),
-        description=_("Configure screen resolution and density applied when this instance starts."),
-    )
+class _InstanceDisplayPage(Adw.Bin):
+    """Single InstanceStore-backed Display settings page for pre-boot, creation, and live flows."""
 
-    name_row = Adw.EntryRow(title=_("Display Name"))
-    name_row.set_text(instance_cfg.name)
-    group.add(name_row)
+    def __init__(
+        self,
+        *,
+        instance_cfg,
+        store,
+        preferences=None,
+        restart: Callable[[], None] | None = None,
+        is_running: bool = False,
+        on_mode_saved: Callable[[DisplayMode], None] | None = None,
+        on_instance_updated: Callable[[object], None] | None = None,
+        register_flush: Callable[[Callable[[], None]], None] | None = None,
+    ) -> None:
+        super().__init__()
+        self._instance_cfg = instance_cfg
+        self._store = store
+        self._restart = restart
+        self._is_running = is_running
+        self._on_mode_saved = on_mode_saved
+        self._on_instance_updated = on_instance_updated
+        self._updating = False
+        self._dirty = False
+        self._debounce_id = 0
+        self._active_mode: DisplayMode | None = None
+        self._connected = is_running
+        self._saved_mode = DisplayMode(
+            int(instance_cfg.width), int(instance_cfg.height), int(instance_cfg.dpi)
+        )
 
-    preset_labels = [_("Custom"), *(label for label, _, _, _ in DISPLAY_PRESETS)]
-    preset_row = Adw.ComboRow(
-        title=_("Display Preset"),
-        model=Gtk.StringList.new(preset_labels),
-    )
-    group.add(preset_row)
+        self.banner = Adw.Banner(
+            title=_("Restart this Android Instance to apply the new resolution and DPI."),
+            button_label=_("Restart Now") if (is_running and callable(restart)) else "",
+            revealed=False,
+        )
+        if is_running and callable(restart):
+            self.banner.connect("button-clicked", lambda *_: restart())
 
-    width_row = Adw.SpinRow.new_with_range(360, 3840, 10)
-    width_row.set_title(_("Width (px)"))
-    width_row.set_value(int(instance_cfg.width))
-    group.add(width_row)
+        page = Adw.PreferencesPage()
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(self.banner)
+        toolbar.set_content(page)
+        self.set_child(toolbar)
 
-    height_row = Adw.SpinRow.new_with_range(360, 3840, 10)
-    height_row.set_title(_("Height (px)"))
-    height_row.set_value(int(instance_cfg.height))
-    group.add(height_row)
+        group = Adw.PreferencesGroup(
+            title=_("Display & Resolution"),
+            description=_(
+                "Configure screen resolution and density stored for this Android Instance."
+            ),
+        )
 
-    dpi_row = Adw.SpinRow.new_with_range(120, 640, 20)
-    dpi_row.set_title(_("Screen Density (DPI)"))
-    dpi_row.set_value(int(instance_cfg.dpi))
-    group.add(dpi_row)
+        self.name_row = Adw.EntryRow(title=_("Display Name"))
+        self.name_row.set_text(instance_cfg.name)
+        group.add(self.name_row)
 
-    def _save_display(*_args) -> None:
-        try:
-            updated = store.update_instance(
-                instance_cfg.id,
-                name=name_row.get_text().strip() or instance_cfg.name,
-                width=int(width_row.get_value()),
-                height=int(height_row.get_value()),
-                dpi=int(dpi_row.get_value()),
+        preset_labels = [_("Custom"), *(label for label, _, _, _ in DISPLAY_PRESETS)]
+        self.preset_row = Adw.ComboRow(
+            title=_("Display Preset"),
+            model=Gtk.StringList.new(preset_labels),
+        )
+        matched = match_display_preset(instance_cfg.width, instance_cfg.height, instance_cfg.dpi)
+        self.preset_row.set_selected((matched + 1) if matched is not None else 0)
+        group.add(self.preset_row)
+
+        self.width_row = Adw.SpinRow.new_with_range(
+            DISPLAY_WIDTH_BOUNDS[0], DISPLAY_WIDTH_BOUNDS[1], 10
+        )
+        self.width_row.set_title(_("Width (px)"))
+        self.width_row.set_value(int(instance_cfg.width))
+        group.add(self.width_row)
+
+        self.height_row = Adw.SpinRow.new_with_range(
+            DISPLAY_HEIGHT_BOUNDS[0], DISPLAY_HEIGHT_BOUNDS[1], 10
+        )
+        self.height_row.set_title(_("Height (px)"))
+        self.height_row.set_value(int(instance_cfg.height))
+        group.add(self.height_row)
+
+        self.dpi_row = Adw.SpinRow.new_with_range(DISPLAY_DPI_BOUNDS[0], DISPLAY_DPI_BOUNDS[1], 20)
+        self.dpi_row.set_title(_("Screen Density (DPI)"))
+        self.dpi_row.set_value(int(instance_cfg.dpi))
+        group.add(self.dpi_row)
+        page.add(group)
+
+        if preferences is not None:
+            window_group = Adw.PreferencesGroup(title=_("Window Management"))
+            add_switch(window_group, _("Fix window size"), preferences, "emulator-lock-size")
+            add_switch(
+                window_group,
+                _("Remember window size"),
+                preferences,
+                "emulator-remember-size",
             )
-            if callable(on_instance_updated):
-                on_instance_updated(updated)
-        except Exception as exc:
-            logger.warning("Could not save display settings: %s", exc)
+            page.add(window_group)
 
-    def _on_preset_changed(row: Adw.ComboRow, _pspec) -> None:
+        self.preset_row.connect("notify::selected", self._on_preset_changed)
+        self.name_row.connect("apply", lambda *_: self.flush())
+        self.name_row.connect("notify::text", self._schedule_save)
+        self.width_row.connect("notify::value", self._on_dimension_changed)
+        self.height_row.connect("notify::value", self._on_dimension_changed)
+        self.dpi_row.connect("notify::value", self._on_dimension_changed)
+        if callable(register_flush):
+            register_flush(self.flush)
+
+    def set_runtime_mode(self, mode: DisplayMode | None, connected: bool) -> None:
+        self._active_mode = mode
+        self._connected = connected
+        self._update_banner()
+
+    def _update_banner(self) -> None:
+        needs_restart = (
+            self._connected
+            and self._active_mode is not None
+            and self._saved_mode != self._active_mode
+        )
+        self.banner.set_revealed(needs_restart)
+
+    def _on_preset_changed(self, row: Adw.ComboRow, _pspec) -> None:
+        if self._updating:
+            return
         idx = int(row.get_selected())
         if idx > 0 and idx - 1 < len(DISPLAY_PRESETS):
             _lbl, pw, ph, pdpi = DISPLAY_PRESETS[idx - 1]
-            width_row.set_value(pw)
-            height_row.set_value(ph)
-            dpi_row.set_value(pdpi)
-            _save_display()
+            self._updating = True
+            try:
+                self.width_row.set_value(pw)
+                self.height_row.set_value(ph)
+                self.dpi_row.set_value(pdpi)
+            finally:
+                self._updating = False
+            self._schedule_save()
 
-    preset_row.connect("notify::selected", _on_preset_changed)
-    name_row.connect("apply", _save_display)
-    name_row.connect("notify::text", _save_display)
-    width_row.connect("notify::value", _save_display)
-    height_row.connect("notify::value", _save_display)
-    dpi_row.connect("notify::value", _save_display)
+    def _on_dimension_changed(self, *_args) -> None:
+        if self._updating:
+            return
+        w = int(self.width_row.get_value())
+        h = int(self.height_row.get_value())
+        d = int(self.dpi_row.get_value())
+        matched = match_display_preset(w, h, d)
+        self._updating = True
+        try:
+            self.preset_row.set_selected((matched + 1) if matched is not None else 0)
+        finally:
+            self._updating = False
+        self._schedule_save()
 
-    page.add(group)
-    return page
+    def _schedule_save(self, *_args) -> None:
+        if self._updating:
+            return
+        self._dirty = True
+        if self._debounce_id:
+            GLib.source_remove(self._debounce_id)
+        self._debounce_id = GLib.timeout_add(_LIMIT_DEBOUNCE_MS, self._on_debounce_timeout)
+
+    def _on_debounce_timeout(self) -> bool:
+        self._debounce_id = 0
+        self.flush()
+        return bool(GLib.SOURCE_REMOVE)
+
+    def flush(self) -> None:
+        if self._debounce_id:
+            GLib.source_remove(self._debounce_id)
+            self._debounce_id = 0
+        if not self._dirty:
+            return
+        self._dirty = False
+        w = int(self.width_row.get_value())
+        h = int(self.height_row.get_value())
+        d = int(self.dpi_row.get_value())
+        name = self.name_row.get_text().strip() or self._instance_cfg.name
+        try:
+            updated = self._store.update_instance(
+                self._instance_cfg.id,
+                name=name,
+                width=w,
+                height=h,
+                dpi=d,
+            )
+            self._saved_mode = DisplayMode(w, h, d)
+            if callable(self._on_mode_saved):
+                self._on_mode_saved(self._saved_mode)
+            if callable(self._on_instance_updated):
+                self._on_instance_updated(updated)
+            self._update_banner()
+        except Exception as exc:
+            logger.warning("Could not save display settings: %s", exc)
 
 
 def performance_page(
@@ -247,6 +372,16 @@ def performance_page(
         fps_row.set_subtitle(_("0 = uncapped (uses Android display refresh-rate settings)"))
         fps_row.set_value(int(instance_cfg.fps_limit or 0))
 
+        eco_fps_row = Adw.SpinRow.new_with_range(0, 60, 5)
+        eco_fps_row.set_title(_("Eco Mode FPS Cap"))
+        eco_fps_row.set_subtitle(_("Target frame rate when Eco Mode is active (0 = keep default)"))
+        eco_fps_row.set_value(int(getattr(instance_cfg, "eco_fps_limit", 15)))
+
+        eco_cpu_row = Adw.SpinRow.new_with_range(5, 100, 5)
+        eco_cpu_row.set_title(_("Eco Mode CPU Quota (%)"))
+        eco_cpu_row.set_subtitle(_("cgroup v2 CPU ceiling applied while Eco Mode is active"))
+        eco_cpu_row.set_value(int(getattr(instance_cfg, "eco_cpu_quota", 25)))
+
         state: dict[str, object] = {
             "timer_id": 0,
             "last_limits": (
@@ -296,11 +431,15 @@ def performance_page(
             cpu_val = int(cpu_row.get_value()) or None
             ram_val = int(ram_row.get_value()) or None
             fps_val = int(fps_row.get_value()) or None
+            eco_fps_val = int(eco_fps_row.get_value())
+            eco_cpu_val = int(eco_cpu_row.get_value())
             updated = store.update_instance(
                 instance_cfg.id,
                 cpu_cores=cpu_val,
                 ram_limit_mb=ram_val,
                 fps_limit=fps_val,
+                eco_fps_limit=eco_fps_val,
+                eco_cpu_quota=eco_cpu_val,
             )
             if callable(on_instance_updated):
                 on_instance_updated(updated)
@@ -343,9 +482,13 @@ def performance_page(
         cpu_row.connect("notify::value", _schedule_limits)
         ram_row.connect("notify::value", _schedule_limits)
         fps_row.connect("notify::value", _schedule_limits)
+        eco_fps_row.connect("notify::value", _schedule_limits)
+        eco_cpu_row.connect("notify::value", _schedule_limits)
         limits_group.add(cpu_row)
         limits_group.add(ram_row)
         limits_group.add(fps_row)
+        limits_group.add(eco_fps_row)
+        limits_group.add(eco_cpu_row)
 
         clip_row = Adw.SwitchRow(
             title=_("Clipboard Sync"),
@@ -466,6 +609,31 @@ def device_profile_page(
     apply_row.add_suffix(apply_btn)
     apply_row.set_activatable_widget(apply_btn)
     group.add(apply_row)
+
+    regen_row = Adw.ActionRow(
+        title=_("Regenerate Identity"),
+        subtitle=_("Generate a new Android serial number and device ID for this Android Instance."),
+    )
+    regen_btn = Gtk.Button(label=_("Regenerate Identity"), valign=Gtk.Align.CENTER)
+
+    def _on_regenerate(_btn) -> None:
+        if instance_cfg is None or store is None:
+            return
+        cfg_path: Path = instance_cfg.instance_dir(store.aio_home) / "waydroid.cfg"
+        try:
+            regenerate_device_identity_in_cfg(cfg_path)
+        except (OSError, ValueError) as exc:
+            logger.warning("Failed to regenerate device identity for %s: %s", cfg_path, exc)
+            error_banner.set_title(_("Could not regenerate identity: {err}").format(err=exc))
+            error_banner.set_revealed(True)
+            return
+        error_banner.set_revealed(False)
+        banner.set_revealed(True)
+
+    regen_btn.connect("clicked", _on_regenerate)
+    regen_row.add_suffix(regen_btn)
+    regen_row.set_activatable_widget(regen_btn)
+    group.add(regen_row)
     page.add(group)
     return toolbar
 
@@ -475,7 +643,9 @@ def storage_captures_page(
     *,
     instance_cfg=None,
     store=None,
+    is_running: bool = False,
     on_instance_updated: Callable[[object], None] | None = None,
+    register_flush: Callable[[Callable[[], None]], None] | None = None,
 ) -> Gtk.Widget:
     page = Adw.PreferencesPage()
     group = Adw.PreferencesGroup(
@@ -488,6 +658,8 @@ def storage_captures_page(
         page.add(group)
         return page
 
+    storage_state: dict[str, Any] = {"timer_id": 0, "dirty": False, "updating": False}
+
     capture_row = Adw.EntryRow(title=_("Capture Folder (blank = default Shared/Captures)"))
     capture_row.set_text(instance_cfg.capture_dir or "")
     browse_cap = Gtk.Button(
@@ -497,7 +669,17 @@ def storage_captures_page(
     )
     browse_cap.add_css_class("flat")
 
-    def _save_storage(*_args) -> None:
+    img_row = Adw.EntryRow(title=_("Custom Base Images Folder (blank = Base Image Pool)"))
+    img_row.set_text(instance_cfg.images_path or "")
+
+    def _flush_storage() -> None:
+        timer_id = int(storage_state["timer_id"])
+        if timer_id:
+            GLib.source_remove(timer_id)
+            storage_state["timer_id"] = 0
+        if not storage_state["dirty"]:
+            return
+        storage_state["dirty"] = False
         try:
             updated = store.update_instance(
                 instance_cfg.id,
@@ -509,6 +691,23 @@ def storage_captures_page(
         except Exception as exc:
             logger.warning("Could not save storage settings: %s", exc)
 
+    def _on_storage_timeout() -> bool:
+        storage_state["timer_id"] = 0
+        _flush_storage()
+        return bool(GLib.SOURCE_REMOVE)
+
+    def _schedule_storage(*_args) -> None:
+        if storage_state["updating"]:
+            return
+        storage_state["dirty"] = True
+        timer_id = int(storage_state["timer_id"])
+        if timer_id:
+            GLib.source_remove(timer_id)
+        storage_state["timer_id"] = GLib.timeout_add(_LIMIT_DEBOUNCE_MS, _on_storage_timeout)
+
+    if callable(register_flush):
+        register_flush(_flush_storage)
+
     def _pick_folder(title: str, entry: Adw.EntryRow) -> None:
         fdlg = Gtk.FileDialog(title=title)
 
@@ -516,8 +715,13 @@ def storage_captures_page(
             try:
                 gf = d.select_folder_finish(res)
                 if gf and gf.get_path():
-                    entry.set_text(gf.get_path())
-                    _save_storage()
+                    storage_state["updating"] = True
+                    try:
+                        entry.set_text(gf.get_path())
+                    finally:
+                        storage_state["updating"] = False
+                    storage_state["dirty"] = True
+                    _flush_storage()
             except GLib.Error:
                 return
 
@@ -525,11 +729,9 @@ def storage_captures_page(
 
     browse_cap.connect("clicked", lambda *_: _pick_folder(_("Select Capture Folder"), capture_row))
     capture_row.add_suffix(browse_cap)
-    capture_row.connect("notify::text", _save_storage)
+    capture_row.connect("notify::text", _schedule_storage)
     group.add(capture_row)
 
-    img_row = Adw.EntryRow(title=_("Custom Base Images Folder (blank = Base Image Pool)"))
-    img_row.set_text(instance_cfg.images_path or "")
     browse_img = Gtk.Button(
         icon_name="folder-open-symbolic",
         tooltip_text=_("Browse Base Images Folder"),
@@ -538,10 +740,89 @@ def storage_captures_page(
     browse_img.add_css_class("flat")
     browse_img.connect("clicked", lambda *_: _pick_folder(_("Select Base Images Folder"), img_row))
     img_row.add_suffix(browse_img)
-    img_row.connect("notify::text", _save_storage)
+    img_row.connect("notify::text", _schedule_storage)
     group.add(img_row)
-
     page.add(group)
+
+    # Instance disk usage & confirmed atomic reset
+    maint_group = Adw.PreferencesGroup(title=_("Instance Storage & Maintenance"))
+    usage_row = Adw.ActionRow(
+        title=_("Disk Usage"),
+        subtitle=_("Calculating…"),
+        use_markup=False,
+    )
+    maint_group.add(usage_row)
+
+    async def _load_disk_usage() -> None:
+        try:
+            used = await store.get_instance_disk_usage_async(instance_cfg.id)
+            if used >= 1024**3:
+                lbl = f"{used / (1024**3):.2f} GB"
+            elif used >= 1024**2:
+                lbl = f"{used / (1024**2):.1f} MB"
+            else:
+                lbl = f"{max(1, used // 1024)} KB"
+            usage_row.set_subtitle(lbl)
+        except Exception:
+            usage_row.set_subtitle(_("Unavailable"))
+
+    try:
+        asyncio.create_task(_load_disk_usage())
+    except RuntimeError:
+        pass
+
+    reset_row = Adw.ActionRow(
+        title=_("Reset Android User Data"),
+        subtitle=_(
+            "Wipes installed apps and Android user data while keeping this instance's "
+            "configuration and Input Profiles."
+        ),
+    )
+    reset_btn = Gtk.Button(
+        label=_("Reset Data…"),
+        valign=Gtk.Align.CENTER,
+        sensitive=not is_running,
+    )
+    reset_btn.add_css_class("destructive-action")
+    if is_running:
+        reset_btn.set_tooltip_text(_("Stop this Android Instance before resetting its data."))
+
+    def _on_reset_clicked(_btn: Gtk.Button) -> None:
+        alert = Adw.AlertDialog(
+            heading=_("Reset Data for {name}?").format(name=instance_cfg.name),
+            body=_(
+                "This permanently wipes Android apps and user data for '{name}'. "
+                "Configuration and Input Profiles are preserved."
+            ).format(name=instance_cfg.name),
+        )
+        alert.add_response("cancel", _("Cancel"))
+        alert.add_response("reset", _("Reset Data"))
+        alert.set_response_appearance("reset", Adw.ResponseAppearance.DESTRUCTIVE)
+        alert.set_default_response("cancel")
+        alert.set_close_response("cancel")
+
+        async def _do_reset() -> None:
+            reset_btn.set_sensitive(False)
+            try:
+                await asyncio.to_thread(store.reset_instance, instance_cfg.id)
+                await _load_disk_usage()
+                if callable(on_instance_updated):
+                    on_instance_updated(instance_cfg)
+            except Exception as exc:
+                logger.warning("Atomic reset failed for %s: %s", instance_cfg.id, exc)
+            finally:
+                reset_btn.set_sensitive(not is_running)
+
+        alert.connect(
+            "response",
+            lambda _d, r: asyncio.create_task(_do_reset()) if r == "reset" else None,
+        )
+        alert.present(parent)
+
+    reset_btn.connect("clicked", _on_reset_clicked)
+    reset_row.add_suffix(reset_btn)
+    maint_group.add(reset_row)
+    page.add(maint_group)
     return page
 
 
@@ -580,22 +861,20 @@ class DeviceSettingsDialog(Adw.Dialog):
         self._handler = None
         self.connect("closed", self._on_closed)
 
-        self.display: DisplaySettingsPage | None = None
+        self.display: _InstanceDisplayPage | None = None
         self.stack = Adw.ViewStack()
-        if preferences is not None and is_running:
-            self.display = DisplaySettingsPage(
-                preferences, self._restart, on_mode_saved=on_display_mode_saved
-            )
-            self._handler = preferences.connect(
-                "changed::emulator-display-mode", self.display.settings_changed
-            )
-            display_widget: Gtk.Widget = self.display
-        elif instance_cfg is not None and store is not None:
-            display_widget = _build_preboot_display_page(
+        if instance_cfg is not None and store is not None:
+            self.display = _InstanceDisplayPage(
                 instance_cfg=instance_cfg,
                 store=store,
+                preferences=preferences,
+                restart=self._restart if is_running else None,
+                is_running=is_running,
+                on_mode_saved=on_display_mode_saved,
                 on_instance_updated=on_instance_updated,
+                register_flush=self._flush_callbacks.append,
             )
+            display_widget: Gtk.Widget = self.display
         else:
             display_widget = Adw.PreferencesPage()
 
@@ -621,7 +900,9 @@ class DeviceSettingsDialog(Adw.Dialog):
             parent,
             instance_cfg=instance_cfg,
             store=store,
+            is_running=is_running,
             on_instance_updated=on_instance_updated,
+            register_flush=self._flush_callbacks.append,
         )
 
         theme = Gtk.IconTheme.get_for_display(parent.get_display())
