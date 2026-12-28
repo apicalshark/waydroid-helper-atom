@@ -119,7 +119,7 @@ class SubprocessJob:
     ) -> SubprocessResult:
         task = self._ensure_result_task()
         if timeout is None:
-            result = await task
+            result = await asyncio.shield(task)
         else:
             result = await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
         if check and result["returncode"] != 0:
@@ -139,7 +139,24 @@ class SubprocessJob:
         except asyncio.TimeoutError:
             return
 
+    @property
+    def returncode(self) -> int | None:
+        if self.process is not None:
+            return self.process.returncode
+        if (
+            self._result_task is not None
+            and self._result_task.done()
+            and not self._result_task.cancelled()
+        ):
+            try:
+                return self._result_task.result()["returncode"]
+            except Exception:
+                return None
+        return None
+
     def done(self) -> bool:
+        if self.process is not None:
+            return self.process.returncode is not None
         return self._result_task is not None and self._result_task.done()
 
     def cancel(self) -> bool:

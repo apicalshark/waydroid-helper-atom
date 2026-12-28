@@ -13,6 +13,7 @@ from pathlib import Path
 
 from waydroid_aio.core.adb_client import AdbClient
 from waydroid_aio.core.log import logger
+from waydroid_aio.core.subprocess_manager import SubprocessJob
 from waydroid_aio.engine.core.runtime import ScreenGeometry
 from waydroid_aio.engine.core.server import Server
 
@@ -20,6 +21,24 @@ SCRCPY_SERVER_PATH_ON_DEVICE = "/data/local/tmp/scrcpy-server.jar"
 SCRCPY_VERSION = "3.3.1"
 MAX_RETRY_ATTEMPTS = 5
 RETRY_DELAY_SECONDS = 3
+
+
+def _format_job_diagnostics(job: SubprocessJob) -> str:
+    """Format exit code, stdout, and stderr from a SubprocessJob for error logs."""
+    parts: list[str] = []
+    rc = getattr(job, "returncode", None)
+    if rc is None and getattr(job, "process", None) is not None:
+        rc = job.process.returncode  # type: ignore[union-attr]
+    parts.append(f"exit_code={rc}")
+    stderr = job.stderr_text().strip() if hasattr(job, "stderr_text") else ""
+    stdout = job.stdout_text().strip() if hasattr(job, "stdout_text") else ""
+    if stderr:
+        parts.append(f"stderr={stderr}")
+    if stdout:
+        parts.append(f"stdout={stdout}")
+    if not stderr and not stdout:
+        parts.append("output=<empty>")
+    return ", ".join(parts)
 
 
 def get_scrcpy_server_path() -> str:
@@ -41,6 +60,7 @@ class ScrcpyAdbTransport:
     def __init__(self, adb_client: AdbClient | None = None, *, serial: str | None = None) -> None:
         self.client = adb_client or AdbClient(serial=serial)
         self.tunnel: str | None = None
+        self._server_job: SubprocessJob | None = None
 
     @property
     def serial(self) -> str:
@@ -116,10 +136,10 @@ class ScrcpyAdbTransport:
             return False
 
     async def reverse_tunnel(self, socket_name: str, target: int | str | Path) -> bool:
-        logger.info("Setting up adb reverse tunnel")
         try:
             if self.tunnel:
                 await self.remove_reverse_tunnel()
+            logger.info("Setting up adb reverse tunnel (%s -> %s)", socket_name, target)
             if isinstance(target, int):
                 remote_spec = f"tcp:{target}"
             else:
@@ -132,17 +152,28 @@ class ScrcpyAdbTransport:
             return False
 
     async def remove_reverse_tunnel(self) -> bool:
-        logger.info("Removing adb reverse tunnel")
+        if not self.tunnel:
+            return True
+        logger.info("Removing adb reverse tunnel (%s)", self.tunnel)
         try:
-            if self.tunnel:
-                await self.client.device_command(
-                    "reverse", "--remove", f"localabstract:{self.tunnel}"
-                )
-                self.tunnel = None
+            await self.client.device_command("reverse", "--remove", f"localabstract:{self.tunnel}")
+            self.tunnel = None
             return True
         except Exception as exc:
             logger.error("Failed to remove adb reverse tunnel: %s", exc)
             return False
+
+    async def stop_scrcpy_server(self) -> None:
+        job = self._server_job
+        self._server_job = None
+        if job is not None and not job.done():
+            job.cancel()
+            proc = getattr(job, "process", None)
+            if proc is not None and proc.returncode is None:
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
+                    pass
 
     async def start_scrcpy_server(
         self,
@@ -151,6 +182,7 @@ class ScrcpyAdbTransport:
         connected_event: asyncio.Event | None = None,
         connect_timeout: float = 5.0,
     ) -> bool:
+        await self.stop_scrcpy_server()
         logger.info("Starting scrcpy-server on device")
         try:
             server_command = shlex.join(
@@ -172,11 +204,12 @@ class ScrcpyAdbTransport:
                 ]
             )
             job = await self.client.sm.start(server_command, shell=False)
+            self._server_job = job
             if connected_event is not None:
                 connect_waiter = asyncio.create_task(connected_event.wait())
                 exit_waiter = asyncio.create_task(job.wait())
                 try:
-                    done, pending = await asyncio.wait(
+                    done, _pending = await asyncio.wait(
                         (connect_waiter, exit_waiter),
                         timeout=connect_timeout,
                         return_when=asyncio.FIRST_COMPLETED,
@@ -187,21 +220,29 @@ class ScrcpyAdbTransport:
                             task.cancel()
                     await asyncio.gather(connect_waiter, exit_waiter, return_exceptions=True)
                 if exit_waiter in done or job.done():
-                    logger.error("scrcpy exited at startup: %s", job.stderr_text())
+                    self._server_job = None
+                    logger.error("scrcpy exited at startup (%s)", _format_job_diagnostics(job))
                     return False
                 if connect_waiter not in done and not connected_event.is_set():
-                    logger.warning("Timed out waiting for scrcpy-server control connection")
+                    await self.stop_scrcpy_server()
+                    logger.warning(
+                        "Timed out waiting for scrcpy-server control connection (%s)",
+                        _format_job_diagnostics(job),
+                    )
                     return False
             else:
                 await job.verify_started(timeout=0.25)
                 if job.done():
-                    logger.error("scrcpy exited at startup: %s", job.stderr_text())
+                    self._server_job = None
+                    logger.error("scrcpy exited at startup (%s)", _format_job_diagnostics(job))
                     return False
             logger.info("scrcpy-server connected and ready.")
             return True
         except asyncio.CancelledError:
+            await self.stop_scrcpy_server()
             raise
         except Exception as exc:
+            await self.stop_scrcpy_server()
             logger.error("Failed to start scrcpy-server: %s", exc)
             return False
 
@@ -261,21 +302,27 @@ class ScrcpyLifecycle:
                     self.screen_geometry.set_resolution(*screen_resolution)
 
                 if not pushed or not tunneled:
+                    await self.adb_helper.remove_reverse_tunnel()
                     await asyncio.sleep(RETRY_DELAY_SECONDS)
                     continue
 
                 if not await self.adb_helper.start_scrcpy_server(
                     scid, connected_event=self.server.connected_event
                 ):
+                    await self.adb_helper.remove_reverse_tunnel()
                     await asyncio.sleep(RETRY_DELAY_SECONDS)
                     continue
 
                 return True
 
             except asyncio.CancelledError:
+                await self.adb_helper.stop_scrcpy_server()
+                await self.adb_helper.remove_reverse_tunnel()
                 raise
             except Exception:
                 logger.exception("Failed to set up scrcpy on attempt %s", attempt + 1)
+                await self.adb_helper.stop_scrcpy_server()
+                await self.adb_helper.remove_reverse_tunnel()
                 await asyncio.sleep(RETRY_DELAY_SECONDS)
 
         return False
@@ -287,6 +334,7 @@ class ScrcpyLifecycle:
         if self.setup_task and not self.setup_task.done():
             self.setup_task.cancel()
             await asyncio.gather(self.setup_task, return_exceptions=True)
+        await self.adb_helper.stop_scrcpy_server()
         await self.adb_helper.remove_reverse_tunnel()
 
 

@@ -33,11 +33,6 @@ class BootState:
     error_detail: str = ""
     recovery_actions: tuple[RecoveryAction, ...] = ()
 
-    @property
-    def blocks_display(self) -> bool:
-        """Whether this boot phase should cover the embedded display with the blocking overlay."""
-        return self.phase not in (BootPhase.READY, BootPhase.AWAITING_ADB_AUTH)
-
 
 _DEFAULT_PHASE_COPY: dict[BootPhase, tuple[str, str, bool]] = {
     BootPhase.IDLE: ("Preparing Android Instance", "Initializing emulator session…", True),
