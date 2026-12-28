@@ -132,6 +132,7 @@ jobs:
               - 'app/meson.build'
               - 'app/meson_options.txt'
               - 'app/data/**'
+              - 'app/po/**'
               - 'app/subprojects/**'
               - 'app/waydroid_aio/build_features.py.in'
               - 'app/waydroid_aio/waydroid-aio.in'
