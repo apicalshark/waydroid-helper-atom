@@ -27,6 +27,10 @@ def validate_safe_identifier(value: str, label: str) -> str:
     return value
 
 
+class ExtensionCancelledError(RuntimeError):
+    """Raised when an in-progress extension download or build is cancelled."""
+
+
 class ExtensionManagerState(IntEnum):
     UNINITIALIZED = 0
     LOADING = 1

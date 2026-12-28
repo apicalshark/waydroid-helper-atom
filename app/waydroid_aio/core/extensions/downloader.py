@@ -8,6 +8,7 @@ import hashlib
 import os
 import re
 import shutil
+import threading
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
@@ -21,7 +22,7 @@ except ImportError:  # pragma: no cover - stdlib fallback when httpx is absent
 from ..atomic_fs import atomic_copy_file, fsync_dir
 from ..http_transport import create_https_async_client, open_https_url, validate_https_url
 from ..log import logger
-from .models import Release, SourceSpec
+from .models import ExtensionCancelledError, Release, SourceSpec
 from .repository import (
     HOOKS_FILENAME,
     NO_CACHE_HEADERS,
@@ -30,6 +31,7 @@ from .repository import (
 
 ProgressCallback = Callable[[str, int, int], None]
 CHUNK_SIZE = 64 * 1024
+_WRITE_BATCH_BYTES = 1024 * 1024
 _FICLONE = 0x40049409
 _HEX_RE = re.compile(r"^[0-9a-f]+$")
 
@@ -68,7 +70,7 @@ def _safe_join(root: Path, rel_path: str) -> Path:
 
 
 def _stage_cached_file(src: Path, dest: Path) -> None:
-    """Place a verified cached source into startdir without duplicating storage when possible."""
+    """Place a verified cached source into startdir via CoW reflink or copy (never hard-link)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     try:
         with src.open("rb") as src_fh, dest.open("wb") as dst_fh:
@@ -77,10 +79,7 @@ def _stage_cached_file(src: Path, dest: Path) -> None:
     except OSError:
         dest.unlink(missing_ok=True)
 
-    try:
-        os.link(src, dest)
-    except OSError:
-        shutil.copy2(src, dest)
+    atomic_copy_file(src, dest)
 
 
 def _urllib_download_file(
@@ -91,6 +90,7 @@ def _urllib_download_file(
     md5: str | None,
     label: str,
     on_progress: ProgressCallback | None,
+    loop: asyncio.AbstractEventLoop | None = None,
     timeout: float = 60.0,
 ) -> None:
     validate_https_url(url)
@@ -98,11 +98,31 @@ def _urllib_download_file(
     sha_hasher = hashlib.sha256() if sha256 else None
     md5_hasher = hashlib.md5() if (not sha256 and md5) else None
     downloaded = 0
+    cancel_err: list[BaseException] = []
+    cancel_event = threading.Event()
+
+    def _emit_progress(done: int, total: int) -> None:
+        if on_progress is None:
+            return
+        if loop is not None and loop.is_running():
+
+            def _run_cb() -> None:
+                try:
+                    on_progress(label, done, total)
+                except ExtensionCancelledError as exc:
+                    cancel_err.append(exc)
+                    cancel_event.set()
+
+            loop.call_soon_threadsafe(_run_cb)
+        else:
+            on_progress(label, done, total)
 
     with open_https_url(req, timeout=timeout) as resp:
         total = int(resp.headers.get("Content-Length") or 0)
         with part_path.open("wb") as fh:
             while True:
+                if cancel_event.is_set():
+                    raise cancel_err[0] if cancel_err else ExtensionCancelledError("Cancelled")
                 chunk = resp.read(CHUNK_SIZE)
                 if not chunk:
                     break
@@ -112,11 +132,12 @@ def _urllib_download_file(
                     sha_hasher.update(chunk)
                 if md5_hasher:
                     md5_hasher.update(chunk)
-                if on_progress:
-                    on_progress(label, downloaded, total)
+                _emit_progress(downloaded, total)
             fh.flush()
             os.fsync(fh.fileno())
 
+    if cancel_event.is_set():
+        raise cancel_err[0] if cancel_err else ExtensionCancelledError("Cancelled")
     if downloaded == 0:
         raise ValueError(f"Downloaded file is empty: {url}")
     if sha_hasher and sha256 and sha_hasher.hexdigest().lower() != sha256.strip().lower():
@@ -148,6 +169,32 @@ class ExtensionDownloader:
                 raise ValueError(f"Invalid MD5 checksum for {source.filename}: {source.md5}")
             return self.sources_dir / f"md5-{digest}"
         return None
+
+    def clear_cache_sync(self) -> int:
+        """Remove cached extension archives and return total bytes reclaimed."""
+        if not self.sources_dir.is_dir():
+            return 0
+        freed = 0
+        for entry in list(self.sources_dir.iterdir()):
+            try:
+                if entry.is_symlink() or entry.is_file():
+                    if not entry.is_symlink():
+                        freed += entry.stat().st_size
+                    entry.unlink(missing_ok=True)
+                elif entry.is_dir():
+                    for root, _dirs, files in os.walk(entry, followlinks=False):
+                        for fname in files:
+                            p = Path(root) / fname
+                            if not p.is_symlink():
+                                freed += p.stat().st_size
+                    shutil.rmtree(entry, ignore_errors=True)
+            except OSError:
+                continue
+        return freed
+
+    async def clear_cache(self) -> int:
+        """Asynchronously clear cached extension archives and return reclaimed bytes."""
+        return await asyncio.to_thread(self.clear_cache_sync)
 
     async def download_url(
         self,
@@ -184,6 +231,7 @@ class ExtensionDownloader:
                 f"Remote extension download for {label!r} requires a valid SHA-256 checksum"
             )
 
+        loop = asyncio.get_running_loop()
         last_err: Exception | None = None
         for attempt in range(1, retries + 1):
             part_path = dest_path.with_name(f"{dest_path.name}.part")
@@ -193,21 +241,46 @@ class ExtensionDownloader:
                     md5_hasher = hashlib.md5() if (not sha256 and md5) else None
                     downloaded = 0
 
+                    def _flush_batch(
+                        fh_obj: object,
+                        batch_bytes: bytes,
+                        _sha: object = sha_hasher,
+                        _md5: object = md5_hasher,
+                    ) -> None:
+                        fh_obj.write(batch_bytes)  # type: ignore[attr-defined]
+                        if _sha is not None:
+                            _sha.update(batch_bytes)  # type: ignore[attr-defined]
+                        if _md5 is not None:
+                            _md5.update(batch_bytes)  # type: ignore[attr-defined]
+
+                    def _finalize_fh(fh_obj: object) -> None:
+                        fh_obj.flush()  # type: ignore[attr-defined]
+                        os.fsync(fh_obj.fileno())  # type: ignore[attr-defined]
+                        fh_obj.close()  # type: ignore[attr-defined]
+
                     async with client.stream("GET", url, headers=NO_CACHE_HEADERS) as response:  # type: ignore[attr-defined]
                         response.raise_for_status()
                         total = int(response.headers.get("Content-Length") or 0)
-                        with part_path.open("wb") as fh:
+                        fh = await asyncio.to_thread(part_path.open, "wb")
+                        pending = bytearray()
+                        try:
                             async for chunk in response.aiter_bytes(CHUNK_SIZE):
-                                fh.write(chunk)
+                                pending.extend(chunk)
                                 downloaded += len(chunk)
-                                if sha_hasher:
-                                    sha_hasher.update(chunk)
-                                if md5_hasher:
-                                    md5_hasher.update(chunk)
+                                if len(pending) >= _WRITE_BATCH_BYTES:
+                                    batch = bytes(pending)
+                                    pending.clear()
+                                    await asyncio.to_thread(_flush_batch, fh, batch)
                                 if on_progress:
                                     on_progress(label, downloaded, total)
-                            fh.flush()
-                            os.fsync(fh.fileno())
+                            if pending:
+                                batch = bytes(pending)
+                                pending.clear()
+                                await asyncio.to_thread(_flush_batch, fh, batch)
+                            await asyncio.to_thread(_finalize_fh, fh)
+                        except BaseException:
+                            await asyncio.to_thread(fh.close)
+                            raise
 
                     if downloaded == 0:
                         raise ValueError(f"Downloaded file is empty: {url}")
@@ -234,15 +307,22 @@ class ExtensionDownloader:
                         md5=md5,
                         label=label,
                         on_progress=on_progress,
+                        loop=loop,
                     )
 
-                os.replace(part_path, dest_path)
-                fsync_dir(dest_path.parent)
+                def _commit_part(_part: Path = part_path) -> None:
+                    os.replace(_part, dest_path)
+                    fsync_dir(dest_path.parent)
+
+                await asyncio.to_thread(_commit_part)
                 logger.info("Downloaded and verified %s -> %s", label, dest_path)
                 return dest_path
+            except (ExtensionCancelledError, asyncio.CancelledError):
+                await asyncio.to_thread(part_path.unlink, True)
+                raise
             except Exception as exc:
                 last_err = exc
-                part_path.unlink(missing_ok=True)
+                await asyncio.to_thread(part_path.unlink, True)
                 if attempt < retries:
                     logger.warning(
                         "Download attempt %d/%d failed for %s: %s. Retrying in %ss...",

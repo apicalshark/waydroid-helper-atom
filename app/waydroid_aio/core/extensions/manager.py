@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import platform
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from gettext import gettext as _
@@ -36,6 +37,7 @@ from .models import (
     CompatibilityReport,
     ConflictInfo,
     Extension,
+    ExtensionCancelledError,
     ExtensionManagerState,
     InstalledPackage,
     OperationKind,
@@ -105,8 +107,7 @@ _SAFE_BUILD_ENV_KEYS: frozenset[str] = frozenset(
 )
 
 
-class ExtensionCancelledError(RuntimeError):
-    """Raised when an extension operation is cancelled during a safe stage."""
+_BUILD_TIMEOUT_S = float(os.environ.get("WAYDROID_AIO_EXT_BUILD_TIMEOUT_S", "600"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,18 +125,88 @@ class ExtensionOperationState:
     cancel_requested: bool = False
 
 
-def resolve_bwrap_binary(appdir: Path | None = None) -> str | None:
-    """Resolve bundled `$APPDIR/bin/bwrap` before falling back to host `PATH`."""
+def _probe_bwrap_live(binary: str) -> tuple[bool, str]:
+    """Run a live unprivileged namespace probe against `binary`."""
+    true_bin = "/bin/true" if Path("/bin/true").exists() else "/usr/bin/true"
+    if not Path(true_bin).exists():
+        return True, ""
+    cmd = [
+        binary,
+        "--unshare-net",
+        "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--new-session",
+        "--die-with-parent",
+        "--cap-drop",
+        "ALL",
+        "--ro-bind",
+        "/",
+        "/",
+        "--",
+        true_bin,
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5.0,
+        )
+        if proc.returncode == 0:
+            return True, ""
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        return False, detail
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+
+
+def probe_bwrap_binary(
+    appdir: Path | None = None, *, verify_live: bool = True
+) -> tuple[str | None, str]:
+    """Resolve bwrap host-first, optionally running a live namespace probe.
+
+    Host `bwrap` is preferred over bundled `$APPDIR/bin/bwrap` because distributions
+    with AppArmor userns restrictions (e.g. Ubuntu 24.04+) grant user-namespace profiles
+    to `/usr/bin/bwrap`.
+    """
     candidates: list[Path] = []
+    host_bwrap = shutil.which("bwrap")
+    if host_bwrap:
+        candidates.append(Path(host_bwrap))
     if appdir is not None:
         candidates.append(appdir / "bin" / "bwrap")
     env_appdir = os.environ.get("WAYDROID_AIO_APPDIR") or os.environ.get("APPDIR")
     if env_appdir:
         candidates.append(Path(env_appdir) / "bin" / "bwrap")
+
+    seen: set[str] = set()
+    errors: list[str] = []
     for candidate in candidates:
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            return str(candidate)
-    return shutil.which("bwrap")
+        if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+            continue
+        key = str(candidate.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        if not verify_live:
+            return str(candidate), ""
+        ok, err = _probe_bwrap_live(str(candidate))
+        if ok:
+            return str(candidate), ""
+        errors.append(f"{candidate}: {err}")
+
+    if errors:
+        return None, "; ".join(errors)
+    return None, "bubblewrap (bwrap) not found in host PATH or AppImage"
+
+
+def resolve_bwrap_binary(appdir: Path | None = None, *, verify_live: bool = True) -> str | None:
+    """Resolve a working `bwrap` binary (host-first with live namespace probe)."""
+    binary, _reason = probe_bwrap_binary(appdir=appdir, verify_live=verify_live)
+    return binary
 
 
 def build_sandbox_env(raw_env: dict[str, str]) -> dict[str, str]:
@@ -850,6 +921,10 @@ class ExtensionManager:
         self._cancel_requested = False
         self._emit("operation-failed", extension_id, release_id, str(error))
 
+    async def clear_cache(self) -> int:
+        """Clear cached extension archives and return reclaimed bytes."""
+        return await self.downloader.clear_cache()
+
     async def _build_package_fakeroot(
         self,
         extension_id: str,
@@ -858,13 +933,14 @@ class ExtensionManager:
         version: str,
     ) -> tuple[Path, list[str]]:
         """Build an extension recipe in a fail-closed bwrap + fakeroot sandbox."""
-        bwrap_bin = resolve_bwrap_binary(self.bridge.appdir)
+        bwrap_bin, probe_err = await asyncio.to_thread(probe_bwrap_binary, self.bridge.appdir)
         if not bwrap_bin:
+            detail = f" ({probe_err})" if probe_err else ""
             raise RuntimeError(
                 _(
-                    "Bubblewrap (bwrap) is required to build extensions safely. "
-                    "Install bubblewrap on your host or use the official AppImage."
-                )
+                    "Bubblewrap (bwrap) is required to build extensions safely{0}. "
+                    "Install bubblewrap on your host or allow unprivileged user namespaces."
+                ).format(detail)
             )
 
         srcdir = startdir / "src"
@@ -874,10 +950,13 @@ class ExtensionManager:
         archive_path = startdir / archive_name
         manifest_path = startdir / "manifest.json"
 
-        shutil.rmtree(srcdir, ignore_errors=True)
-        shutil.rmtree(pkgdir, ignore_errors=True)
-        srcdir.mkdir(parents=True, exist_ok=True)
-        pkgdir.mkdir(parents=True, exist_ok=True)
+        def _reset_build_dirs() -> None:
+            shutil.rmtree(srcdir, ignore_errors=True)
+            shutil.rmtree(pkgdir, ignore_errors=True)
+            srcdir.mkdir(parents=True, exist_ok=True)
+            pkgdir.mkdir(parents=True, exist_ok=True)
+
+        await asyncio.to_thread(_reset_build_dirs)
 
         build_script = (
             "set -eo pipefail\n"
@@ -912,6 +991,22 @@ class ExtensionManager:
             if shutil.which("fakeroot-sysv", path=base_env.get("PATH", "")):
                 fakeroot_candidates.append("fakeroot-sysv")
 
+        def _verified_appdir_ro_mounts() -> list[Path]:
+            mounts: list[Path] = []
+            appdir = self.bridge.appdir
+            if not appdir.is_dir():
+                return mounts
+            appdir_resolved = appdir.resolve()
+            for sub in ("bin", "lib", "lib64"):
+                cand = appdir / sub
+                if cand.is_dir() and not cand.is_symlink():
+                    try:
+                        if cand.resolve().is_relative_to(appdir_resolved):
+                            mounts.append(cand)
+                    except OSError:
+                        continue
+            return mounts
+
         def _wrap_bwrap(cmd: list[str]) -> list[str]:
             bwrap_cmd = [
                 bwrap_bin,
@@ -921,6 +1016,8 @@ class ExtensionManager:
                 "--unshare-uts",
                 "--new-session",
                 "--die-with-parent",
+                "--cap-drop",
+                "ALL",
                 "--proc",
                 "/proc",
                 "--dev",
@@ -931,8 +1028,8 @@ class ExtensionManager:
             for ro_dir in ("/usr", "/bin", "/lib", "/lib64", "/etc"):
                 if Path(ro_dir).exists():
                     bwrap_cmd.extend(["--ro-bind", ro_dir, ro_dir])
-            if self.bridge.appdir.is_dir():
-                bwrap_cmd.extend(["--ro-bind", str(self.bridge.appdir), str(self.bridge.appdir)])
+            for app_mount in _verified_appdir_ro_mounts():
+                bwrap_cmd.extend(["--ro-bind", str(app_mount), str(app_mount)])
             bwrap_cmd.extend(["--bind", str(startdir), str(startdir)])
             bwrap_cmd.extend(["--chdir", str(startdir), "--", *cmd])
             return bwrap_cmd
@@ -959,40 +1056,87 @@ class ExtensionManager:
                 env=build_sandbox_env(raw_env),
             )
             self._active_build_proc = proc
-            try:
-                assert proc.stdout is not None
-                async for raw_line in proc.stdout:
+
+            async def _drain_and_wait(_proc: asyncio.subprocess.Process = proc) -> int:
+                assert _proc.stdout is not None
+                async for raw_line in _proc.stdout:
                     self._emit_log(
                         extension_id,
                         raw_line.decode("utf-8", errors="replace").rstrip("\r\n"),
                     )
-                last_rc = await proc.wait()
+                return await _proc.wait()
+
+            try:
+                last_rc = await asyncio.wait_for(_drain_and_wait(), timeout=_BUILD_TIMEOUT_S)
+            except TimeoutError as exc:
+                raise RuntimeError(
+                    _("Package build timed out after {0}s").format(int(_BUILD_TIMEOUT_S))
+                ) from exc
             finally:
                 self._active_build_proc = None
+                if proc.returncode is None:
+                    try:
+                        proc.terminate()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=3.0)
+                    except TimeoutError:
+                        try:
+                            proc.kill()
+                        except ProcessLookupError:
+                            pass
+                        await proc.wait()
             self._check_safe_cancel()
             if last_rc == 0:
                 break
-            shutil.rmtree(srcdir, ignore_errors=True)
-            shutil.rmtree(pkgdir, ignore_errors=True)
-            srcdir.mkdir(parents=True, exist_ok=True)
-            pkgdir.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(_reset_build_dirs)
 
         if last_rc != 0:
             raise RuntimeError(_("Package build failed with exit code {0}").format(last_rc))
-        if not archive_path.is_file():
+        if not archive_path.is_file() or archive_path.is_symlink():
             raise FileNotFoundError(f"Built package archive missing: {archive_path}")
 
         def _write_manifest() -> list[str]:
-            # Derive manifest directly from staged pkgdir without re-decompressing the tarball.
+            # Validate pkgdir against symlinks and escaping symlink targets before accepting output.
+            if pkgdir.is_symlink() or not pkgdir.is_dir():
+                raise ValueError(f"Invalid pkgdir after build: {pkgdir}")
+            pkg_resolved = pkgdir.resolve()
             files: list[str] = []
             for root_dir, _dirnames, filenames in os.walk(pkgdir, followlinks=False):
                 root_path = Path(root_dir)
                 for fname in filenames:
-                    rel = (root_path / fname).relative_to(pkgdir).as_posix()
+                    entry_path = root_path / fname
+                    if entry_path.is_symlink():
+                        link_target = os.readlink(entry_path)
+                        resolved_target = (
+                            (entry_path.parent / link_target).resolve()
+                            if not os.path.isabs(link_target)
+                            else Path(link_target).resolve()
+                        )
+                        if os.path.isabs(link_target) or not resolved_target.is_relative_to(
+                            pkg_resolved
+                        ):
+                            raise ValueError(
+                                f"Symlink in pkgdir escapes package root: {entry_path} -> {link_target}"
+                            )
+                    rel = entry_path.relative_to(pkgdir).as_posix()
                     files.append(rel)
                 for dname in _dirnames:
                     candidate = root_path / dname
                     if candidate.is_symlink():
+                        link_target = os.readlink(candidate)
+                        resolved_target = (
+                            (candidate.parent / link_target).resolve()
+                            if not os.path.isabs(link_target)
+                            else Path(link_target).resolve()
+                        )
+                        if os.path.isabs(link_target) or not resolved_target.is_relative_to(
+                            pkg_resolved
+                        ):
+                            raise ValueError(
+                                f"Directory symlink in pkgdir escapes package root: {candidate} -> {link_target}"
+                            )
                         files.append(candidate.relative_to(pkgdir).as_posix())
             files.sort()
             atomic_write_json(manifest_path, {"files": files})
@@ -1040,16 +1184,16 @@ class ExtensionManager:
             if steps:
                 tx_dir = self.cache_dir / "extensions_v2" / "tx"
                 tx_dir.mkdir(parents=True, exist_ok=True)
-                with tempfile.NamedTemporaryFile(
-                    mode="w", suffix=".json", dir=tx_dir, encoding="utf-8"
-                ) as plan_fh:
-                    json.dump(plan_payload, plan_fh)
-                    plan_fh.flush()
+                plan_path = tx_dir / f"plan-{uuid.uuid4().hex}.json"
+                try:
+                    await asyncio.to_thread(atomic_write_json, plan_path, plan_payload)
                     output = await self.bridge.run_ext_tx(
                         self.instance_cfg.id,
                         self.instance_cfg.slot,
-                        Path(plan_fh.name),
+                        plan_path,
                     )
+                finally:
+                    await asyncio.to_thread(plan_path.unlink, True)
                 start, end = host_progress_range
                 for line in output.splitlines():
                     self._emit_log(extension_id, line)
