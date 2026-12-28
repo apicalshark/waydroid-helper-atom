@@ -25,6 +25,7 @@ class MacroEntry:
     infinite_loop: bool = False
     interval_ms: int = 0
     recording: dict[str, Any] | None = None
+    hotkey: str = ""
 
     @property
     def step_count(self) -> int:
@@ -42,6 +43,8 @@ class MacroEntry:
             "infinite_loop": bool(self.infinite_loop),
             "interval_ms": max(0, int(self.interval_ms)),
         }
+        if self.hotkey:
+            payload["hotkey"] = self.hotkey
         if isinstance(self.recording, dict):
             payload["recording"] = self.recording
         return payload
@@ -58,6 +61,7 @@ class MacroEntry:
         speed = max(0.25, min(4.0, float(raw.get("speed", 1.0))))
         infinite_loop = bool(raw.get("infinite_loop", False))
         interval_ms = max(0, int(raw.get("interval_ms", 0)))
+        hotkey = str(raw.get("hotkey") or "").strip()
         raw_rec = raw.get("recording")
         recording = (
             raw_rec
@@ -75,6 +79,7 @@ class MacroEntry:
             infinite_loop=infinite_loop,
             interval_ms=interval_ms,
             recording=recording,
+            hotkey=hotkey,
         )
 
 

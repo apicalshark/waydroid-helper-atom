@@ -52,7 +52,7 @@ bash tests/test-fs-guard.sh
 # Python lint, formatting, and headless core type checks
 ruff check
 ruff format --check
-mypy app/waydroid_aio/core
+mypy
 
 # Shell lint, syntax checks, and C launcher syntax check
 shellcheck docker/build-in-docker.sh packaging/make-aio-appimage.sh tests/test-fs-guard.sh runtime/AppRun runtime/waydroid-aio-bridge

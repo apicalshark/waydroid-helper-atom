@@ -18,9 +18,27 @@ indent-style = "space"
 python_version = "3.12"
 mypy_path = "app"
 explicit_package_bases = true
-files = ["app/waydroid_aio/core"]
+files = ["app/waydroid_aio", "runtime/waydroid-aio-xapk"]
 warn_redundant_casts = true
 
 [[tool.mypy.overrides]]
-module = ["httpx", "httpx.*", "yaml", "yaml.*"]
+module = ["httpx", "httpx.*", "yaml", "yaml.*", "gi", "gi.*", "cairo", "cairo.*"]
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = [
+    "waydroid_aio.engine.core.handler.default.default_key_handler",
+    "waydroid_aio.engine.core.key_system",
+    "waydroid_aio.engine.input_event_factory",
+    "waydroid_aio.engine.input_recording",
+    "waydroid_aio.engine.widgets.base.base_widget",
+    "waydroid_aio.engine.widgets.base.mode_layout",
+    "waydroid_aio.engine.widgets.components.directional_pad",
+    "waydroid_aio.engine.widgets.components.fire",
+    "waydroid_aio.engine.widgets.components.gestures",
+    "waydroid_aio.engine.widgets.components.macro",
+    "waydroid_aio.engine.widgets.components.repeated_click",
+    "waydroid_aio.engine.widgets.components.skill_casting",
+    "waydroid_aio.engine.widgets.decorators.editable_session",
+]
+ignore_errors = true

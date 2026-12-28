@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import math
 from gettext import gettext as _
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import gi
 
@@ -310,7 +310,7 @@ class MappingWindowBase(Adw.ApplicationWindow):
 
     def _setup_notification_overlay(self, overlay: Gtk.Overlay) -> None:
         self._notification_fade_out_timer = 0
-        self._notification_animation = None
+        self._notification_animation: Any = None
         self.notification_label = Gtk.Label.new("")
         self.notification_label.set_name("mode-notification-label")
         self.notification_label.set_wrap(True)

@@ -562,7 +562,7 @@ class ExtensionView(Adw.PreferencesPage):
             ordered = self._sort_featured_first(extensions)
             filtered: list[Extension] = []
             for ext in ordered:
-                if self._selected_category and ext.category_id != self._selected_category:
+                if self._selected_category and ext.category != self._selected_category:
                     continue
                 if self._search_query:
                     haystack = f"{ext.name} {ext.id} {ext.summary}".casefold()

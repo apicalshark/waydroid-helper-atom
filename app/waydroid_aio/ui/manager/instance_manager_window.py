@@ -538,7 +538,8 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
     def _refresh_image_pool_ui(self) -> None:
         info = self.store.get_image_pool_info()
         ready = bool(info["ready"])
-        total_mb = int(info["total_size"]) / (1024 * 1024)
+        raw_size = info["total_size"]
+        total_mb = (int(raw_size) if isinstance(raw_size, (int, float, str)) else 0) / (1024 * 1024)
         size_str = f"{total_mb / 1024:.2f} GB" if total_mb >= 1024 else f"{total_mb:.0f} MB"
         variant = str(info["variant"])
 
@@ -735,12 +736,19 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
 
         for cfg in instances:
             running, ip = self._running_map.get(cfg.id, (False, None))
+
+            def _start_one(c: InstanceConfig) -> None:
+                asyncio.create_task(self.start_instances([c]))
+
+            def _stop_one(c: InstanceConfig) -> None:
+                asyncio.create_task(self.stop_instance(c))
+
             row = InstanceRow(
                 cfg,
                 running=running,
                 ip_address=ip,
-                on_start=lambda c: asyncio.create_task(self.start_instances([c])),
-                on_stop=lambda c: asyncio.create_task(self.stop_instance(c)),
+                on_start=_start_one,
+                on_stop=_stop_one,
                 on_open_window=self.launch_emulator_window,
                 on_settings=self.open_instance_settings,
                 on_clone=lambda c: self.open_new_instance_dialog(clone_source=c),
@@ -1400,9 +1408,9 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             return
 
         if not getattr(self, "_initial_probe_done", False):
-            pending = getattr(self, "_pending_open_packages", None)
+            pending: list[Path] | None = getattr(self, "_pending_open_packages", None)
             if pending is None:
-                self._pending_open_packages = []
+                self._pending_open_packages: list[Path] = []
                 pending = self._pending_open_packages
             pending.extend(packages)
             self.show_toast(_("Checking running Android Instances before installing…"))

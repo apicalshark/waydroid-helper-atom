@@ -86,8 +86,8 @@ jobs:
       - name: Run Ruff format check
         run: ruff format --check
 
-      - name: Run Mypy on headless core layer
-        run: mypy app/waydroid_aio/core
+      - name: Run Mypy type checks
+        run: mypy
 
       - name: Run ShellCheck on shell scripts
         run: |
@@ -142,7 +142,7 @@ jobs:
     name: Arch Container AppImage Build
     needs: [test, lint-and-syntax, changes]
     if: >-
-      always() &&
+      !cancelled() &&
       needs.test.result == 'success' &&
       needs.lint-and-syntax.result == 'success' &&
       (github.event_name != 'pull_request' || needs.changes.outputs.packaging == 'true')
