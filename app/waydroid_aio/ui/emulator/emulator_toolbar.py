@@ -117,10 +117,20 @@ class EmulatorToolbar:
             tooltip_text=_("Eco Mode — Throttle CPU & Mute Audio"),
             focus_on_click=False,
         )
-        self.eco_button.connect(
+        self._eco_handler = self.eco_button.connect(
             "toggled", lambda btn: asyncio.create_task(window.set_eco_mode(btn.get_active()))
         )
         self.header.pack_end(self.eco_button)
+
+        self.mute_button = Gtk.ToggleButton(
+            icon_name="audio-volume-high-symbolic",
+            tooltip_text=_("Mute / Unmute Audio"),
+            focus_on_click=False,
+        )
+        self._mute_handler = self.mute_button.connect(
+            "toggled", lambda btn: asyncio.create_task(window.set_audio_muted(btn.get_active()))
+        )
+        self.header.pack_end(self.mute_button)
 
         self.record_pill = Gtk.Button(
             label=_("Stop Recording"),
@@ -195,6 +205,19 @@ class EmulatorToolbar:
 
     def open_sync_popover(self) -> None:
         GLib.idle_add(lambda: (self.sync_popover.popup(), GLib.SOURCE_REMOVE)[1])
+
+    def set_eco_state(self, enabled: bool) -> None:
+        with self.eco_button.handler_block(self._eco_handler):
+            self.eco_button.set_active(bool(enabled))
+
+    def set_mute_state(self, muted: bool) -> None:
+        is_muted = bool(muted)
+        with self.mute_button.handler_block(self._mute_handler):
+            self.mute_button.set_active(is_muted)
+        self.mute_button.set_icon_name(
+            "audio-volume-muted-symbolic" if is_muted else "audio-volume-high-symbolic"
+        )
+        self.mute_button.set_tooltip_text(_("Unmute Audio") if is_muted else _("Mute Audio"))
 
     def set_sync_indicator(self, active: bool, count: int) -> None:
         if active:

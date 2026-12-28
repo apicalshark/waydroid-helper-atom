@@ -1,0 +1,293 @@
+"""Headless per-instance GPS state, shared favorites, and GPX/KML route playback (zero GTK)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import xml.etree.ElementTree as ET
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from .atomic_fs import atomic_write_json, backup_corrupt_file
+from .log import logger
+
+
+@dataclass(frozen=True)
+class StoredPlace:
+    """Serializable GPS place entry used for per-instance history and shared favorites."""
+
+    name: str
+    latitude: float
+    longitude: float
+    altitude: float = 0.0
+    speed: float = 0.0
+    bearing: float = 0.0
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> StoredPlace:
+        return cls(
+            name=str(data.get("name", "")),
+            latitude=float(data.get("latitude", 0.0)),  # type: ignore[arg-type]
+            longitude=float(data.get("longitude", 0.0)),  # type: ignore[arg-type]
+            altitude=float(data.get("altitude", 0.0)),  # type: ignore[arg-type]
+            speed=float(data.get("speed", 0.0)),  # type: ignore[arg-type]
+            bearing=float(data.get("bearing", 0.0)),  # type: ignore[arg-type]
+        )
+
+
+class InstanceLocationStore:
+    """Per-instance JSON storage for virtual GPS enabled state and history."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+
+    def load(self) -> tuple[bool, list[StoredPlace]]:
+        if not self.path.is_file():
+            return False, []
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("Location state root must be a JSON object")
+            enabled = bool(raw.get("enabled", False))
+            items = raw.get("history", [])
+            history: list[StoredPlace] = []
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, dict):
+                        try:
+                            history.append(StoredPlace.from_dict(item))
+                        except (TypeError, ValueError):
+                            continue
+            return enabled, history
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            backup = backup_corrupt_file(self.path)
+            logger.warning("Corrupt location state %s (%s); backup=%s", self.path, exc, backup)
+            return False, []
+
+    def save(self, enabled: bool, history: list[StoredPlace]) -> None:
+        payload = {
+            "enabled": bool(enabled),
+            "history": [p.to_dict() for p in history[:20]],
+        }
+        atomic_write_json(self.path, payload)
+
+
+class LocationFavoritesStore:
+    """Shared named GPS favorites persisted under `<aio_home>/location-favorites.json`."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+
+    def list_favorites(self) -> list[StoredPlace]:
+        if not self.path.is_file():
+            return []
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(raw, list):
+                raise ValueError("Favorites root must be a JSON array")
+            result: list[StoredPlace] = []
+            for item in raw:
+                if isinstance(item, dict):
+                    try:
+                        result.append(StoredPlace.from_dict(item))
+                    except (TypeError, ValueError):
+                        continue
+            return result
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            backup = backup_corrupt_file(self.path)
+            logger.warning("Corrupt location favorites %s (%s); backup=%s", self.path, exc, backup)
+            return []
+
+    def add_favorite(self, place: StoredPlace) -> list[StoredPlace]:
+        label = place.name.strip() or f"{place.latitude:.4f}, {place.longitude:.4f}"
+        entry = StoredPlace(
+            name=label,
+            latitude=place.latitude,
+            longitude=place.longitude,
+            altitude=place.altitude,
+            speed=place.speed,
+            bearing=place.bearing,
+        )
+        existing = [
+            f
+            for f in self.list_favorites()
+            if f.name.casefold() != label.casefold()
+            and (round(f.latitude, 6), round(f.longitude, 6))
+            != (round(entry.latitude, 6), round(entry.longitude, 6))
+        ]
+        updated = [entry, *existing]
+        atomic_write_json(self.path, [p.to_dict() for p in updated])
+        return updated
+
+    def remove_favorite(self, name: str) -> list[StoredPlace]:
+        target = name.strip().casefold()
+        updated = [f for f in self.list_favorites() if f.name.strip().casefold() != target]
+        atomic_write_json(self.path, [p.to_dict() for p in updated])
+        return updated
+
+
+@dataclass(frozen=True)
+class RouteWaypoint:
+    """One waypoint parsed from a GPX or KML route file."""
+
+    latitude: float
+    longitude: float
+    altitude: float = 0.0
+
+
+def _haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    r = 6371000.0
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+
+
+def _bearing_degrees(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dl = math.radians(lon2 - lon1)
+    y = math.sin(dl) * math.cos(p2)
+    x = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
+    return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+
+
+def parse_gpx_kml(path: Path) -> list[RouteWaypoint]:
+    """Parse waypoints from a GPX or KML file into validated `RouteWaypoint` entries."""
+    raw = Path(path).read_bytes()
+    if b"<!ENTITY" in raw.upper() or b"<!DOCTYPE" in raw.upper():
+        raise ValueError("Refusing to parse XML file containing DOCTYPE/ENTITY declarations.")
+    try:
+        root = ET.fromstring(raw)
+    except ET.ParseError as exc:
+        raise ValueError(f"Invalid GPX/KML XML: {exc}") from exc
+
+    points: list[RouteWaypoint] = []
+    # GPX: <trkpt lat="..." lon="..."><ele>...</ele></trkpt>, <rtept>, <wpt>
+    for elem in root.iter():
+        tag = elem.tag.rsplit("}", 1)[-1].lower()
+        if tag in ("trkpt", "rtept", "wpt"):
+            lat_s = elem.attrib.get("lat")
+            lon_s = elem.attrib.get("lon")
+            if lat_s is None or lon_s is None:
+                continue
+            try:
+                lat = float(lat_s)
+                lon = float(lon_s)
+            except ValueError:
+                continue
+            alt = 0.0
+            for child in elem:
+                if child.tag.rsplit("}", 1)[-1].lower() == "ele" and child.text:
+                    try:
+                        alt = float(child.text.strip())
+                    except ValueError:
+                        alt = 0.0
+                    break
+            if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+                points.append(RouteWaypoint(lat, lon, alt))
+        elif tag == "coordinates" and elem.text:
+            # KML: lon,lat[,alt] separated by whitespace
+            for token in elem.text.strip().split():
+                parts = token.split(",")
+                if len(parts) < 2:
+                    continue
+                try:
+                    lon = float(parts[0])
+                    lat = float(parts[1])
+                    alt = float(parts[2]) if len(parts) >= 3 and parts[2] else 0.0
+                except ValueError:
+                    continue
+                if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+                    points.append(RouteWaypoint(lat, lon, alt))
+
+    if not points:
+        raise ValueError("No valid GPS waypoints found in route file.")
+    return points
+
+
+class RoutePlaybackController:
+    """Async GPX/KML route playback with configurable speed (m/s) and loop."""
+
+    def __init__(
+        self,
+        on_point: Callable[[StoredPlace], Awaitable[None]],
+        *,
+        on_progress: Callable[[int, int, bool], None] | None = None,
+    ) -> None:
+        self._on_point = on_point
+        self._on_progress = on_progress
+        self._task: asyncio.Task[None] | None = None
+        self.waypoints: list[RouteWaypoint] = []
+        self.speed_mps: float = 5.0
+        self.loop: bool = False
+
+    @property
+    def is_playing(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    def load_file(self, path: Path) -> list[RouteWaypoint]:
+        self.waypoints = parse_gpx_kml(path)
+        return self.waypoints
+
+    def start(self, *, speed_mps: float | None = None, loop: bool | None = None) -> None:
+        if not self.waypoints:
+            raise ValueError("Load a GPX or KML route first.")
+        if speed_mps is not None:
+            self.speed_mps = max(0.5, float(speed_mps))
+        if loop is not None:
+            self.loop = bool(loop)
+        self.stop()
+        self._task = asyncio.create_task(self._run())
+
+    def stop(self) -> None:
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
+        self._task = None
+        if callable(self._on_progress):
+            self._on_progress(0, len(self.waypoints), False)
+
+    async def _run(self) -> None:
+        total = len(self.waypoints)
+        try:
+            while True:
+                for idx, wp in enumerate(self.waypoints):
+                    next_wp = self.waypoints[idx + 1] if idx + 1 < total else wp
+                    bearing = (
+                        _bearing_degrees(
+                            wp.latitude, wp.longitude, next_wp.latitude, next_wp.longitude
+                        )
+                        if idx + 1 < total
+                        else 0.0
+                    )
+                    place = StoredPlace(
+                        name=f"Route #{idx + 1}",
+                        latitude=wp.latitude,
+                        longitude=wp.longitude,
+                        altitude=wp.altitude,
+                        speed=self.speed_mps,
+                        bearing=bearing,
+                    )
+                    await self._on_point(place)
+                    if callable(self._on_progress):
+                        self._on_progress(idx + 1, total, True)
+                    if idx + 1 < total:
+                        dist = _haversine_meters(
+                            wp.latitude, wp.longitude, next_wp.latitude, next_wp.longitude
+                        )
+                        delay = max(0.1, min(10.0, dist / max(0.5, self.speed_mps)))
+                        await asyncio.sleep(delay)
+                if not self.loop:
+                    break
+                await asyncio.sleep(0.5)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._task = None
+            if callable(self._on_progress):
+                self._on_progress(0, total, False)

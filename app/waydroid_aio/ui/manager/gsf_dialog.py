@@ -16,6 +16,7 @@ from gi.repository import Adw, Gdk, Gtk
 from waydroid_aio.core.gsf_service import (
     GsfError,
     GsfErrorKind,
+    GsfRecoveryAction,
     clear_google_services,
     prepare_gsf_instance,
     retrieve_gsf_id,
@@ -34,16 +35,30 @@ class GsfDialog(Adw.Dialog):
         parent: Gtk.Window,
         service: InstanceService,
         *,
+        instance_name: str | None = None,
+        instance_cfg=None,
+        bridge=None,
         instances: list[tuple[str, InstanceService]] | None = None,
+        on_start_instance=None,
+        on_open_emulator=None,
+        on_open_extensions=None,
+        on_open_diagnostics=None,
     ) -> None:
         super().__init__(
             title=_("Retrieve GSF ID"),
             content_width=460,
-            content_height=400,
+            content_height=420,
         )
         self._parent = parent
         self.service = service
+        self._instance_name = instance_name or service.instance_id
+        self._instance_cfg = instance_cfg
+        self._bridge = bridge
         self._instances = instances or []
+        self._on_start_instance = on_start_instance
+        self._on_open_emulator = on_open_emulator
+        self._on_open_extensions = on_open_extensions
+        self._on_open_diagnostics = on_open_diagnostics
         self.gsf_id: str | None = None
         self._current_task: asyncio.Task[None] | None = None
 
@@ -75,7 +90,7 @@ class GsfDialog(Adw.Dialog):
             description=_(
                 "Retrieve the Google Services Framework (GSF) Android ID for Android Instance "
                 "'{instance}' so you can register it with Google."
-            ).format(instance=self.service.instance_id),
+            ).format(instance=self._instance_name),
         )
         outer = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
@@ -102,13 +117,14 @@ class GsfDialog(Adw.Dialog):
             def _on_pick(row: Adw.ComboRow, _pspec) -> None:
                 idx = row.get_selected()
                 if 0 <= idx < len(self._instances):
-                    _label, svc = self._instances[idx]
+                    label, svc = self._instances[idx]
                     self.service = svc
+                    self._instance_name = label
                     self._start_page.set_description(
                         _(
                             "Retrieve the Google Services Framework (GSF) Android ID for Android Instance "
                             "'{instance}' so you can register it with Google."
-                        ).format(instance=self.service.instance_id)
+                        ).format(instance=self._instance_name)
                     )
 
             picker.connect("notify::selected", _on_pick)
@@ -239,22 +255,48 @@ class GsfDialog(Adw.Dialog):
             icon_name="dialog-error-symbolic",
             title=_("Could Not Retrieve GSF ID"),
         )
-        btn_box = Gtk.Box(
+        self._error_actions_box = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=8,
             halign=Gtk.Align.CENTER,
         )
-        retry_btn = Gtk.Button(label=_("Retry"))
-        retry_btn.add_css_class("suggested-action")
-        retry_btn.connect("clicked", self._on_start_clicked)
-        btn_box.append(retry_btn)
+        self._rebuild_error_actions((GsfRecoveryAction.RETRY,))
+        self.error_page.set_child(self._error_actions_box)
+        return self.error_page
+
+    def _rebuild_error_actions(self, actions: tuple[GsfRecoveryAction, ...]) -> None:
+        while child := self._error_actions_box.get_first_child():
+            self._error_actions_box.remove(child)
+
+        primary_added = False
+        for action in actions:
+            btn: Gtk.Button | None = None
+            if action == GsfRecoveryAction.RETRY:
+                btn = Gtk.Button(label=_("Retry"))
+                btn.connect("clicked", self._on_start_clicked)
+            elif action == GsfRecoveryAction.START_INSTANCE and callable(self._on_start_instance):
+                btn = Gtk.Button(label=_("Start Instance"))
+                btn.connect("clicked", lambda *_: (self.close(), self._on_start_instance()))
+            elif action == GsfRecoveryAction.OPEN_EMULATOR and callable(self._on_open_emulator):
+                btn = Gtk.Button(label=_("Open Emulator Window"))
+                btn.connect("clicked", lambda *_: (self.close(), self._on_open_emulator()))
+            elif action == GsfRecoveryAction.OPEN_EXTENSIONS and callable(self._on_open_extensions):
+                btn = Gtk.Button(label=_("Open Extensions"))
+                btn.connect("clicked", lambda *_: (self.close(), self._on_open_extensions()))
+            elif action == GsfRecoveryAction.OPEN_DIAGNOSTICS and callable(
+                self._on_open_diagnostics
+            ):
+                btn = Gtk.Button(label=_("Diagnostics…"))
+                btn.connect("clicked", lambda *_: (self.close(), self._on_open_diagnostics()))
+            if btn is not None:
+                if not primary_added:
+                    btn.add_css_class("suggested-action")
+                    primary_added = True
+                self._error_actions_box.append(btn)
 
         close_btn = Gtk.Button(label=_("Close"))
         close_btn.connect("clicked", lambda *_: self.close())
-        btn_box.append(close_btn)
-
-        self.error_page.set_child(btn_box)
-        return self.error_page
+        self._error_actions_box.append(close_btn)
 
     def _show_toast(self, message: str) -> None:
         self._toast_overlay.add_toast(Adw.Toast.new(message))
@@ -269,6 +311,8 @@ class GsfDialog(Adw.Dialog):
             self.progress_label.set_label(_("Checking Android Instance session…"))
             await prepare_gsf_instance(
                 self.service,
+                bridge=self._bridge,
+                instance_cfg=self._instance_cfg,
                 on_status=lambda msg: self.progress_label.set_label(msg),
             )
             self.progress_label.set_label(_("Querying Google Services Framework database…"))
@@ -290,11 +334,15 @@ class GsfDialog(Adw.Dialog):
             self.error_page.set_icon_name(icon_map.get(exc.kind, "dialog-error-symbolic"))
             desc = f"{exc}\n\n{exc.remediation}" if exc.remediation else str(exc)
             self.error_page.set_description(desc)
+            self._rebuild_error_actions(exc.recovery_actions)
             self.stack.set_visible_child_name("error")
         except Exception as exc:
             logger.error("Failed to retrieve GSF ID: %s", exc)
             self.error_page.set_icon_name("dialog-error-symbolic")
             self.error_page.set_description(str(exc))
+            self._rebuild_error_actions(
+                (GsfRecoveryAction.RETRY, GsfRecoveryAction.OPEN_DIAGNOSTICS)
+            )
             self.stack.set_visible_child_name("error")
         finally:
             self._current_task = None

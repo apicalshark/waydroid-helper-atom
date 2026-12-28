@@ -66,10 +66,18 @@ class EmulatorTools:
             instance_id if instance_id is not None else getattr(session, "instance_id", None)
         )
         resolved_slot = slot if slot is not None else getattr(session, "slot", None)
+        store = getattr(window, "store", None)
+        cfg = getattr(window, "instance_config", None)
+        aio_home = getattr(store, "aio_home", None)
+        inst_dir = (
+            cfg.instance_dir(aio_home) if (cfg is not None and aio_home is not None) else None
+        )
         self.location = VirtualLocation(
             window.preferences,
             instance_id=resolved_instance_id,
             slot=resolved_slot,
+            instance_dir=inst_dir,
+            aio_home=aio_home,
         )
         self.location_window = None
         self.record_task = None
@@ -163,6 +171,10 @@ class EmulatorTools:
         self.pick_file(_("Install App Package"), patterns, self._install)
 
     async def _install(self, path: Path):
+        coordinator = getattr(self.window, "transfer_coordinator", None)
+        if coordinator is not None:
+            await coordinator.install_package(path)
+            return
         await install_app_package(self.serial, path)
         self.window.show_notification(_("Package installed"))
 

@@ -14,6 +14,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk
 from waydroid_aio.build_features import GAMEPAD
 from waydroid_aio.core.boot_state import BootPhase, BootState, BootStateMachine, RecoveryAction
 from waydroid_aio.core.bridge_client import BridgeClient
+from waydroid_aio.core.eco_mode import EcoModeController, apply_fps_limit
 from waydroid_aio.core.extensions.repository import ExtensionRepository
 from waydroid_aio.core.host import bundled_tool_path
 from waydroid_aio.core.instance_service import SessionState
@@ -246,6 +247,15 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         frame.add_overlay(self.perf_hud)
 
         self._eco_mode = False
+        self.eco_controller = EcoModeController(
+            bridge=self.bridge,
+            slot=self.slot,
+            get_limits=lambda: (
+                self.instance_config.cpu_cores if self.instance_config is not None else None,
+                self.instance_config.ram_limit_mb if self.instance_config is not None else None,
+            ),
+            get_serial=lambda: getattr(self.scrcpy_lifecycle.adb_helper, "serial", None),
+        )
         self._clipboard_sync_enabled = bool(
             self.instance_config.clipboard_sync if self.instance_config is not None else True
         )
@@ -261,13 +271,19 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         from waydroid_aio.core.transfer_coordinator import TransferCoordinator
 
         self._pending_open_packages: list[Path] = []
+        self._transfer_banner_task_id: str | None = None
+        self._transfer_banner_mode: str = "none"
         self.transfer_coordinator = TransferCoordinator(
             get_serial=lambda: getattr(self.scrcpy_lifecycle.adb_helper, "serial", None)
         )
+        self.transfer_coordinator.on("changed", self._sync_transfer_banner)
+        self.transfer_coordinator.on("completed", self._on_transfer_completed)
+        self.transfer_coordinator.on("failed", self._on_transfer_failed)
         self.drop_zone = DropZoneOverlay(
             get_serial=lambda: getattr(self.scrcpy_lifecycle.adb_helper, "serial", None),
             notify=self.show_notification,
             coordinator=self.transfer_coordinator,
+            owns_toasts=False,
         )
         self.drop_zone.attach_to(frame)
         frame.add_overlay(self.drop_zone)
@@ -290,8 +306,12 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         motion.connect("motion", self._reveal_fullscreen_control)
         frame.add_controller(motion)
 
+        self.transfer_banner = Adw.Banner(revealed=False)
+        self.transfer_banner.connect("button-clicked", self._on_transfer_banner_action)
+
         toolbar_view = Adw.ToolbarView()
         toolbar_view.add_top_bar(self.toolbar.widget)
+        toolbar_view.add_top_bar(self.transfer_banner)
         toolbar_view.set_content(frame)
 
         decoration = Gtk.Overlay()
@@ -517,7 +537,15 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         gps_task: asyncio.Task[None] | None = None
         try:
             self.boot_state.transition(BootPhase.STARTING_BRIDGE)
+            await self.bridge.register_lease()
             status = await self.session.status()
+            if status.state != SessionState.RUNNING:
+                cfg = self.instance_config or InstanceConfig(
+                    id=self.instance_id, name=self.instance_name, slot=self.slot
+                )
+                await self.bridge.ensure_instance(cfg)
+                await self.bridge.register_lease()
+                status = await self.session.status()
             self.boot_state.transition(BootPhase.WAITING_ANDROID)
             if (
                 status.state == SessionState.RUNNING
@@ -537,6 +565,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 raise RuntimeError(_("Could not connect the Android input controls over ADB."))
             await asyncio.wait_for(self.server.connected_event.wait(), 20)
             self.boot_state.transition(BootPhase.READY)
+            asyncio.create_task(self._reapply_saved_instance_limits(service.adb_helper.serial))
             if self._pending_open_packages:
                 queued = list(self._pending_open_packages)
                 self._pending_open_packages.clear()
@@ -976,8 +1005,11 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
                 instance_cfg=self.instance_config,
                 store=self.store,
                 bridge=self.bridge,
+                is_running=True,
+                get_serial=lambda: getattr(self.scrcpy_lifecycle.adb_helper, "serial", None),
                 on_display_mode_saved=self._persist_display_mode_to_store,
                 on_clipboard_sync_changed=self._set_clipboard_sync_enabled,
+                on_instance_updated=self._on_instance_config_updated,
             )
             self.device_settings = dialog
             dialog.connect("closed", lambda *_: setattr(self, "device_settings", None))
@@ -985,6 +1017,76 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         if page:
             self.device_settings.stack.set_visible_child_name(page)
         self.device_settings.present(self)
+
+    def _on_instance_config_updated(self, updated: InstanceConfig) -> None:
+        self.instance_config = updated
+        self.instance_name = updated.name
+        self.set_title(self._window_title())
+
+    async def _reapply_saved_instance_limits(self, serial: str) -> None:
+        cfg = self.store.get(self.instance_id) or self.instance_config
+        if cfg is None:
+            return
+        self.instance_config = cfg
+        if cfg.cpu_cores or cfg.ram_limit_mb:
+            try:
+                await self.bridge.apply_limits(
+                    self.slot,
+                    cpu_cores=cfg.cpu_cores,
+                    ram_mb=cfg.ram_limit_mb,
+                    eco=self._eco_mode,
+                )
+            except Exception as exc:
+                logger.warning("Could not reapply saved CPU/RAM limits on boot: %s", exc)
+        if cfg.fps_limit and cfg.fps_limit > 0:
+            ok, msg = await apply_fps_limit(serial, cfg.fps_limit)
+            if not ok:
+                logger.debug("Saved FPS limit %s not applied: %s", cfg.fps_limit, msg)
+
+    def _sync_transfer_banner(self) -> None:
+        active = self.transfer_coordinator.active_tasks
+        if active:
+            task = active[0]
+            self._transfer_banner_task_id = task.id
+            self._transfer_banner_mode = "cancel"
+            suffix = f" (+{len(active) - 1} queued)" if len(active) > 1 else ""
+            self.transfer_banner.set_title(f"{task.label}{suffix}")
+            self.transfer_banner.set_button_label(_("Cancel"))
+            self.transfer_banner.set_revealed(True)
+            return
+        failed = self.transfer_coordinator.failed_tasks
+        if failed:
+            task = failed[-1]
+            self._transfer_banner_task_id = task.id
+            self._transfer_banner_mode = "dismiss"
+            self.transfer_banner.set_title(
+                _("Transfer failed: {label} — {err}").format(label=task.label, err=task.error)
+            )
+            self.transfer_banner.set_button_label(_("Dismiss"))
+            self.transfer_banner.set_revealed(True)
+            return
+        self._transfer_banner_task_id = None
+        self._transfer_banner_mode = "none"
+        self.transfer_banner.set_revealed(False)
+
+    def _on_transfer_banner_action(self, *_args) -> None:
+        if self._transfer_banner_mode == "cancel" and self._transfer_banner_task_id:
+            self.transfer_coordinator.cancel_task(self._transfer_banner_task_id)
+        elif self._transfer_banner_mode == "dismiss":
+            self.transfer_banner.set_revealed(False)
+
+    def _on_transfer_completed(self, task) -> None:
+        if task.kind == "install_pkg":
+            self.show_notification(_("Installed {name}").format(name=Path(task.source).name))
+        elif task.kind == "push":
+            self.show_notification(
+                _("Sent {name} to {dst}").format(name=Path(task.source).name, dst=task.destination)
+            )
+        elif task.kind == "pull":
+            self.show_notification(_("Exported to {path}").format(path=task.destination))
+
+    def _on_transfer_failed(self, task) -> None:
+        self.show_notification(_("{label} failed: {err}").format(label=task.label, err=task.error))
 
     def _persist_display_mode_to_store(self, mode) -> None:
         if self.instance_config is not None:
@@ -1035,27 +1137,32 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             display.get_clipboard().set(text)
 
     async def set_eco_mode(self, enabled: bool) -> None:
-        self._eco_mode = bool(enabled)
-        try:
-            await self.bridge.apply_limits(
-                self.slot,
-                cpu_cores=(
-                    self.instance_config.cpu_cores if self.instance_config is not None else None
-                ),
-                ram_mb=(
-                    self.instance_config.ram_limit_mb if self.instance_config is not None else None
-                ),
-                eco=self._eco_mode,
+        result = await self.eco_controller.set_eco_mode(bool(enabled))
+        self._eco_mode = result.enabled
+        self.toolbar.set_eco_state(result.enabled)
+        self.toolbar.set_mute_state(self.eco_controller.muted)
+        if not result.limits_ok:
+            self.show_notification(
+                _("Eco Mode failed: {err}").format(err=result.error or _("cgroup v2 error")),
+                duration_ms=5000,
             )
-        except Exception as exc:
-            logger.debug("Bridge apply_limits for Eco Mode failed: %s", exc)
-        if self.server.connected_event.is_set():
-            self.send_key(AKeyCode.AKEYCODE_VOLUME_MUTE)
+            return
+        if result.partial:
+            self.show_notification(result.error, duration_ms=5000)
+            return
         self.show_notification(
             _("Eco Mode enabled (CPU throttled & audio muted)")
-            if self._eco_mode
+            if result.enabled
             else _("Eco Mode disabled")
         )
+
+    async def set_audio_muted(self, muted: bool) -> None:
+        result = await self.eco_controller.set_muted(bool(muted))
+        self.toolbar.set_mute_state(result.muted)
+        if result.error:
+            self.show_notification(result.error)
+        else:
+            self.show_notification(_("Audio muted") if result.muted else _("Audio unmuted"))
 
     def _on_capture_state_changed(self, *_args) -> None:
         if not hasattr(self, "toolbar"):
@@ -1132,6 +1239,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         dialog = MediaManagerDialog(
             self,
             serial=serial,
+            instance_id=self.instance_id,
             instance_name=(
                 self.instance_config.name if self.instance_config is not None else self.instance_id
             ),
@@ -1161,7 +1269,14 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         )
 
     def open_gsf_dialog(self) -> None:
-        dialog = GsfDialog(self, self.session.service)
+        dialog = GsfDialog(
+            self,
+            self.session.service,
+            instance_name=self.instance_name,
+            instance_cfg=self.instance_config,
+            bridge=self.bridge,
+            on_open_diagnostics=self.open_diagnostics,
+        )
         dialog.present(self)
 
     def open_instance_manager(self) -> None:
@@ -1523,6 +1638,9 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         if self.startup:
             self.startup.cancel()
             await asyncio.gather(self.startup, return_exceptions=True)
+        self.transfer_coordinator.off("changed", self._sync_transfer_banner)
+        self.transfer_coordinator.off("completed", self._on_transfer_completed)
+        self.transfer_coordinator.off("failed", self._on_transfer_failed)
         self.on_clear_widgets(None)
         try:
             self.recorder.stop()
@@ -1536,6 +1654,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             except Exception:
                 logger.exception("Failed to close session on %s", self.session.socket)
             finally:
+                self.bridge.release_lease_sync()
                 self.viewport.detach()
                 self.session.release_display()
                 self.destroy()

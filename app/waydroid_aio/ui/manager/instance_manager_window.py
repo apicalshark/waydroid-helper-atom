@@ -29,7 +29,7 @@ from .base_image_dialog import BaseImageDialog
 from .extension_view import ExtensionView
 from .gsf_dialog import GsfDialog
 from .instance_row import InstanceRow
-from .new_instance_dialog import DISPLAY_PRESETS, NewInstanceDialog
+from .new_instance_dialog import NewInstanceDialog
 
 
 class InstanceManagerWindow(Adw.ApplicationWindow):
@@ -925,7 +925,12 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         for cfg in targets:
             await self._delete_instance_async(cfg)
 
-    async def start_instances(self, instances: list[InstanceConfig]) -> None:
+    async def start_instances(
+        self,
+        instances: list[InstanceConfig],
+        *,
+        open_packages: list[Path] | None = None,
+    ) -> None:
         """Start one or more Android Instances with a single Host Bridge elevation."""
         if not instances:
             return
@@ -950,6 +955,16 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                 row.set_busy(True, _("Starting…"))
         try:
             await self.bridge.ensure_instances(instances)
+            for cfg in instances:
+                if cfg.cpu_cores or cfg.ram_limit_mb:
+                    try:
+                        await self.bridge.apply_limits(
+                            cfg.slot,
+                            cpu_cores=cfg.cpu_cores,
+                            ram_mb=cfg.ram_limit_mb,
+                        )
+                    except Exception as lim_exc:
+                        logger.warning("Could not apply limits for %s: %s", cfg.id, lim_exc)
         except Exception as exc:
             for cfg in instances:
                 if row := self._rows.get(cfg.id):
@@ -962,8 +977,8 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             if row := self._rows.get(cfg.id):
                 row.set_busy(False)
         await self.probe_all_status()
-        for cfg in instances:
-            self.launch_emulator_window(cfg)
+        for idx, cfg in enumerate(instances):
+            self.launch_emulator_window(cfg, open_packages=open_packages if idx == 0 else None)
 
     async def stop_instance(self, cfg: InstanceConfig) -> bool:
         """Stop Android session and tear down container/network/binderfs via Host Bridge."""
@@ -1021,14 +1036,20 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                     row.set_busy(False)
         await self.probe_all_status()
 
-    def launch_emulator_window(self, cfg: InstanceConfig) -> None:
+    def launch_emulator_window(
+        self,
+        cfg: InstanceConfig,
+        *,
+        open_packages: list[Path] | None = None,
+    ) -> None:
         """Spawn an independent Emulator Window process scoped to `cfg`."""
         env = self.store.build_instance_env(cfg.id)
         launcher_bin = bundled_tool_path("waydroid-aio")
+        pkg_args = [str(p) for p in (open_packages or ())]
         argv = (
-            [launcher_bin, "--emulator", "--instance", cfg.id]
+            [launcher_bin, "--emulator", "--instance", cfg.id, *pkg_args]
             if launcher_bin
-            else [sys.executable, sys.argv[0], "--emulator", "--instance", cfg.id]
+            else [sys.executable, sys.argv[0], "--emulator", "--instance", cfg.id, *pkg_args]
         )
         try:
             launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
@@ -1068,108 +1089,18 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         )
 
     def open_instance_settings(self, cfg: InstanceConfig) -> None:
-        dialog = Adw.Dialog(
-            title=_("Settings — {name}").format(name=cfg.name),
-            content_width=460,
-            content_height=420,
+        from waydroid_aio.ui.emulator.device_settings_dialog import DeviceSettingsDialog
+
+        running, _ip = self._running_map.get(cfg.id, (False, None))
+        dialog = DeviceSettingsDialog(
+            self,
+            preferences=None,
+            instance_cfg=cfg,
+            store=self.store,
+            bridge=self.bridge,
+            is_running=running,
+            on_instance_updated=lambda _updated: self.refresh_instances(refresh_extensions=False),
         )
-        tv = Adw.ToolbarView()
-        hb = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
-
-        cancel_btn = Gtk.Button(label=_("Cancel"))
-        cancel_btn.connect("clicked", lambda *_: dialog.close())
-        hb.pack_start(cancel_btn)
-
-        save_btn = Gtk.Button(label=_("Save"))
-        save_btn.add_css_class("suggested-action")
-        hb.pack_end(save_btn)
-        tv.add_top_bar(hb)
-
-        page = Adw.PreferencesPage()
-        group = Adw.PreferencesGroup(title=_("Android Instance Configuration"))
-
-        name_row = Adw.EntryRow(title=_("Display Name"))
-        name_row.set_text(cfg.name)
-        group.add(name_row)
-
-        preset_labels = [_("Custom"), *(label for label, _, _, _ in DISPLAY_PRESETS)]
-        preset_row = Adw.ComboRow(
-            title=_("Display Preset"), model=Gtk.StringList.new(preset_labels)
-        )
-        group.add(preset_row)
-
-        width_row = Adw.SpinRow.new_with_range(360, 3840, 10)
-        width_row.set_title(_("Width (px)"))
-        width_row.set_value(cfg.width)
-        group.add(width_row)
-
-        height_row = Adw.SpinRow.new_with_range(360, 3840, 10)
-        height_row.set_title(_("Height (px)"))
-        height_row.set_value(cfg.height)
-        group.add(height_row)
-
-        dpi_row = Adw.SpinRow.new_with_range(120, 640, 20)
-        dpi_row.set_title(_("Density (DPI)"))
-        dpi_row.set_value(cfg.dpi)
-        group.add(dpi_row)
-
-        def on_preset_changed(row: Adw.ComboRow, _pspec) -> None:
-            idx = int(row.get_selected())
-            if idx > 0 and idx - 1 < len(DISPLAY_PRESETS):
-                _lbl, pw, ph, pdpi = DISPLAY_PRESETS[idx - 1]
-                width_row.set_value(pw)
-                height_row.set_value(ph)
-                dpi_row.set_value(pdpi)
-
-        preset_row.connect("notify::selected", on_preset_changed)
-
-        img_row = Adw.EntryRow(title=_("Custom Images Path (blank = Base Image Pool)"))
-        img_row.set_text(cfg.images_path or "")
-        browse_img_btn = Gtk.Button(
-            icon_name="folder-open-symbolic",
-            tooltip_text=_("Browse for Images Directory"),
-            valign=Gtk.Align.CENTER,
-        )
-        browse_img_btn.add_css_class("flat")
-
-        def on_browse_img(_b: Gtk.Button) -> None:
-            fdlg = Gtk.FileDialog(title=_("Select Custom Images Directory"))
-
-            def on_picked(d: Gtk.FileDialog, res) -> None:
-                try:
-                    gf = d.select_folder_finish(res)
-                    if gf and gf.get_path():
-                        img_row.set_text(gf.get_path())
-                except GLib.Error:
-                    return
-
-            fdlg.select_folder(self, None, on_picked)
-
-        browse_img_btn.connect("clicked", on_browse_img)
-        img_row.add_suffix(browse_img_btn)
-        group.add(img_row)
-        page.add(group)
-
-        def on_save(_btn: Gtk.Button) -> None:
-            try:
-                updated = self.store.update_instance(
-                    cfg.id,
-                    name=name_row.get_text(),
-                    width=int(width_row.get_value()),
-                    height=int(height_row.get_value()),
-                    dpi=int(dpi_row.get_value()),
-                    images_path=img_row.get_text().strip() or None,
-                )
-            except Exception as exc:
-                self.show_toast(str(exc))
-                return
-            self.refresh_instances()
-            self.show_toast(_("Saved settings for {name}").format(name=updated.name))
-            dialog.close()
-
-        save_btn.connect("clicked", on_save)
-        tv.set_content(page)
-        dialog.set_child(tv)
         dialog.present(self)
 
     def confirm_delete_instance(self, cfg: InstanceConfig) -> None:
@@ -1303,10 +1234,24 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
             return
         service = InstanceService(instance_id=target.id, slot=target.slot)
         all_instances = [
-            (f"{cfg.name} (slot {cfg.slot})", InstanceService(instance_id=cfg.id, slot=cfg.slot))
-            for cfg in self.store.list_instances()
+            (
+                f"{inst.name} (slot {inst.slot})",
+                InstanceService(instance_id=inst.id, slot=inst.slot),
+            )
+            for inst in self.store.list_instances()
         ]
-        dialog = GsfDialog(self, service, instances=all_instances)
+        dialog = GsfDialog(
+            self,
+            service,
+            instance_name=target.name,
+            instance_cfg=target,
+            bridge=self.bridge,
+            instances=all_instances,
+            on_start_instance=lambda t=target: asyncio.create_task(self.start_instances([t])),
+            on_open_emulator=lambda t=target: self.launch_emulator_window(t),
+            on_open_extensions=lambda: self.view_stack.set_visible_child_name("extensions"),
+            on_open_diagnostics=self.open_diagnostics,
+        )
         dialog.present(self)
 
     def handle_open_files(self, paths: list[Path]) -> None:
@@ -1349,24 +1294,48 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
                     )
                 )
                 return
-            target_cfg = instances[0]
+            if len(instances) == 1:
+                target_cfg = instances[0]
+                dialog = Adw.AlertDialog(
+                    heading=_("No Running Android Instance"),
+                    body=_("Start '{name}' to install {pkgs}?").format(
+                        name=target_cfg.name, pkgs=names
+                    ),
+                )
+                dialog.add_response("cancel", _("Cancel"))
+                dialog.add_response("start", _("Start & Install"))
+                dialog.set_response_appearance("start", Adw.ResponseAppearance.SUGGESTED)
+                dialog.set_default_response("start")
+                dialog.set_close_response("cancel")
+
+                def on_start_response(_dlg: Adw.AlertDialog, response: str) -> None:
+                    if response == "start":
+                        asyncio.create_task(
+                            self.start_instances([target_cfg], open_packages=packages)
+                        )
+
+                dialog.connect("response", on_start_response)
+                dialog.present(self)
+                return
+
             dialog = Adw.AlertDialog(
                 heading=_("No Running Android Instance"),
-                body=_("Start '{name}' to install {pkgs}?").format(
-                    name=target_cfg.name, pkgs=names
+                body=_("Choose which Android Instance to start and install {pkgs}:").format(
+                    pkgs=names
                 ),
             )
             dialog.add_response("cancel", _("Cancel"))
-            dialog.add_response("start", _("Start & Install"))
-            dialog.set_response_appearance("start", Adw.ResponseAppearance.SUGGESTED)
-            dialog.set_default_response("start")
+            for inst in instances:
+                dialog.add_response(inst.id, _("Start {name}").format(name=inst.name))
             dialog.set_close_response("cancel")
 
-            def on_start_response(_dlg: Adw.AlertDialog, response: str) -> None:
-                if response == "start":
-                    self._launch_emulator_with_packages(target_cfg, packages)
+            def on_pick_start(_dlg: Adw.AlertDialog, response: str) -> None:
+                for inst in instances:
+                    if inst.id == response:
+                        asyncio.create_task(self.start_instances([inst], open_packages=packages))
+                        break
 
-            dialog.connect("response", on_start_response)
+            dialog.connect("response", on_pick_start)
             dialog.present(self)
             return
 
@@ -1413,20 +1382,8 @@ class InstanceManagerWindow(Adw.ApplicationWindow):
         dialog.present(self)
 
     def _launch_emulator_with_packages(self, cfg: InstanceConfig, packages: list[Path]) -> None:
-        """Start a stopped Android Instance and pass queued App Packages to its Emulator Window."""
-        from waydroid_aio.entrypoint import clean_owned_graphics_env
-
-        launcher_bin = bundled_tool_path("waydroid-aio")
-        base_argv = [launcher_bin] if launcher_bin else [sys.executable, sys.argv[0]]
-        argv = [*base_argv, "--instance", cfg.id, *(str(p) for p in packages)]
-        try:
-            launcher = Gio.SubprocessLauncher.new(Gio.SubprocessFlags.NONE)
-            clean_env = clean_owned_graphics_env()
-            launcher.set_environ([f"{k}={v}" for k, v in clean_env.items()])
-            launcher.spawnv(argv)
-            self.show_toast(_("Starting '{name}' to install App Packages…").format(name=cfg.name))
-        except Exception as exc:
-            self.show_toast(_("Could not launch '{name}': {err}").format(name=cfg.name, err=exc))
+        """Start a stopped Android Instance via `start_instances` and queue App Packages."""
+        asyncio.create_task(self.start_instances([cfg], open_packages=packages))
 
     def _on_tab_changed(self, stack: Adw.ViewStack, _pspec) -> None:
         visible = stack.get_visible_child_name()

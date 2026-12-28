@@ -180,11 +180,11 @@ def _resolve_instance_and_slot(
     os.environ.setdefault("WAYDROID_AIO_IMAGE_POOL", str(store.image_pool_dir))
     os.environ["WAYDROID_AIO_INSTANCE"] = target_id
     os.environ["WAYDROID_AIO_SLOT"] = str(slot)
-    os.environ.setdefault("WAYDROID_AIO_RUNTIME_DIR", f"/run/waydroid-aio/slot-{slot}")
+    os.environ["WAYDROID_AIO_RUNTIME_DIR"] = f"/run/waydroid-aio/slot-{slot}"
     inst_dir = (
         cfg.instance_dir(store.aio_home) if cfg is not None else (store.instances_root / target_id)
     )
-    os.environ.setdefault("WAYDROID_AIO_INSTANCE_DIR", str(inst_dir))
+    os.environ["WAYDROID_AIO_INSTANCE_DIR"] = str(inst_dir)
     return target_id, slot
 
 
