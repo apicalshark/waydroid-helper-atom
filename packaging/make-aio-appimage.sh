@@ -730,6 +730,7 @@ _emit_manifest_cand() {
 		fi
 	done
 	for single in \
+		AppRun \
 		sharun \
 		.env \
 		share/dbus-1/system.d/id.waydro.Container.conf \
@@ -781,6 +782,11 @@ fi
 if [ -d "$APPDIR/bin/data" ] && [ ! -L "$APPDIR/bin/data" ] \
 	&& ! grep -Fq '  bin/data/' "$manifest_path"; then
 	printf '%s\n' "ERROR: runtime manifest is missing bin/data/ entries: $manifest_path" >&2
+	exit 1
+fi
+if [ -f "$APPDIR/AppRun" ] && [ ! -L "$APPDIR/AppRun" ] \
+	&& ! grep -Fq '  AppRun' "$manifest_path"; then
+	printf '%s\n' "ERROR: runtime manifest is missing AppRun entry: $manifest_path" >&2
 	exit 1
 fi
 if [ -d "$APPDIR/etc/lxc" ] && [ ! -L "$APPDIR/etc/lxc" ] \

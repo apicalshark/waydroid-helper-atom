@@ -1184,6 +1184,11 @@ try:
             os.fchown(inst_fd, uid, gid)
         except OSError:
             pass
+    if (st.st_mode & 0o055) != 0o055:
+        try:
+            os.fchmod(inst_fd, (st.st_mode & 0o777) | 0o755)
+        except OSError:
+            pass
     for sub in ("overlay", "overlay_rw", "overlay_work", "rootfs", "data", "host-permissions", "helper-config"):
         try:
             sfd = os.open(sub, DIR_FLAGS, dir_fd=inst_fd)
@@ -1532,9 +1537,17 @@ setup_instance_network() {
             if firewall-cmd --get-policies >/dev/null 2>&1; then
                 if ! firewall-cmd --get-policies 2>/dev/null | tr ' ' '\n' | grep -Fxq "waydroid-aio-isolate"; then
                     firewall-cmd --permanent --new-policy=waydroid-aio-isolate >/dev/null 2>&1 || true
+                    firewall-cmd --permanent --policy=waydroid-aio-isolate --set-priority=-100 >/dev/null 2>&1 || true
                     firewall-cmd --permanent --policy=waydroid-aio-isolate --add-ingress-zone=waydroid-aio >/dev/null 2>&1 || true
                     firewall-cmd --permanent --policy=waydroid-aio-isolate --add-egress-zone=waydroid-aio >/dev/null 2>&1 || true
                     firewall-cmd --permanent --policy=waydroid-aio-isolate --set-target=DROP >/dev/null 2>&1 || true
+                    needs_reload=1
+                fi
+                if ! firewall-cmd --get-policies 2>/dev/null | tr ' ' '\n' | grep -Fxq "waydroid-aio-egress"; then
+                    firewall-cmd --permanent --new-policy=waydroid-aio-egress >/dev/null 2>&1 || true
+                    firewall-cmd --permanent --policy=waydroid-aio-egress --add-ingress-zone=waydroid-aio >/dev/null 2>&1 || true
+                    firewall-cmd --permanent --policy=waydroid-aio-egress --add-egress-zone=ANY >/dev/null 2>&1 || true
+                    firewall-cmd --permanent --policy=waydroid-aio-egress --set-target=ACCEPT >/dev/null 2>&1 || true
                     needs_reload=1
                 fi
             fi
@@ -1629,7 +1642,7 @@ EOF
 
 is_container_service_running() {
     local appdir="$1"
-    PATH="$appdir/bin:$PATH" "$appdir/bin/python3" -B "$appdir/bin/waydroid" status 2>/dev/null \
+    PATH="$PATH:$appdir/bin" "$appdir/bin/python3" -B "$appdir/bin/waydroid" status 2>/dev/null \
         | grep -q "Container service:[[:space:]]*RUNNING"
 }
 
@@ -1922,7 +1935,7 @@ stop_container_daemon() {
     local appdir_file="$runtime_dir/container.appdir"
 
     if [[ -x "$appdir/bin/python3" ]] && [[ -f "$appdir/bin/waydroid" ]]; then
-        PATH="$appdir/bin:$PATH" "$appdir/bin/python3" -B "$appdir/bin/waydroid" container stop 2>/dev/null || true
+        PATH="$PATH:$appdir/bin" "$appdir/bin/python3" -B "$appdir/bin/waydroid" container stop 2>/dev/null || true
     fi
 
     # 1. Kill the actual D-Bus owner PID directly (100% deterministic)
@@ -2376,14 +2389,22 @@ try:
         ("waydroid.cfg",),
         ("waydroid_base.prop",),
         ("waydroid.prop",),
+        ("waydroid.log",),
         ("rootfs",),
+        ("overlay",),
         ("overlay", "vendor"),
+        ("overlay_rw",),
         ("overlay_rw", "system"),
         ("overlay_rw", "vendor"),
+        ("overlay_work",),
+        ("overlay_work", "system"),
+        ("overlay_work", "vendor"),
         ("data",),
     ):
         chown_single_rel(inst_fd, rel)
-    for sub in ("host-permissions", "overlay", "overlay_rw", "overlay_work", "helper-config"):
+    # Only walk host-managed config subtrees; never recursively chown data/, overlay/,
+    # overlay_rw/, or overlay_work/ because Android relies on internal UIDs/GIDs there.
+    for sub in ("host-permissions", "helper-config"):
         try:
             sfd = os.open(sub, DIR_FLAGS, dir_fd=inst_fd)
         except OSError:
@@ -2404,10 +2425,16 @@ PY
         "$inst_dir/waydroid.cfg" \
         "$inst_dir/waydroid_base.prop" \
         "$inst_dir/waydroid.prop" \
+        "$inst_dir/waydroid.log" \
         "$inst_dir/rootfs" \
+        "$inst_dir/overlay" \
         "$inst_dir/overlay/vendor" \
+        "$inst_dir/overlay_rw" \
         "$inst_dir/overlay_rw/system" \
         "$inst_dir/overlay_rw/vendor" \
+        "$inst_dir/overlay_work" \
+        "$inst_dir/overlay_work/system" \
+        "$inst_dir/overlay_work/vendor" \
         "$inst_dir/data"; do
         if [[ -e "$item" && ! -L "$item" ]]; then
             chown -h "$uid:$gid" "$item" 2>/dev/null || true
@@ -2416,9 +2443,6 @@ PY
     local subtree
     for subtree in \
         "$inst_dir/host-permissions" \
-        "$inst_dir/overlay" \
-        "$inst_dir/overlay_rw" \
-        "$inst_dir/overlay_work" \
         "$inst_dir/helper-config"; do
         if [[ -d "$subtree" && ! -L "$subtree" ]]; then
             _dirfd_chown_tree "$appdir" "$subtree" "$uid" "$gid"
@@ -2634,7 +2658,7 @@ ensure_instance_initialized() {
     WAYDROID_AIO_RUNTIME_DIR="$(get_slot_runtime_dir "$slot")"
     export WAYDROID_AIO_RUNTIME_DIR
 
-    PATH="$appdir/bin:$PATH" \
+    PATH="$PATH:$appdir/bin" \
     PYTHONPATH="$appdir/bin${PYTHONPATH:+:$PYTHONPATH}" \
     "$appdir/bin/python3" -B - "$target_images" <<'PY'
 import os
@@ -2731,7 +2755,7 @@ start_container_service() {
 
     atomic_write "$appdir_file" 0644 "${appdir}"$'\n'
     log "Starting container service for '$instance_id' (slot $slot); log: $log_file"
-    PATH="$appdir/bin:$PATH" nohup "$appdir/bin/python3" -B "$appdir/bin/waydroid" container start \
+    PATH="$PATH:$appdir/bin" nohup "$appdir/bin/python3" -B "$appdir/bin/waydroid" container start \
         </dev/null >>"$log_file" 2>&1 &
     local new_pid=$!
     atomic_write "$pid_file" 0644 "${new_pid}"$'\n'
@@ -2983,6 +3007,7 @@ stop_single_instance() {
             local remaining_ifaces
             remaining_ifaces="$(firewall-cmd --zone=waydroid-aio --list-interfaces 2>/dev/null || true)"
             if [[ -z "${remaining_ifaces// }" ]]; then
+                firewall-cmd --permanent --delete-policy=waydroid-aio-egress >/dev/null 2>&1 || true
                 firewall-cmd --permanent --delete-policy=waydroid-aio-isolate >/dev/null 2>&1 || true
                 firewall-cmd --permanent --delete-zone=waydroid-aio >/dev/null 2>&1 || true
                 firewall-cmd --reload >/dev/null 2>&1 || true
@@ -3001,11 +3026,13 @@ stop_single_instance() {
     _unmount_path "$inst_dir/binderfs"
     _unmount_path "$inst_dir/lxc-mount"
 
-    # 6. Reclaim user ownership so stopped instances never leave root-owned files stranded
+    # 6. Reclaim user ownership on host config files only; never recursively chown
+    # Android-owned files under data/, overlay_rw/, or overlay_work/ (which breaks Android boot).
+    # Full instance deletion uses `waydroid-aio-bridge delete-instance` as root.
     if [[ -n "$uid" && -n "$gid" ]]; then
         validate_numeric_id "uid" "$uid"
         validate_numeric_id "gid" "$gid"
-        restore_instance_ownership "$inst_dir" "$uid" "$gid" "$appdir"
+        restore_instance_config_ownership "$inst_dir" "$uid" "$gid" "$appdir"
     fi
 }
 
@@ -3328,7 +3355,7 @@ PY
         _unmount_path "$legacy_dir/binderfs"
         _unmount_path "$legacy_dir/lxc-mount"
         if [[ -z "${reclaimed_inst_dirs[$legacy_dir]:-}" ]]; then
-            restore_instance_ownership "$legacy_dir" "$uid" "$gid" "$appdir"
+            restore_instance_config_ownership "$legacy_dir" "$uid" "$gid" "$appdir"
         fi
     done
     for slot_dir in /run/waydroid-aio/slot-*; do
@@ -3494,7 +3521,7 @@ PY
 
     log "Initializing Waydroid Base Image Pool ($system_type) into $target_images for instance '$instance_id' (slot $slot)..."
 
-    PATH="$appdir/bin:$PATH" "$appdir/bin/python3" -B -u "$appdir/bin/waydroid" init -s "$system_type" -f || _init_rc=$?
+    PATH="$PATH:$appdir/bin" "$appdir/bin/python3" -B -u "$appdir/bin/waydroid" init -s "$system_type" -f || _init_rc=$?
 
     _init_images_reclaim
     trap - EXIT INT TERM
@@ -3571,26 +3598,13 @@ cmd_run_ext_tx() {
         _ext_tx_reclaim() {
             (( _tx_reclaimed == 0 )) || return 0
             _tx_reclaimed=1
-            local touches_data=1
             if [[ -n "$_tx_marker" && -f "$_tx_marker" && ! -L "$_tx_marker" ]]; then
-                local m_uid m_val
-                m_uid="$(stat -c '%u' -- "$_tx_marker" 2>/dev/null || printf '')"
-                if [[ "$m_uid" == "0" ]]; then
-                    m_val="$(head -n 1 "$_tx_marker" 2>/dev/null | tr -d '[:space:]')"
-                    if [[ "$m_val" == "0" ]]; then
-                        touches_data=0
-                    fi
-                fi
                 rm -f -- "$_tx_marker" 2>/dev/null || true
             fi
             if [[ -n "$uid" && -n "$gid" ]]; then
                 validate_numeric_id "uid" "$uid"
                 validate_numeric_id "gid" "$gid"
-                if (( touches_data == 0 )); then
-                    restore_instance_config_ownership "$inst_dir" "$uid" "$gid" "$appdir"
-                else
-                    restore_instance_ownership "$inst_dir" "$uid" "$gid" "$appdir"
-                fi
+                restore_instance_config_ownership "$inst_dir" "$uid" "$gid" "$appdir"
             fi
         }
         trap '_ext_tx_reclaim' EXIT
@@ -5310,6 +5324,7 @@ try:
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     os.fchdir(dir_fd)
     srv.bind(sock_name)
+    os.chdir("/")
     sock_created = True
     sock_st = os.lstat(sock_name, dir_fd=dir_fd)
     if not stat.S_ISSOCK(sock_st.st_mode):

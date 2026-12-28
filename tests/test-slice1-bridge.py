@@ -1681,26 +1681,26 @@ def test_patch04_stale_session_recovery_and_pulse_mount_guard() -> None:
         'logging.error("lxc-start failed for %s (returncode=%s)", get_container_name(), rc)' in p4
     )
 
-    # 5. waydroid-aio-bridge prepends $appdir/bin to PATH for bundled waydroid/LXC invocations
+    # 5. waydroid-aio-bridge appends $appdir/bin to PATH so host LXC is preferred and bundled LXC is fallback
     bridge_text = (REPO_ROOT / "runtime" / "waydroid-aio-bridge").read_text(encoding="utf-8")
     assert (
-        'PATH="$appdir/bin:$PATH" nohup "$appdir/bin/python3" -B "$appdir/bin/waydroid" container start'
+        'PATH="$PATH:$appdir/bin" nohup "$appdir/bin/python3" -B "$appdir/bin/waydroid" container start'
         in bridge_text
     )
     assert (
-        'PATH="$appdir/bin:$PATH" "$appdir/bin/python3" -B "$appdir/bin/waydroid" container stop'
+        'PATH="$PATH:$appdir/bin" "$appdir/bin/python3" -B "$appdir/bin/waydroid" container stop'
         in bridge_text
     )
     assert (
-        'PATH="$appdir/bin:$PATH" "$appdir/bin/python3" -B "$appdir/bin/waydroid" status'
+        'PATH="$PATH:$appdir/bin" "$appdir/bin/python3" -B "$appdir/bin/waydroid" status'
         in bridge_text
     )
     assert (
-        'PATH="$appdir/bin:$PATH" "$appdir/bin/python3" -B -u "$appdir/bin/waydroid" init'
+        'PATH="$PATH:$appdir/bin" "$appdir/bin/python3" -B -u "$appdir/bin/waydroid" init'
         in bridge_text
     )
     assert (
-        'PATH="$appdir/bin:$PATH" \\\n    PYTHONPATH="$appdir/bin${PYTHONPATH:+:$PYTHONPATH}" \\\n    "$appdir/bin/python3" -B - "$target_images"'
+        'PATH="$PATH:$appdir/bin" \\\n    PYTHONPATH="$appdir/bin${PYTHONPATH:+:$PYTHONPATH}" \\\n    "$appdir/bin/python3" -B - "$target_images"'
         in bridge_text
     )
 
@@ -1900,6 +1900,7 @@ def test_bridge_umask_repair_stale_serve_detection_and_waydroid_log_tail(tmp_pat
 
     # 2. Live execution of prepare_instance_dirs() under umask 0077 repairs pre-existing 0700 dirs.
     inst_dir = tmp_path / "aio" / "instances" / "default"
+    inst_dir.mkdir(parents=True, exist_ok=True)
     for rel in (
         "overlay",
         "overlay/vendor",
@@ -1914,6 +1915,7 @@ def test_bridge_umask_repair_stale_serve_detection_and_waydroid_log_tail(tmp_pat
         d = inst_dir / rel
         d.mkdir(parents=True, exist_ok=True)
         os.chmod(d, 0o700)
+    os.chmod(inst_dir, 0o700)
 
     uid = os.getuid()
     gid = os.getgid()
@@ -1929,6 +1931,8 @@ def test_bridge_umask_repair_stale_serve_detection_and_waydroid_log_tail(tmp_pat
         check=False,
     )
     assert res.returncode == 0, f"prepare_instance_dirs failed: {res.stderr}"
+    inst_mode = stat.S_IMODE(os.stat(inst_dir).st_mode)
+    assert inst_mode == 0o755, f"inst_dir should be repaired to 0755, got {oct(inst_mode)}"
     for rel in (
         "overlay",
         "overlay/vendor",
@@ -1944,6 +1948,20 @@ def test_bridge_umask_repair_stale_serve_detection_and_waydroid_log_tail(tmp_pat
     ):
         mode = stat.S_IMODE(os.stat(inst_dir / rel).st_mode)
         assert mode == 0o755, f"{rel} should be repaired to 0755, got {oct(mode)}"
+
+    # 2b. Verify Android-owned subtrees are NOT recursively chowned on stop/init,
+    # AppRun is included in runtime-manifest.sha256, cmd_serve restores cwd to '/',
+    # and firewalld configures waydroid-aio-egress for outbound internet access.
+    assert 'for sub in ("host-permissions", "helper-config"):' in bridge_text
+    assert 'restore_instance_ownership "$inst_dir"' not in bridge_text
+    assert 'restore_instance_ownership "$legacy_dir"' not in bridge_text
+    assert 'srv.bind(sock_name)\n    os.chdir("/")' in bridge_text
+    assert "--new-policy=waydroid-aio-egress" in bridge_text
+    assert "--delete-policy=waydroid-aio-egress" in bridge_text
+
+    packaging_text = (REPO_ROOT / "packaging" / "make-aio-appimage.sh").read_text(encoding="utf-8")
+    assert "\t\tAppRun \\\n\t\tsharun \\" in packaging_text
+    assert "grep -Fq '  AppRun'" in packaging_text
 
     # 3. BridgeClient.ping_session() rejects stale cmd_serve whose bridge_sha256 mismatches.
     fake_appdir = tmp_path / "appdir"
