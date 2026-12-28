@@ -204,4 +204,4 @@ def test_slice4_ui_contracts():
         encoding="utf-8"
     )
     assert "window.gamepad is not None" in mpd
-    assert "self.parent_window, None, None, None" in mpd
+    assert "isinstance(self.parent_window, Gtk.Window)" in mpd

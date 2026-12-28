@@ -232,7 +232,10 @@ class MappingProfilesDialog(EmulatorPreferences):
                 _("Open file location"),
                 "folder-open-symbolic",
                 lambda key: Gtk.FileLauncher.new(Gio.File.new_for_path(str(lib.folder))).launch(
-                    self.parent_window, None, None, None
+                    self.parent_window if isinstance(self.parent_window, Gtk.Window) else None,
+                    None,
+                    None,
+                    None,
                 ),
             )
             option(_("Delete"), "user-trash-symbolic", self.delete)

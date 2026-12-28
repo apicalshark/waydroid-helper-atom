@@ -2,6 +2,11 @@
 
 from gettext import gettext as _
 
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+
 from gi.repository import Adw, Gio, Gtk
 
 from waydroid_aio.engine.emulator_preferences import add_switch_row
@@ -63,10 +68,4 @@ class GamepadSettingsWindow(Adw.PreferencesDialog):
         header.set_title_widget(Adw.WindowTitle(title=title, subtitle=self.pad.name))
         view.add_top_bar(header)
         view.set_content(GamepadPreview(self.pad.device))
-        if hasattr(self, "push_subpage"):
-            self.push_subpage(Adw.NavigationPage.new(view, title))
-        else:
-            back = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text=_("Back"))
-            back.connect("clicked", lambda *_: self.close_subpage())
-            header.pack_start(back)
-            self.present_subpage(view)
+        self.push_subpage(Adw.NavigationPage.new(view, title))

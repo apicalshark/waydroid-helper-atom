@@ -10,9 +10,10 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gtk
+from gi.repository import Adw, Gio, Gtk
 
 from waydroid_aio.core.instance_store import InstanceConfig
+from waydroid_aio.ui.a11y import set_accessible_label
 
 
 class InstanceRow(Adw.ActionRow):
@@ -48,14 +49,11 @@ class InstanceRow(Adw.ActionRow):
         # Prefix: batch selection check button
         self.check = Gtk.CheckButton(valign=Gtk.Align.CENTER)
         self.check.set_tooltip_text(_("Select for batch actions"))
-        self.check.update_property(
-            [Gtk.AccessibleProperty.LABEL],
-            [_("Select {name}").format(name=config.name)],
-        )
-        self.check.connect("toggled", self._handle_toggled)
+        set_accessible_label(self.check, _("Select {name}").format(name=config.name))
+        self._toggle_handler_id = self.check.connect("toggled", self._handle_toggled)
         self.add_prefix(self.check)
 
-        # Suffix: compact horizontal box with spinner and native flat icon buttons
+        # Suffix: compact horizontal box with spinner, primary lifecycle actions, and Gio.Menu overflow
         actions = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=4,
@@ -70,10 +68,7 @@ class InstanceRow(Adw.ActionRow):
             tooltip_text=_("Launch Android Instance"),
         )
         self.start_btn.add_css_class("flat")
-        self.start_btn.update_property(
-            [Gtk.AccessibleProperty.LABEL],
-            [_("Launch {name}").format(name=config.name)],
-        )
+        set_accessible_label(self.start_btn, _("Launch {name}").format(name=config.name))
         self.start_btn.connect("clicked", lambda *_: on_start(self.config))
         actions.append(self.start_btn)
 
@@ -82,9 +77,8 @@ class InstanceRow(Adw.ActionRow):
             tooltip_text=_("Open Emulator Window"),
         )
         self.window_btn.add_css_class("flat")
-        self.window_btn.update_property(
-            [Gtk.AccessibleProperty.LABEL],
-            [_("Open Emulator Window for {name}").format(name=config.name)],
+        set_accessible_label(
+            self.window_btn, _("Open Emulator Window for {name}").format(name=config.name)
         )
         self.window_btn.connect("clicked", lambda *_: on_open_window(self.config))
         actions.append(self.window_btn)
@@ -94,63 +88,51 @@ class InstanceRow(Adw.ActionRow):
             tooltip_text=_("Stop Android Instance"),
         )
         self.stop_btn.add_css_class("flat")
-        self.stop_btn.update_property(
-            [Gtk.AccessibleProperty.LABEL],
-            [_("Stop {name}").format(name=config.name)],
-        )
+        set_accessible_label(self.stop_btn, _("Stop {name}").format(name=config.name))
         self.stop_btn.connect("clicked", lambda *_: on_stop(self.config))
         actions.append(self.stop_btn)
 
-        self.clone_btn = Gtk.Button(
-            icon_name="edit-copy-symbolic",
-            tooltip_text=_("Clone Android Instance"),
-        )
-        self.clone_btn.add_css_class("flat")
-        self.clone_btn.update_property(
-            [Gtk.AccessibleProperty.LABEL],
-            [_("Clone {name}").format(name=config.name)],
-        )
-        self.clone_btn.connect("clicked", lambda *_: on_clone(self.config))
-        actions.append(self.clone_btn)
+        # Secondary actions in native Gio.Menu overflow popover
+        row_group = Gio.SimpleActionGroup()
+        self._settings_action = Gio.SimpleAction.new("settings", None)
+        self._settings_action.connect("activate", lambda *_: on_settings(self.config))
+        row_group.add_action(self._settings_action)
 
-        self.backup_btn: Gtk.Button | None = None
+        self._clone_action = Gio.SimpleAction.new("clone", None)
+        self._clone_action.connect("activate", lambda *_: on_clone(self.config))
+        row_group.add_action(self._clone_action)
+
+        self._backup_action: Gio.SimpleAction | None = None
         if on_backup is not None:
-            self.backup_btn = Gtk.Button(
-                icon_name="document-save-symbolic",
-                tooltip_text=_("Back Up Android Instance…"),
-            )
-            self.backup_btn.add_css_class("flat")
-            self.backup_btn.update_property(
-                [Gtk.AccessibleProperty.LABEL],
-                [_("Back Up {name}").format(name=config.name)],
-            )
-            self.backup_btn.connect("clicked", lambda *_: on_backup(self.config))
-            actions.append(self.backup_btn)
+            self._backup_action = Gio.SimpleAction.new("backup", None)
+            self._backup_action.connect("activate", lambda *_: on_backup(self.config))
+            row_group.add_action(self._backup_action)
 
-        self.settings_btn = Gtk.Button(
-            icon_name="emblem-system-symbolic",
-            tooltip_text=_("Instance Settings"),
-        )
-        self.settings_btn.add_css_class("flat")
-        self.settings_btn.update_property(
-            [Gtk.AccessibleProperty.LABEL],
-            [_("Settings for {name}").format(name=config.name)],
-        )
-        self.settings_btn.connect("clicked", lambda *_: on_settings(self.config))
-        actions.append(self.settings_btn)
+        self._delete_action = Gio.SimpleAction.new("delete", None)
+        self._delete_action.connect("activate", lambda *_: on_delete(self.config))
+        row_group.add_action(self._delete_action)
+        self.insert_action_group("row", row_group)
 
-        self.delete_btn = Gtk.Button(
-            icon_name="user-trash-symbolic",
-            tooltip_text=_("Delete Android Instance"),
+        menu = Gio.Menu()
+        manage_section = Gio.Menu()
+        manage_section.append(_("Instance Settings…"), "row.settings")
+        manage_section.append(_("Clone Android Instance…"), "row.clone")
+        if on_backup is not None:
+            manage_section.append(_("Back Up Android Instance…"), "row.backup")
+        menu.append_section(None, manage_section)
+        if config.id != "default":
+            danger_section = Gio.Menu()
+            danger_section.append(_("Delete Android Instance…"), "row.delete")
+            menu.append_section(None, danger_section)
+
+        self.more_btn = Gtk.MenuButton(
+            icon_name="view-more-symbolic",
+            tooltip_text=_("More Actions"),
+            menu_model=menu,
         )
-        self.delete_btn.add_css_class("flat")
-        self.delete_btn.update_property(
-            [Gtk.AccessibleProperty.LABEL],
-            [_("Delete {name}").format(name=config.name)],
-        )
-        self.delete_btn.set_visible(config.id != "default")
-        self.delete_btn.connect("clicked", lambda *_: on_delete(self.config))
-        actions.append(self.delete_btn)
+        self.more_btn.add_css_class("flat")
+        set_accessible_label(self.more_btn, _("More actions for {name}").format(name=config.name))
+        actions.append(self.more_btn)
 
         self.add_suffix(actions)
         self.set_runtime_state(running=running, ip_address=ip_address)
@@ -163,8 +145,18 @@ class InstanceRow(Adw.ActionRow):
     def selected(self) -> bool:
         return bool(self.check.get_active())
 
-    def set_selected(self, value: bool) -> None:
-        self.check.set_active(bool(value))
+    def set_selected(self, value: bool, *, notify: bool = True) -> None:
+        target = bool(value)
+        if bool(self.check.get_active()) == target:
+            return
+        if not notify:
+            self.check.handler_block(self._toggle_handler_id)
+            try:
+                self.check.set_active(target)
+            finally:
+                self.check.handler_unblock(self._toggle_handler_id)
+        else:
+            self.check.set_active(target)
 
     def set_busy(self, busy: bool, label: str | None = None) -> None:
         """Toggle per-row spinner and disable lifecycle buttons while an operation runs."""
@@ -201,17 +193,17 @@ class InstanceRow(Adw.ActionRow):
         self.start_btn.set_visible(not self._running)
         self.window_btn.set_visible(self._running)
         self.stop_btn.set_visible(self._running)
-        self.delete_btn.set_visible(self.config.id != "default")
 
         interactive = not self._busy
         self.check.set_sensitive(interactive)
         self.start_btn.set_sensitive(interactive and not self._running)
         self.window_btn.set_sensitive(interactive and self._running)
         self.stop_btn.set_sensitive(interactive and self._running)
-        self.clone_btn.set_sensitive(interactive and not self._running)
-        if self.backup_btn is not None:
-            self.backup_btn.set_sensitive(interactive and not self._running)
-        self.settings_btn.set_sensitive(interactive)
-        self.delete_btn.set_sensitive(
+        self.more_btn.set_sensitive(interactive)
+        self._settings_action.set_enabled(interactive)
+        self._clone_action.set_enabled(interactive and not self._running)
+        if self._backup_action is not None:
+            self._backup_action.set_enabled(interactive and not self._running)
+        self._delete_action.set_enabled(
             interactive and (not self._running) and self.config.id != "default"
         )

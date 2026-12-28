@@ -24,6 +24,7 @@ from waydroid_aio.core.base_image_service import (
 from waydroid_aio.core.bridge_client import BridgeClient
 from waydroid_aio.core.instance_store import InstanceConfig, InstanceStore
 from waydroid_aio.core.log import logger
+from waydroid_aio.ui.a11y import set_accessible_label
 
 
 class BaseImageDialog(Adw.Dialog):
@@ -64,11 +65,11 @@ class BaseImageDialog(Adw.Dialog):
         toolbar_view = Adw.ToolbarView()
         header = Adw.HeaderBar(show_end_title_buttons=False, show_start_title_buttons=False)
 
-        self.close_btn = Gtk.Button(label=_("Close"))
+        self.close_btn = Gtk.Button(label=_("_Close"), use_underline=True)
         self.close_btn.connect("clicked", self._on_close_clicked)
         header.pack_start(self.close_btn)
 
-        self.download_btn = Gtk.Button(label=_("Download Images"))
+        self.download_btn = Gtk.Button(label=_("_Download Images"), use_underline=True)
         self.download_btn.add_css_class("suggested-action")
         self.download_btn.connect("clicked", lambda *_: asyncio.create_task(self._start_download()))
         header.pack_end(self.download_btn)
@@ -184,6 +185,7 @@ class BaseImageDialog(Adw.Dialog):
         progress_box.append(self.status_label)
 
         self.progress = Gtk.ProgressBar(show_text=True, text=_("Idle"))
+        set_accessible_label(self.progress, _("Base Image Pool Download Progress"))
         progress_box.append(self.progress)
 
         self.log_expander = Gtk.Expander(label=_("Details"), expanded=False)
@@ -212,6 +214,8 @@ class BaseImageDialog(Adw.Dialog):
 
         toolbar_view.set_content(page)
         self.set_child(toolbar_view)
+        self.set_default_widget(self.download_btn)
+        self.connect("close-attempt", self._on_close_attempt)
         self.connect("closed", self._on_closed)
 
     def _target_images_dir(self) -> Path:
@@ -248,6 +252,7 @@ class BaseImageDialog(Adw.Dialog):
 
     def _set_busy(self, busy: bool) -> None:
         self._downloading = busy
+        self.set_can_close(not busy)
         self.download_btn.set_sensitive(not busy)
         self.import_btn.set_sensitive(not busy)
         self.import_folder_btn.set_sensitive(not busy)
@@ -258,7 +263,7 @@ class BaseImageDialog(Adw.Dialog):
         self.fetch_versions_btn.set_sensitive(not busy)
         self.sys_version_combo.set_sensitive(not busy)
         self.vnd_version_combo.set_sensitive(not busy)
-        self.close_btn.set_label(_("Cancel") if busy else _("Close"))
+        self.close_btn.set_label(_("_Cancel") if busy else _("_Close"))
 
     def _on_progress_from_thread(self, prog: ImageProgress) -> None:
         with self._ui_lock:
@@ -531,9 +536,35 @@ class BaseImageDialog(Adw.Dialog):
         if self._cancel_event is not None:
             self._cancel_event.set()
 
+    def _confirm_cancel_and_close(self) -> None:
+        alert = Adw.AlertDialog(
+            heading=_("Cancel Active Transfer?"),
+            body=_(
+                "A Base Image Pool download or import is currently in progress. "
+                "Closing now will cancel it."
+            ),
+        )
+        alert.add_response("keep", _("Continue Transfer"))
+        alert.add_response("cancel", _("Cancel & Close"))
+        alert.set_response_appearance("cancel", Adw.ResponseAppearance.DESTRUCTIVE)
+        alert.set_default_response("keep")
+        alert.set_close_response("keep")
+
+        def _on_response(_dlg: Adw.AlertDialog, response: str) -> None:
+            if response == "cancel":
+                self._cancel_active()
+                self.force_close()
+
+        alert.connect("response", _on_response)
+        alert.present(self)
+
+    def _on_close_attempt(self, _dialog: Adw.Dialog) -> None:
+        if self._downloading:
+            self._confirm_cancel_and_close()
+
     def _on_close_clicked(self, _btn: Gtk.Button) -> None:
         if self._downloading:
-            self._cancel_active()
+            self._confirm_cancel_and_close()
             return
         self.close()
 

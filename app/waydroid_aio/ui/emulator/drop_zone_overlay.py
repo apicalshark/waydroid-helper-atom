@@ -7,6 +7,11 @@ from collections.abc import Callable
 from gettext import gettext as _
 from pathlib import Path
 
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+
 from gi.repository import Gdk, Gtk
 
 from waydroid_aio.core.transfer_coordinator import TransferCoordinator, TransferTask
@@ -134,8 +139,11 @@ class DropZoneOverlay(Gtk.Box):
         if not serial:
             self._notify(_("Android Instance is not connected over ADB."))
             return
+        if len(packages) == 1:
+            self._notify(_("Installing {name}…").format(name=packages[0].name))
+        elif len(packages) > 1:
+            self._notify(_("Queued {n} App Packages for installation…").format(n=len(packages)))
         for pkg in packages:
-            self._notify(_("Installing {name}…").format(name=pkg.name))
             self.coordinator.enqueue_install(pkg)
 
     async def push_media_files(self, files: list[Path]) -> None:
@@ -143,6 +151,9 @@ class DropZoneOverlay(Gtk.Box):
         if not serial:
             self._notify(_("Android Instance is not connected over ADB."))
             return
+        if len(files) == 1:
+            self._notify(_("Sending {name} to /sdcard/Download…").format(name=files[0].name))
+        elif len(files) > 1:
+            self._notify(_("Sending {n} files to /sdcard/Download…").format(n=len(files)))
         for path in files:
-            self._notify(_("Sending {name} to /sdcard/Download…").format(name=path.name))
             self.coordinator.enqueue_push(path, "/sdcard/Download")

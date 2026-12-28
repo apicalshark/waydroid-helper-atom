@@ -253,7 +253,10 @@ def main(argv: list[str] | None = None) -> int:
 
     gi.require_version("Gtk", "4.0")
     gi.require_version("Adw", "1")
-    from gi.repository import Adw, Gio
+    from gi.repository import Adw, Gio, GLib
+
+    GLib.set_application_name("Waydroid AIO")
+    GLib.set_prgname(APP_ID)
 
     load_gresource()
 

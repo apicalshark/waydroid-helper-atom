@@ -4,10 +4,16 @@ from __future__ import annotations
 
 from gettext import gettext as _
 
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+
 from gi.repository import Adw, Gio, GLib, Gtk
 
 from waydroid_aio.build_features import APP_ID
 from waydroid_aio.core.host import FLATPAK, host_data_dir
+from waydroid_aio.ui.a11y import set_accessible_label
 
 try:
     from gi.repository.GioUnix import DesktopAppInfo
@@ -85,6 +91,7 @@ class EmulatorTabs:
             self.picker.set_popover(self.popover)
             self.menu.append(self.picker)
         self.picker.set_tooltip_text(_("Open Applications"))
+        set_accessible_label(self.picker, _("Open Applications"))
         self.bar.append(self.menu)
 
         self.selected_handler = self.view.connect("notify::selected-page", self._selected)
@@ -139,6 +146,24 @@ class EmulatorTabs:
             return False
         view.close_page_finish(page, False)
         self.task_action("close", page.task_id)
+        return True
+
+    def select_next_tab(self) -> bool:
+        """Cycle forward through open tabs (works even when Adw.TabView is hidden)."""
+        count = self.view.get_n_pages()
+        if count <= 1:
+            return False
+        if not self.view.select_next_page():
+            self.view.set_selected_page(self.view.get_nth_page(0))
+        return True
+
+    def select_previous_tab(self) -> bool:
+        """Cycle backward through open tabs (works even when Adw.TabView is hidden)."""
+        count = self.view.get_n_pages()
+        if count <= 1:
+            return False
+        if not self.view.select_previous_page():
+            self.view.set_selected_page(self.view.get_nth_page(count - 1))
         return True
 
     def set_compact(self, compact: bool) -> None:
