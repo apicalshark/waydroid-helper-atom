@@ -553,6 +553,11 @@ if [ -d "$WAYDROID_PATCH_DIR" ]; then
 	done
 fi
 
+# Strip precompiled Python bytecode from staged upstream waydroid so stale
+# unpatched .pyc files are never shipped or hashed into runtime-manifest.sha256.
+find "$WAYDROID_STAGE" -type d -name '__pycache__' -prune -exec rm -rf {} +
+find "$WAYDROID_STAGE" \( -type f -o -type l \) \( -name '*.pyc' -o -name '*.pyo' \) -delete
+
 # ---------------------------------------------------------------------------
 # 3. Install patched waydroid, AIO runtime scripts, D-Bus policy, and AppRun.sh
 # ---------------------------------------------------------------------------
@@ -598,6 +603,9 @@ fi
 if ! grep -Fxq 'unset APPIMAGE_EXTRACT_AND_RUN' "$env_tmp"; then
 	printf '%s\n' 'unset APPIMAGE_EXTRACT_AND_RUN' >> "$env_tmp"
 fi
+if ! grep -Fxq 'PYTHONDONTWRITEBYTECODE=1' "$env_tmp"; then
+	printf '%s\n' 'PYTHONDONTWRITEBYTECODE=1' >> "$env_tmp"
+fi
 # Match quick-sharun's _sort_env_file() deduplication BEFORE generating runtime-manifest.sha256
 # so `quick-sharun --make-appimage` does not alter $APPDIR/.env after its SHA-256 is recorded.
 sorted_env=$(LC_ALL=C awk '!seen[$0]++' "$env_tmp")
@@ -619,6 +627,11 @@ appdir_real=$(realpath -- "$APPDIR")
 _emit_manifest_cand() {
 	_cand=$1
 	[ -n "$_cand" ] || return 0
+	case "$_cand" in
+		__pycache__|__pycache__/*|*/__pycache__|*/__pycache__/*|*.pyc|*.pyo)
+			return 0
+			;;
+	esac
 	if [ -L "$_cand" ]; then
 		[ "$_cand" != "bin/waydroid-aio-bridge" ] || return 0
 		_target_real=$(realpath -- "$_cand" 2>/dev/null || :)
@@ -652,12 +665,12 @@ _emit_manifest_cand() {
 			_emit_manifest_cand "$_bin_item"
 		done
 		if [ -d "bin/tools" ] && [ ! -L "bin/tools" ]; then
-			find bin/tools \( -type f -o -type l \) -print | while IFS= read -r cand; do
+			find bin/tools -name '__pycache__' -prune -o \( -type f -o -type l \) ! -name '*.pyc' ! -name '*.pyo' -print | while IFS= read -r cand; do
 				_emit_manifest_cand "$cand"
 			done
 		fi
 		if [ -d "bin/data" ] && [ ! -L "bin/data" ]; then
-			find bin/data \( -type f -o -type l \) -print | while IFS= read -r cand; do
+			find bin/data -name '__pycache__' -prune -o \( -type f -o -type l \) ! -name '*.pyc' ! -name '*.pyo' -print | while IFS= read -r cand; do
 				_emit_manifest_cand "$cand"
 			done
 		fi
@@ -671,6 +684,7 @@ _emit_manifest_cand() {
 		if [ -d "$tree" ] && [ ! -L "$tree" ]; then
 			find "$tree" \
 				\( \
+					-name '__pycache__' -o \
 					-path '*/girepository-1.0' -o \
 					-path '*/gtk-3.0' -o \
 					-path '*/gtk-4.0' -o \
@@ -685,6 +699,8 @@ _emit_manifest_cand() {
 					-path '*/gamepad' \
 				\) -prune -o \
 				\( -type f -o -type l \) \
+				! -name '*.pyc' \
+				! -name '*.pyo' \
 				! -name 'libgtk*' \
 				! -name 'libadwaita*' \
 				! -name 'libcasilda*' \
@@ -747,7 +763,7 @@ fi
 	cd "$APPDIR"
 	while IFS= read -r rel_file; do
 		[ -n "$rel_file" ] || continue
-		sha256sum -- "$rel_file"
+		LC_ALL=C sha256sum -- "$rel_file"
 	done < "$manifest_list"
 ) > "$manifest_path"
 rm -f "$manifest_list"
@@ -755,6 +771,10 @@ chmod 0644 "$manifest_path"
 
 if [ ! -s "$manifest_path" ] || ! grep -Fq '  bin/waydroid-aio-bridge' "$manifest_path"; then
 	printf '%s\n' "ERROR: runtime manifest is missing or incomplete: $manifest_path" >&2
+	exit 1
+fi
+if grep -Eq '  ((.+/)?__pycache__/|.*\.py[co]$)' "$manifest_path"; then
+	printf '%s\n' "ERROR: runtime manifest must not contain Python bytecode (__pycache__/*.pyc/*.pyo): $manifest_path" >&2
 	exit 1
 fi
 if [ -d "$APPDIR/bin/data" ] && [ ! -L "$APPDIR/bin/data" ] \
@@ -767,7 +787,7 @@ if [ -d "$APPDIR/etc/lxc" ] && [ ! -L "$APPDIR/etc/lxc" ] \
 	printf '%s\n' "ERROR: runtime manifest is missing etc/lxc/ entries: $manifest_path" >&2
 	exit 1
 fi
-if ! (cd "$APPDIR" && sha256sum -c "$manifest_rel" >/dev/null); then
+if ! (cd "$APPDIR" && LC_ALL=C sha256sum -c "$manifest_rel" >/dev/null); then
 	printf '%s\n' "ERROR: runtime manifest self-verification failed: $manifest_path" >&2
 	exit 1
 fi
@@ -788,7 +808,7 @@ ADD_PERMA_ENV_VARS="${ADD_PERMA_ENV_VARS:+$ADD_PERMA_ENV_VARS
 }APPIMAGE_EXTRACT_AND_RUN=1" run_with_timeout "$PACK_TIMEOUT" "$QUICK_SHARUN" --make-appimage
 
 # Guard against any post-manifest mutation of $APPDIR (e.g. .env rewriting) during --make-appimage.
-if ! (cd "$APPDIR" && sha256sum -c "$manifest_rel" >/dev/null); then
+if ! (cd "$APPDIR" && LC_ALL=C sha256sum -c "$manifest_rel" >/dev/null); then
 	printf '%s\n' "ERROR: runtime manifest verification failed after --make-appimage: $manifest_path" >&2
 	exit 1
 fi

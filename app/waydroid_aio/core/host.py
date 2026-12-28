@@ -180,6 +180,7 @@ def bundled_environment(overrides: dict[str, str] | None = None) -> dict[str, st
         env["APPDIR"] = appdir
         env["WAYDROID_AIO_APPDIR"] = appdir
         env["WAYDROID_HELPER_APPDIR"] = appdir
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
     for key, value in os.environ.items():
         if key.startswith("WAYDROID_AIO_"):
             env[key] = value

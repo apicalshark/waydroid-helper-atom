@@ -13,6 +13,7 @@ APPDIR=${APPDIR:-$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)}
 export APPDIR
 export PATH="$APPDIR/bin:$PATH"
 export WAYDROID_AIO_APPDIR="$APPDIR"
+export PYTHONDONTWRITEBYTECODE=1
 
 _aio_error() {
     printf 'ERROR: %s\n' "$1" >&2
@@ -326,11 +327,11 @@ case "${1:-}" in
         export WAYDROID_AIO_INSTANCE_DIR="$AIO_HOME/instances/$INSTANCE_ID"
         export WAYDROID_AIO_SLOT="$INSTANCE_SLOT"
         export WAYDROID_AIO_RUNTIME_DIR="/run/waydroid-aio/slot-$INSTANCE_SLOT"
-        exec "$APPDIR/bin/python3" "$APPDIR/bin/waydroid" "$@"
+        exec "$APPDIR/bin/python3" -B "$APPDIR/bin/waydroid" "$@"
         ;;
     xapk)
         shift
-        exec "$APPDIR/bin/python3" "$APPDIR/bin/waydroid-aio-xapk" "$@"
+        exec "$APPDIR/bin/python3" -B "$APPDIR/bin/waydroid-aio-xapk" "$@"
         ;;
 esac
 
@@ -422,7 +423,7 @@ dbus_dst="/etc/dbus-1/system.d/id.waydro.Container.conf"
 
 if [ -f "$dbus_src" ] && ! _dbus_policy_matches "$dbus_src" "$dbus_dst" "$INSTANCE_SLOT"; then
     needs_bridge=1
-elif ! "$APPDIR/bin/python3" "$APPDIR/bin/waydroid" status 2>/dev/null | grep -q "Container service:[[:space:]]*RUNNING"; then
+elif ! "$APPDIR/bin/python3" -B "$APPDIR/bin/waydroid" status 2>/dev/null | grep -q "Container service:[[:space:]]*RUNNING"; then
     needs_bridge=1
 elif ! _container_appdir_matches "$WAYDROID_AIO_RUNTIME_DIR/container.appdir" "$APPDIR"; then
     needs_bridge=1

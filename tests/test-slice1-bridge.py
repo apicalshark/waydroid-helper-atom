@@ -1296,3 +1296,176 @@ def test_validate_appdir_fails_closed_on_sha256_mismatch_without_falling_through
     assert "Staged --appdir failed SHA-256 manifest verification" in res_val.stderr
     assert "Refusing symlinked bin/ in --appdir: /bin" not in res_val.stderr
     assert "OUT=" not in res_val.stdout
+
+
+def test_pyc_bytecode_excluded_from_manifest_and_staged_appdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify __pycache__/*.pyc files never break or bypass manifest verification."""
+    import hashlib
+    import subprocess
+
+    from waydroid_aio.core.host import bundled_environment
+
+    bridge_script = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+    packager_text = (REPO_ROOT / "packaging" / "make-aio-appimage.sh").read_text(encoding="utf-8")
+    apprun_text = (REPO_ROOT / "runtime" / "AppRun").read_text(encoding="utf-8")
+    bridge_text = bridge_script.read_text(encoding="utf-8")
+
+    # 1. Packaging strips __pycache__/*.pyc/*.pyo from WAYDROID_STAGE, sets PYTHONDONTWRITEBYTECODE=1
+    #    in .env before manifest generation, excludes bytecode from manifest, and asserts none exist.
+    strip_idx = packager_text.index("find \"$WAYDROID_STAGE\" -type d -name '__pycache__'")
+    copy_idx = packager_text.index('cp -a --remove-destination "$WAYDROID_STAGE/." "$APPDIR/bin/"')
+    pybc_idx = packager_text.index("PYTHONDONTWRITEBYTECODE=1")
+    gen_idx = packager_text.index('manifest_rel="share/waydroid-aio/runtime-manifest.sha256"')
+    assert strip_idx < copy_idx < pybc_idx < gen_idx
+    assert "__pycache__|__pycache__/*|*/__pycache__|*/__pycache__/*|*.pyc|*.pyo" in packager_text
+    assert "runtime manifest must not contain Python bytecode" in packager_text
+
+    # 2. AppRun, waydroid-aio-bridge, and bundled_environment() set PYTHONDONTWRITEBYTECODE=1
+    assert "export PYTHONDONTWRITEBYTECODE=1" in apprun_text
+    assert "export PYTHONDONTWRITEBYTECODE=1" in bridge_text
+
+    monkeypatch.setenv("APPDIR", str(tmp_path / "fake-appdir"))
+    monkeypatch.delenv("PYTHONDONTWRITEBYTECODE", raising=False)
+    b_env = bundled_environment()
+    assert b_env.get("PYTHONDONTWRITEBYTECODE") == "1"
+
+    # 3. Behavioral test of _stage_verified_appdir with mutated .pyc files in src_appdir
+    appdir = tmp_path / "AppDir"
+    (appdir / "bin" / "tools" / "actions" / "__pycache__").mkdir(parents=True)
+    (appdir / "bin" / "tools" / "config" / "__pycache__").mkdir(parents=True)
+    (appdir / "lib" / "python3.14" / "site-packages" / "gi" / "__pycache__").mkdir(parents=True)
+    (appdir / "share" / "waydroid-aio").mkdir(parents=True)
+
+    bridge_bin = appdir / "bin" / "waydroid-aio-bridge"
+    bridge_bin.write_text("#!/bin/bash\necho bridge\n", encoding="utf-8")
+    bridge_bin.chmod(0o755)
+
+    cm_py = appdir / "bin" / "tools" / "actions" / "container_manager.py"
+    cm_py.write_text("VALUE = 1\n", encoding="utf-8")
+    cfg_py = appdir / "bin" / "tools" / "config" / "__init__.py"
+    cfg_py.write_text("CFG = True\n", encoding="utf-8")
+    gi_py = appdir / "lib" / "python3.14" / "site-packages" / "gi" / "__init__.py"
+    gi_py.write_text("# gi\n", encoding="utf-8")
+
+    # Mutated/stale bytecode present in user-owned AppDir (e.g. written at runtime)
+    cm_pyc = (
+        appdir / "bin" / "tools" / "actions" / "__pycache__" / "container_manager.cpython-314.pyc"
+    )
+    cm_pyc.write_bytes(b"\x00MUTATED_PYC")
+    cfg_pyc = appdir / "bin" / "tools" / "config" / "__pycache__" / "__init__.cpython-314.pyc"
+    cfg_pyc.write_bytes(b"\x00MUTATED_CFG_PYC")
+    gi_pyc = (
+        appdir
+        / "lib"
+        / "python3.14"
+        / "site-packages"
+        / "gi"
+        / "__pycache__"
+        / "__init__.cpython-314.pyc"
+    )
+    gi_pyc.write_bytes(b"\x00MUTATED_GI_PYC")
+
+    def _sha256(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    manifest = appdir / "share" / "waydroid-aio" / "runtime-manifest.sha256"
+    manifest.write_text(
+        f"{_sha256(bridge_bin)}  bin/waydroid-aio-bridge\n"
+        f"{_sha256(cm_py)}  bin/tools/actions/container_manager.py\n"
+        f"{_sha256(cfg_py)}  bin/tools/config/__init__.py\n"
+        f"{_sha256(gi_py)}  lib/python3.14/site-packages/gi/__init__.py\n",
+        encoding="utf-8",
+    )
+
+    stage_root = tmp_path / "stage-root"
+
+    def _run_stage(
+        src_dir: Path,
+        ref_manifest: Path,
+        self_real: Path,
+        *,
+        mock_root_stat: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        stat_override = ""
+        if mock_root_stat:
+            stat_override = (
+                "stat() {\n"
+                '  if [[ "$1" == "-c" && "$2" == "%u" ]]; then printf "0\\n"; return 0; fi\n'
+                '  if [[ "$1" == "-c" && "$2" == "%a" ]]; then printf "755\\n"; return 0; fi\n'
+                '  command stat "$@"\n'
+                "}\n"
+            )
+        helper = (
+            'source "$1"\n'
+            "chown() { return 0; }\n"
+            "install() {\n"
+            "  local -a args=()\n"
+            "  while (( $# > 0 )); do\n"
+            '    case "$1" in\n'
+            "      -o|-g) shift 2 ;;\n"
+            '      *) args+=("$1"); shift ;;\n'
+            "    esac\n"
+            "  done\n"
+            '  command install "${args[@]}"\n'
+            "}\n"
+            f"{stat_override}"
+            '_stage_verified_appdir "$2" "$3" "$4" "$5"\n'
+        )
+        return subprocess.run(
+            [
+                "bash",
+                "-c",
+                helper,
+                "--",
+                str(bridge_script),
+                str(src_dir),
+                str(ref_manifest),
+                str(self_real),
+                str(stage_root),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # Staging must succeed despite .pyc files in src_appdir, and stage_dir must contain zero bytecode.
+    ok = _run_stage(appdir, manifest, bridge_bin)
+    assert ok.returncode == 0, ok.stderr
+    staged_dir = Path(ok.stdout.strip())
+    assert (staged_dir / "bin" / "tools" / "actions" / "container_manager.py").is_file()
+    assert not list(staged_dir.rglob("__pycache__"))
+    assert not list(staged_dir.rglob("*.pyc"))
+    assert not list(staged_dir.rglob("*.pyo"))
+
+    # 4. Reject manifests that attempt to include Python bytecode
+    for bad_entry, bad_file in (
+        ("bin/tools/actions/__pycache__/container_manager.cpython-314.pyc", cm_pyc),
+        ("bin/tools/actions/evil.pyo", cm_pyc),
+    ):
+        bad_manifest = tmp_path / "bad-pyc.sha256"
+        bad_manifest.write_text(
+            f"{_sha256(bridge_bin)}  bin/waydroid-aio-bridge\n{_sha256(bad_file)}  {bad_entry}\n",
+            encoding="utf-8",
+        )
+        res_bad = _run_stage(appdir, bad_manifest, bridge_bin)
+        assert res_bad.returncode != 0
+        assert "Refusing Python bytecode entry in runtime manifest" in res_bad.stderr
+
+    # 5. If an unverified .pyc is planted in a cached stage_dir, reuse must reject and rebuild it
+    planted_dir = staged_dir / "bin" / "tools" / "actions" / "__pycache__"
+    planted_dir.mkdir(parents=True)
+    planted_pyc = planted_dir / "container_manager.cpython-314.pyc"
+    planted_pyc.write_bytes(b"ROGUE_BYTECODE")
+    rebuilt = _run_stage(appdir, manifest, bridge_bin, mock_root_stat=True)
+    assert rebuilt.returncode == 0, rebuilt.stderr
+    assert not planted_pyc.exists()
+    assert not list(staged_dir.rglob("*.pyc"))
+
+    # 6. Tampered .py source file must still fail verification with English FAILED (LC_ALL=C)
+    cm_py.write_text("VALUE = 999  # tampered\n", encoding="utf-8")
+    tampered = _run_stage(appdir, manifest, bridge_bin)
+    assert tampered.returncode != 0
+    assert "Staged --appdir failed SHA-256 manifest verification" in tampered.stderr
+    assert "bin/tools/actions/container_manager.py: FAILED" in tampered.stderr

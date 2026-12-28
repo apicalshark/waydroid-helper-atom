@@ -22,6 +22,7 @@ shopt -s inherit_errexit 2>/dev/null || true
 #   waydroid-aio-bridge install-polkit-policy --appdir <dir> [--uninstall]
 
 export PATH="/usr/sbin:/sbin:/usr/bin:/bin:${PATH:-}"
+export PYTHONDONTWRITEBYTECODE=1
 
 log() {
     printf '[waydroid-aio-bridge] %s\n' "$*" >&2
@@ -535,14 +536,14 @@ _stage_verified_appdir() {
     fi
 
     local manifest_hash self_hash
-    manifest_hash="$(sha256sum -- "$tmp_manifest" 2>/dev/null | awk '{print $1}')"
+    manifest_hash="$(LC_ALL=C sha256sum -- "$tmp_manifest" 2>/dev/null | awk '{print $1}')"
     [[ "$manifest_hash" =~ ^[0-9a-f]{64}$ ]] || {
         rm -f "$tmp_manifest"
         die "Failed to hash runtime manifest."
     }
     self_hash=""
     if [[ -n "$self_real" && -f "$self_real" && ! -L "$self_real" ]]; then
-        self_hash="$(sha256sum -- "$self_real" 2>/dev/null | awk '{print $1}')"
+        self_hash="$(LC_ALL=C sha256sum -- "$self_real" 2>/dev/null | awk '{print $1}')"
     fi
 
     # Validate manifest entries before staging.
@@ -557,6 +558,10 @@ _stage_verified_appdir() {
         rel_path="${BASH_REMATCH[2]}"
         if [[ "$rel_path" == /* || "$rel_path" == */ || "$rel_path" == "." || "$rel_path" == ./* || "$rel_path" == */. || "$rel_path" == */./* || "$rel_path" == ".." || "$rel_path" == ../* || "$rel_path" == */.. || "$rel_path" == */../* ]]; then
             manifest_err="Unsafe relative path in runtime manifest: $rel_path"
+            break
+        fi
+        if [[ "$rel_path" == "__pycache__" || "$rel_path" == __pycache__/* || "$rel_path" == */__pycache__ || "$rel_path" == */__pycache__/* || "$rel_path" == *.pyc || "$rel_path" == *.pyo ]]; then
+            manifest_err="Refusing Python bytecode entry in runtime manifest: $rel_path"
             break
         fi
         if [[ "$rel_path" == "bin/waydroid-aio-bridge" ]]; then
@@ -589,7 +594,9 @@ _stage_verified_appdir() {
             st_uid="$(stat -c '%u' -- "$stage_dir" 2>/dev/null || printf '65534')"
             st_mode="$(stat -c '%a' -- "$stage_dir" 2>/dev/null || printf '777')"
             if [[ "$st_uid" == "0" && "$(( 8#$st_mode & 8#0022 ))" -eq 0 ]]; then
-                if (cd "$stage_dir" && sha256sum -c "$tmp_manifest" >/dev/null 2>&1); then
+                local pyc_found=""
+                pyc_found="$(find "$stage_dir" \( -type d -name '__pycache__' -o -name '*.pyc' -o -name '*.pyo' \) -print -quit 2>/dev/null || printf 'error')"
+                if [[ -z "$pyc_found" ]] && (cd "$stage_dir" && LC_ALL=C sha256sum -c "$tmp_manifest" >/dev/null 2>&1); then
                     _prune_unreferenced_staged_appdirs_locked "$stage_root" "$stage_dir"
                     exit 0
                 fi
@@ -652,7 +659,7 @@ _stage_verified_appdir() {
 
         # Verify every staged copy's SHA-256 AFTER copying into root-owned storage.
         local verify_err=""
-        if ! verify_err="$(cd "$tmp_stage" && sha256sum -c --quiet "$tmp_manifest" 2>&1)"; then
+        if ! verify_err="$(cd "$tmp_stage" && LC_ALL=C sha256sum -c --quiet "$tmp_manifest" 2>&1)"; then
             rm -rf "$tmp_stage"
             local failed_summary=""
             failed_summary="$(printf '%s\n' "$verify_err" | head -n 5 | tr '\n' '; ')"
@@ -665,7 +672,7 @@ _stage_verified_appdir() {
         # Double-check staged bridge digest against running bridge.
         if [[ -n "$self_hash" ]]; then
             local staged_bridge_hash
-            staged_bridge_hash="$(sha256sum -- "${tmp_stage}/bin/waydroid-aio-bridge" 2>/dev/null | awk '{print $1}')"
+            staged_bridge_hash="$(LC_ALL=C sha256sum -- "${tmp_stage}/bin/waydroid-aio-bridge" 2>/dev/null | awk '{print $1}')"
             if [[ "$staged_bridge_hash" != "$self_hash" ]]; then
                 rm -rf "$tmp_stage"
                 die "Staged bin/waydroid-aio-bridge digest does not match running bridge."
@@ -745,8 +752,8 @@ validate_appdir() {
                 [[ -f "$app_bridge" && ! -L "$app_bridge" ]] || die "Missing bundled bridge in --appdir: $app_bridge"
                 if [[ -n "$self_real" && "$app_bridge" != "$self_real" ]]; then
                     local hash_app hash_ref
-                    hash_app="$(sha256sum -- "$app_bridge" 2>/dev/null | awk '{print $1}')"
-                    hash_ref="$(sha256sum -- "$self_real" 2>/dev/null | awk '{print $1}')"
+                    hash_app="$(LC_ALL=C sha256sum -- "$app_bridge" 2>/dev/null | awk '{print $1}')"
+                    hash_ref="$(LC_ALL=C sha256sum -- "$self_real" 2>/dev/null | awk '{print $1}')"
                     if [[ -z "$hash_app" || "$hash_app" != "$hash_ref" ]]; then
                         die "Refusing --appdir '$resolved': bin/waydroid-aio-bridge digest does not match running bridge."
                     fi
@@ -1551,7 +1558,7 @@ EOF
 
 is_container_service_running() {
     local appdir="$1"
-    "$appdir/bin/python3" "$appdir/bin/waydroid" status 2>/dev/null \
+    "$appdir/bin/python3" -B "$appdir/bin/waydroid" status 2>/dev/null \
         | grep -q "Container service:[[:space:]]*RUNNING"
 }
 
@@ -1837,7 +1844,7 @@ stop_container_daemon() {
     local appdir_file="$runtime_dir/container.appdir"
 
     if [[ -x "$appdir/bin/python3" ]] && [[ -f "$appdir/bin/waydroid" ]]; then
-        "$appdir/bin/python3" "$appdir/bin/waydroid" container stop 2>/dev/null || true
+        "$appdir/bin/python3" -B "$appdir/bin/waydroid" container stop 2>/dev/null || true
     fi
 
     # 1. Kill the actual D-Bus owner PID directly (100% deterministic)
@@ -2635,7 +2642,7 @@ start_container_service() {
 
     atomic_write "$appdir_file" 0644 "${appdir}"$'\n'
     log "Starting container service for '$instance_id' (slot $slot); log: $log_file"
-    nohup "$appdir/bin/python3" "$appdir/bin/waydroid" container start \
+    nohup "$appdir/bin/python3" -B "$appdir/bin/waydroid" container start \
         </dev/null >>"$log_file" 2>&1 &
     local new_pid=$!
     atomic_write "$pid_file" 0644 "${new_pid}"$'\n'
@@ -3398,7 +3405,7 @@ PY
 
     log "Initializing Waydroid Base Image Pool ($system_type) into $target_images for instance '$instance_id' (slot $slot)..."
 
-    "$appdir/bin/python3" -u "$appdir/bin/waydroid" init -s "$system_type" -f || _init_rc=$?
+    "$appdir/bin/python3" -B -u "$appdir/bin/waydroid" init -s "$system_type" -f || _init_rc=$?
 
     _init_images_reclaim
     trap - EXIT INT TERM
