@@ -1664,8 +1664,10 @@ def test_patch04_stale_session_recovery_and_pulse_mount_guard() -> None:
     # 1. app_manager.py maybeLaunchLater checks ContainerManager.GetSession() before reusing a stale session
     assert "def maybeLaunchLater(args, launchNow):" in p4
     assert "container_session = cm.GetSession()" in p4
+    assert 'if not container_session or container_session.get("state") == "STOPPED":' in p4
     assert "Stale Waydroid session detected without active container" in p4
     assert "session_svc.Stop()" in p4
+    assert "cm.Stop(False)" in p4
 
     # 2. session_manager.py surfaces id.waydro.* D-Bus exceptions and exits non-zero on Start failure
     assert 'dbus_name.startswith(("org.freedesktop.DBus.Python", "id.waydro."))' in p4
@@ -1674,6 +1676,33 @@ def test_patch04_stale_session_recovery_and_pulse_mount_guard() -> None:
     # 3. lxc.py generate_session_lxc_config skips PulseAudio bind mount when pulse_runtime_path is empty or socket absent
     assert 'if session.get("pulse_runtime_path"):' in p4
     assert "if os.path.exists(pulse_host_socket):" in p4
+    # 4. lxc.py start logs lxc-start exit code when wait_for_running fails
+    assert (
+        'logging.error("lxc-start failed for %s (returncode=%s)", get_container_name(), rc)' in p4
+    )
+
+    # 5. waydroid-aio-bridge prepends $appdir/bin to PATH for bundled waydroid/LXC invocations
+    bridge_text = (REPO_ROOT / "runtime" / "waydroid-aio-bridge").read_text(encoding="utf-8")
+    assert (
+        'PATH="$appdir/bin:$PATH" nohup "$appdir/bin/python3" -B "$appdir/bin/waydroid" container start'
+        in bridge_text
+    )
+    assert (
+        'PATH="$appdir/bin:$PATH" "$appdir/bin/python3" -B "$appdir/bin/waydroid" container stop'
+        in bridge_text
+    )
+    assert (
+        'PATH="$appdir/bin:$PATH" "$appdir/bin/python3" -B "$appdir/bin/waydroid" status'
+        in bridge_text
+    )
+    assert (
+        'PATH="$appdir/bin:$PATH" "$appdir/bin/python3" -B -u "$appdir/bin/waydroid" init'
+        in bridge_text
+    )
+    assert (
+        'PATH="$appdir/bin:$PATH" \\\n    PYTHONPATH="$appdir/bin${PYTHONPATH:+:$PYTHONPATH}" \\\n    "$appdir/bin/python3" -B - "$target_images"'
+        in bridge_text
+    )
 
 
 def test_embedded_session_start_retries_status_timeout_and_reports_diagnostics(
@@ -1772,3 +1801,74 @@ def test_embedded_session_start_retries_status_timeout_and_reports_diagnostics(
         assert "Waiting for binder Service Manager" in msg
     finally:
         session2.release_display()
+
+    # Case 3: fail fast with RuntimeError when container_state stays STOPPED after session becomes active.
+    session3 = es_mod.EmbeddedSession(instance_id="default", slot=0)
+    try:
+        fake_proc3 = types.SimpleNamespace(pid=4244, returncode=None)
+        fake_launcher3 = types.SimpleNamespace(
+            process=fake_proc3,
+            stderr_text=lambda: "",
+            stdout_text=lambda: "",
+        )
+        first3 = True
+
+        async def _dead_container_status():
+            nonlocal first3
+            if first3:
+                first3 = False
+                return SessionInfo(SessionState.STOPPED, container_service_state="RUNNING")
+            return SessionInfo(
+                SessionState.RUNNING,
+                wayland_display=session3.socket,
+                ip_address=None,
+                container_state="STOPPED",
+                container_service_state="RUNNING",
+            )
+
+        session3.status = _dead_container_status  # type: ignore[method-assign]
+        session3.service.show_full_ui = AsyncMock(return_value=fake_launcher3)  # type: ignore[method-assign]
+        session3._read_container_log_tail = lambda _max_chars=500: (
+            "lxc-start failed for waydroid-slot0 (returncode=1)"
+        )  # type: ignore[method-assign]
+
+        async def _fast_sleep(_delay: float) -> None:
+            return None
+
+        monkeypatch.setattr(es_mod.asyncio, "sleep", _fast_sleep)
+
+        with pytest.raises(RuntimeError) as exc_info3:
+            asyncio.run(session3.start())
+        msg3 = str(exc_info3.value)
+        assert "container stopped during startup" in msg3.lower()
+        assert "lxc-start failed for waydroid-slot0" in msg3
+    finally:
+        session3.release_display()
+
+    # Case 4: fail fast with RuntimeError when container_service_state stays STOPPED during startup.
+    session4 = es_mod.EmbeddedSession(instance_id="default", slot=0)
+    try:
+        fake_proc4 = types.SimpleNamespace(pid=4245, returncode=None)
+        fake_launcher4 = types.SimpleNamespace(
+            process=fake_proc4,
+            stderr_text=lambda: "WayDroid container is not listening",
+            stdout_text=lambda: "",
+        )
+
+        async def _dead_service_status():
+            return SessionInfo(
+                SessionState.STOPPED,
+                container_service_state="STOPPED",
+            )
+
+        session4.status = _dead_service_status  # type: ignore[method-assign]
+        session4.service.show_full_ui = AsyncMock(return_value=fake_launcher4)  # type: ignore[method-assign]
+        session4._read_container_log_tail = lambda _max_chars=500: ""  # type: ignore[method-assign]
+
+        with pytest.raises(RuntimeError) as exc_info4:
+            asyncio.run(session4.start())
+        msg4 = str(exc_info4.value)
+        assert "container service is not running" in msg4.lower()
+        assert "WayDroid container is not listening" in msg4
+    finally:
+        session4.release_display()

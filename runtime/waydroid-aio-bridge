@@ -1558,7 +1558,7 @@ EOF
 
 is_container_service_running() {
     local appdir="$1"
-    "$appdir/bin/python3" -B "$appdir/bin/waydroid" status 2>/dev/null \
+    PATH="$appdir/bin:$PATH" "$appdir/bin/python3" -B "$appdir/bin/waydroid" status 2>/dev/null \
         | grep -q "Container service:[[:space:]]*RUNNING"
 }
 
@@ -1844,7 +1844,7 @@ stop_container_daemon() {
     local appdir_file="$runtime_dir/container.appdir"
 
     if [[ -x "$appdir/bin/python3" ]] && [[ -f "$appdir/bin/waydroid" ]]; then
-        "$appdir/bin/python3" -B "$appdir/bin/waydroid" container stop 2>/dev/null || true
+        PATH="$appdir/bin:$PATH" "$appdir/bin/python3" -B "$appdir/bin/waydroid" container stop 2>/dev/null || true
     fi
 
     # 1. Kill the actual D-Bus owner PID directly (100% deterministic)
@@ -2556,8 +2556,9 @@ ensure_instance_initialized() {
     WAYDROID_AIO_RUNTIME_DIR="$(get_slot_runtime_dir "$slot")"
     export WAYDROID_AIO_RUNTIME_DIR
 
+    PATH="$appdir/bin:$PATH" \
     PYTHONPATH="$appdir/bin${PYTHONPATH:+:$PYTHONPATH}" \
-    "$appdir/bin/python3" - "$target_images" <<'PY'
+    "$appdir/bin/python3" -B - "$target_images" <<'PY'
 import os
 import sys
 
@@ -2642,7 +2643,7 @@ start_container_service() {
 
     atomic_write "$appdir_file" 0644 "${appdir}"$'\n'
     log "Starting container service for '$instance_id' (slot $slot); log: $log_file"
-    nohup "$appdir/bin/python3" -B "$appdir/bin/waydroid" container start \
+    PATH="$appdir/bin:$PATH" nohup "$appdir/bin/python3" -B "$appdir/bin/waydroid" container start \
         </dev/null >>"$log_file" 2>&1 &
     local new_pid=$!
     atomic_write "$pid_file" 0644 "${new_pid}"$'\n'
@@ -3405,7 +3406,7 @@ PY
 
     log "Initializing Waydroid Base Image Pool ($system_type) into $target_images for instance '$instance_id' (slot $slot)..."
 
-    "$appdir/bin/python3" -B -u "$appdir/bin/waydroid" init -s "$system_type" -f || _init_rc=$?
+    PATH="$appdir/bin:$PATH" "$appdir/bin/python3" -B -u "$appdir/bin/waydroid" init -s "$system_type" -f || _init_rc=$?
 
     _init_images_reclaim
     trap - EXIT INT TERM

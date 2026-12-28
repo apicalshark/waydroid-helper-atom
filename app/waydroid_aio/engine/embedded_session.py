@@ -74,6 +74,24 @@ class EmbeddedSession:
         """Release the socket after the final shutdown, never during an Android restart."""
         self._runtime_dir.cleanup()
 
+    def _read_container_log_tail(self, max_chars: int = 500) -> str:
+        log_path = Path(f"/run/waydroid-aio/slot-{self.service.slot}/waydroid-container.log")
+        try:
+            text = log_path.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+        if len(text) > max_chars:
+            return text[-max_chars:]
+        return text
+
+    def _launcher_output_tail(self, max_chars: int = 500) -> str:
+        if self.launcher is None:
+            return ""
+        output = self.launcher.stderr_text().strip() or self.launcher.stdout_text().strip()
+        if len(output) > max_chars:
+            return output[-max_chars:]
+        return output
+
     async def start(self, *, dpi=None):
         status = await self.status()
         if status.state == SessionState.STOPPED:
@@ -93,16 +111,23 @@ class EmbeddedSession:
         last_booted: str | None = None
         logged_running = False
         logged_ip = False
+        stopped_service_polls = 0
+        stopped_container_polls = 0
         try:
             async with asyncio.timeout(100):
                 while True:
                     if self.launcher.process.returncode is not None:
+                        launcher_output = self._launcher_output_tail()
                         logger.warning(
                             "Embedded launcher exited on %s: %s",
                             self.socket,
-                            self.launcher.stderr_text().strip()
-                            or self.launcher.stdout_text().strip(),
+                            launcher_output,
                         )
+                        if launcher_output:
+                            raise RuntimeError(
+                                _("Waydroid exited during startup (status %s): %s")
+                                % (self.launcher.process.returncode, launcher_output)
+                            )
                         raise RuntimeError(
                             _("Waydroid exited during startup (status %s).")
                             % self.launcher.process.returncode
@@ -113,9 +138,44 @@ class EmbeddedSession:
                         logger.info("Waiting for Waydroid container status on %s", self.socket)
                         continue
                     last_status = status
+                    if status.container_service_state == "STOPPED":
+                        stopped_service_polls += 1
+                        if stopped_service_polls >= 3:
+                            container_log = self._read_container_log_tail()
+                            detail = container_log or self._launcher_output_tail()
+                            logger.warning(
+                                "Waydroid container service stopped during startup on %s (%s)",
+                                self.socket,
+                                detail,
+                            )
+                            if detail:
+                                raise RuntimeError(
+                                    _("Waydroid container service is not running (%s).") % detail
+                                )
+                            raise RuntimeError(_("Waydroid container service is not running."))
+                    else:
+                        stopped_service_polls = 0
                     display = status.wayland_display
                     if display and display != self.socket:
                         raise RuntimeError(_("Another Waydroid session is running."))
+                    if display == self.socket and status.container_state == "STOPPED":
+                        stopped_container_polls += 1
+                        if stopped_container_polls >= 3:
+                            container_log = self._read_container_log_tail()
+                            launcher_output = self._launcher_output_tail()
+                            detail = container_log or launcher_output
+                            logger.warning(
+                                "Waydroid container stopped during startup on %s (%s)",
+                                self.socket,
+                                detail,
+                            )
+                            if detail:
+                                raise RuntimeError(
+                                    _("Waydroid container stopped during startup (%s).") % detail
+                                )
+                            raise RuntimeError(_("Waydroid container stopped during startup."))
+                    else:
+                        stopped_container_polls = 0
                     if display == self.socket and not logged_running:
                         logged_running = True
                         logger.info(
@@ -142,19 +202,18 @@ class EmbeddedSession:
                             return str(ipaddress.IPv4Address(status.ip_address))
                     await asyncio.sleep(0.5)
         except TimeoutError as exc:
-            launcher_output = ""
-            if self.launcher is not None:
-                launcher_output = (
-                    self.launcher.stderr_text().strip() or self.launcher.stdout_text().strip()
-                )
-                if len(launcher_output) > 500:
-                    launcher_output = launcher_output[-500:]
+            launcher_output = self._launcher_output_tail()
+            container_log = self._read_container_log_tail()
             detail = (
-                f"state={last_status.state.value}, display={last_status.wayland_display!r}, "
+                f"state={last_status.state.value}, container={last_status.container_state!r}, "
+                f"container_service={last_status.container_service_state!r}, "
+                f"display={last_status.wayland_display!r}, "
                 f"ip={last_status.ip_address!r}, boot_completed={last_booted!r}"
             )
             if launcher_output:
                 detail = f"{detail}, launcher={launcher_output!r}"
+            if container_log:
+                detail = f"{detail}, container_log={container_log!r}"
             logger.warning(
                 "Timed out waiting for embedded Waydroid (%s) on %s (%s)",
                 self.service.instance_id,
