@@ -600,15 +600,16 @@ if [ -f "$APPDIR/.env" ]; then
 else
 	: > "$env_tmp"
 fi
-if ! grep -Fxq 'unset APPIMAGE_EXTRACT_AND_RUN' "$env_tmp"; then
-	printf '%s\n' 'unset APPIMAGE_EXTRACT_AND_RUN' >> "$env_tmp"
-fi
 if ! grep -Fxq 'PYTHONDONTWRITEBYTECODE=1' "$env_tmp"; then
 	printf '%s\n' 'PYTHONDONTWRITEBYTECODE=1' >> "$env_tmp"
 fi
-# Match quick-sharun's _sort_env_file() deduplication BEFORE generating runtime-manifest.sha256
-# so `quick-sharun --make-appimage` does not alter $APPDIR/.env after its SHA-256 is recorded.
-sorted_env=$(LC_ALL=C awk '!seen[$0]++' "$env_tmp")
+if ! grep -Fxq 'unset APPIMAGE_EXTRACT_AND_RUN' "$env_tmp"; then
+	printf '%s\n' 'unset APPIMAGE_EXTRACT_AND_RUN' >> "$env_tmp"
+fi
+# Match quick-sharun's _sort_env_file() deduplication and appimagetool's canonical
+# .env ordering BEFORE generating runtime-manifest.sha256 so `quick-sharun --make-appimage`
+# does not alter $APPDIR/.env after its SHA-256 is recorded.
+sorted_env=$(LC_ALL=C awk '!seen[$0]++' "$env_tmp" | LC_ALL=C sort)
 printf '%s\n' "$sorted_env" > "$env_tmp"
 install -Dm644 "$env_tmp" "$APPDIR/.env"
 rm -f "$env_tmp"
@@ -787,7 +788,7 @@ if [ -d "$APPDIR/etc/lxc" ] && [ ! -L "$APPDIR/etc/lxc" ] \
 	printf '%s\n' "ERROR: runtime manifest is missing etc/lxc/ entries: $manifest_path" >&2
 	exit 1
 fi
-if ! (cd "$APPDIR" && LC_ALL=C sha256sum -c "$manifest_rel" >/dev/null); then
+if ! (cd "$APPDIR" && LC_ALL=C sha256sum -c --quiet "$manifest_rel"); then
 	printf '%s\n' "ERROR: runtime manifest self-verification failed: $manifest_path" >&2
 	exit 1
 fi
@@ -808,7 +809,7 @@ ADD_PERMA_ENV_VARS="${ADD_PERMA_ENV_VARS:+$ADD_PERMA_ENV_VARS
 }APPIMAGE_EXTRACT_AND_RUN=1" run_with_timeout "$PACK_TIMEOUT" "$QUICK_SHARUN" --make-appimage
 
 # Guard against any post-manifest mutation of $APPDIR (e.g. .env rewriting) during --make-appimage.
-if ! (cd "$APPDIR" && LC_ALL=C sha256sum -c "$manifest_rel" >/dev/null); then
+if ! (cd "$APPDIR" && LC_ALL=C sha256sum -c --quiet "$manifest_rel"); then
 	printf '%s\n' "ERROR: runtime manifest verification failed after --make-appimage: $manifest_path" >&2
 	exit 1
 fi
