@@ -299,6 +299,20 @@ class BridgeClient:
             if resp_home is not None:
                 if Path(str(resp_home)).expanduser().resolve() != self.aio_home.resolve():
                     return False
+            resp_bridge_sha = resp.get("bridge_sha256")
+            if isinstance(resp_bridge_sha, str) and resp_bridge_sha:
+                candidate = self.appdir / "bin" / "waydroid-aio-bridge"
+                local_sha = (
+                    self._sha256_regular_file(candidate)
+                    if candidate.is_file() and not candidate.is_symlink()
+                    else None
+                )
+                if local_sha and resp_bridge_sha != local_sha:
+                    try:
+                        await self._rpc("shutdown", timeout=2.0)
+                    except Exception:
+                        pass
+                    return False
             return True
         except Exception:
             return False

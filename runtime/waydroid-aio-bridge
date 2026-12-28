@@ -23,6 +23,7 @@ shopt -s inherit_errexit 2>/dev/null || true
 
 export PATH="/usr/sbin:/sbin:/usr/bin:/bin:${PATH:-}"
 export PYTHONDONTWRITEBYTECODE=1
+umask 0022
 
 log() {
     printf '[waydroid-aio-bridge] %s\n' "$*" >&2
@@ -1183,7 +1184,7 @@ try:
             os.fchown(inst_fd, uid, gid)
         except OSError:
             pass
-    for sub in ("overlay", "overlay_rw", "data", "helper-config"):
+    for sub in ("overlay", "overlay_rw", "overlay_work", "rootfs", "data", "host-permissions", "helper-config"):
         try:
             sfd = os.open(sub, DIR_FLAGS, dir_fd=inst_fd)
         except FileNotFoundError:
@@ -1196,8 +1197,48 @@ try:
                     os.fchown(sfd, uid, gid)
                 except OSError:
                     pass
+            # Repair overly restrictive 0700 mode (e.g. from legacy umask 0077) on container dirs
+            # so non-root Android UIDs can traverse overlayfs roots, /vendor, /data, and host-permissions.
+            if sub != "helper-config" and (sst.st_mode & 0o055) != 0o055:
+                try:
+                    os.fchmod(sfd, (sst.st_mode & 0o777) | 0o755)
+                except OSError:
+                    pass
         finally:
             os.close(sfd)
+    for parent_sub, child_sub in (
+        ("overlay", "vendor"),
+        ("overlay_rw", "system"),
+        ("overlay_rw", "vendor"),
+        ("overlay_work", "system"),
+        ("overlay_work", "vendor"),
+    ):
+        try:
+            pfd = os.open(parent_sub, DIR_FLAGS, dir_fd=inst_fd)
+        except OSError:
+            continue
+        try:
+            try:
+                cfd = os.open(child_sub, DIR_FLAGS, dir_fd=pfd)
+            except FileNotFoundError:
+                os.mkdir(child_sub, 0o755, dir_fd=pfd)
+                cfd = os.open(child_sub, DIR_FLAGS, dir_fd=pfd)
+            try:
+                cst = os.fstat(cfd)
+                if cst.st_uid != uid or cst.st_gid != gid:
+                    try:
+                        os.fchown(cfd, uid, gid)
+                    except OSError:
+                        pass
+                if (cst.st_mode & 0o055) != 0o055:
+                    try:
+                        os.fchmod(cfd, (cst.st_mode & 0o777) | 0o755)
+                    except OSError:
+                        pass
+            finally:
+                os.close(cfd)
+        finally:
+            os.close(pfd)
 finally:
     os.close(inst_fd)
 PY
@@ -1205,16 +1246,42 @@ PY
     fi
 
     mkdir -p \
-        "$inst_dir/overlay" \
-        "$inst_dir/overlay_rw" \
+        "$inst_dir/overlay/vendor" \
+        "$inst_dir/overlay_rw/system" \
+        "$inst_dir/overlay_rw/vendor" \
+        "$inst_dir/overlay_work/system" \
+        "$inst_dir/overlay_work/vendor" \
+        "$inst_dir/rootfs" \
         "$inst_dir/data" \
+        "$inst_dir/host-permissions" \
         "$inst_dir/helper-config"
+
+    chmod 0755 \
+        "$inst_dir/overlay" \
+        "$inst_dir/overlay/vendor" \
+        "$inst_dir/overlay_rw" \
+        "$inst_dir/overlay_rw/system" \
+        "$inst_dir/overlay_rw/vendor" \
+        "$inst_dir/overlay_work" \
+        "$inst_dir/overlay_work/system" \
+        "$inst_dir/overlay_work/vendor" \
+        "$inst_dir/rootfs" \
+        "$inst_dir/data" \
+        "$inst_dir/host-permissions" 2>/dev/null || true
 
     chown -h "$uid:$gid" \
         "$inst_dir" \
         "$inst_dir/overlay" \
+        "$inst_dir/overlay/vendor" \
         "$inst_dir/overlay_rw" \
+        "$inst_dir/overlay_rw/system" \
+        "$inst_dir/overlay_rw/vendor" \
+        "$inst_dir/overlay_work" \
+        "$inst_dir/overlay_work/system" \
+        "$inst_dir/overlay_work/vendor" \
+        "$inst_dir/rootfs" \
         "$inst_dir/data" \
+        "$inst_dir/host-permissions" \
         "$inst_dir/helper-config" 2>/dev/null || true
 }
 
@@ -1541,6 +1608,10 @@ EOF
         die "dnsmasq binary not found on host or in $appdir/bin."
     fi
 
+    if [[ -f "$lease_file" && ! -L "$lease_file" ]]; then
+        chmod 0644 "$lease_file" 2>/dev/null || true
+    fi
+
     log "Starting dnsmasq for $bridge ($dhcp_start - $dhcp_end)"
     "$dnsmasq_bin" \
         --conf-file=/dev/null \
@@ -1747,6 +1818,13 @@ container_service_matches_appdir() {
     fi
 
     if tr '\0' '\n' < "/proc/$owner_pid/cmdline" 2>/dev/null | grep -Fqx -e "$appdir/bin/waydroid" -e "$appdir/bin/waydroid.py"; then
+        if [[ -r "/proc/$owner_pid/environ" ]]; then
+            local proc_path=""
+            proc_path="$(tr '\0' '\n' < "/proc/$owner_pid/environ" 2>/dev/null | sed -n 's/^PATH=//p' | head -n 1 || true)"
+            if [[ -n "$proc_path" && ":$proc_path:" != *":$appdir/bin:"* ]]; then
+                return 1
+            fi
+        fi
         return 0
     fi
 
@@ -2640,6 +2718,16 @@ start_container_service() {
     local log_file="$runtime_dir/waydroid-container.log"
     local pid_file="$runtime_dir/container.pid"
     local appdir_file="$runtime_dir/container.appdir"
+
+    if [[ -L "$log_file" ]]; then
+        rm -f "$log_file"
+    fi
+    touch "$log_file"
+    chown 0:0 "$log_file" 2>/dev/null || true
+    chmod 0644 "$log_file" 2>/dev/null || true
+    if [[ -f "$inst_dir/waydroid.log" && ! -L "$inst_dir/waydroid.log" ]]; then
+        chmod 0644 "$inst_dir/waydroid.log" 2>/dev/null || true
+    fi
 
     atomic_write "$appdir_file" 0644 "${appdir}"$'\n'
     log "Starting container service for '$instance_id' (slot $slot); log: $log_file"
@@ -5050,6 +5138,7 @@ cmd_serve() {
     exec "$py_bin" - "$staged_bridge" "$appdir" "$aio_home" "$sock_path" "$uid" "$gid" "${parent_pid:-0}" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -5068,6 +5157,12 @@ sock_path = sys.argv[4]
 allowed_uid = int(sys.argv[5])
 allowed_gid = int(sys.argv[6])
 parent_pid = int(sys.argv[7])
+bridge_sha256 = ""
+try:
+    with open(bridge_bin, "rb") as _bfh:
+        bridge_sha256 = hashlib.sha256(_bfh.read()).hexdigest()
+except OSError:
+    bridge_sha256 = ""
 
 ALLOWED_SUBCMDS = {
     "ensure-instance": True,
@@ -5228,6 +5323,10 @@ try:
     os.fchmod(dir_fd, 0o700)
     srv.listen(16)
     srv.settimeout(1.5)
+    # Restore standard 0022 umask now that root-only socket/lockfile are bound and chmodded
+    # so spawned bridge subcommands, dnsmasq, and waydroid container daemons do not create
+    # 0700 overlayfs upperdirs or 0600 container/DHCP lease files.
+    os.umask(0o022)
 except BaseException:
     if srv is not None:
         try:
@@ -5323,6 +5422,7 @@ def _run_child_with_timeout(cmd_argv: list[str], timeout: float) -> tuple[int, s
         stderr=subprocess.PIPE,
         text=True,
         start_new_session=True,
+        umask=0o022,
     )
     try:
         stdout, stderr = proc.communicate(timeout=timeout)
@@ -5444,9 +5544,15 @@ def _handle(conn: socket.socket) -> None:
             return
         req = json.loads(data.split(b"\n", 1)[0].decode("utf-8"))
         subcmd = str(req.get("subcmd", ""))
-        # Lock-free ping fast path (includes pinned aio_home for client identity verification)
+        # Lock-free ping fast path (includes pinned aio_home and bridge_sha256 for identity verification)
         if subcmd == "ping":
-            resp = {"rc": 0, "stdout": "pong", "stderr": "", "aio_home": pinned_aio_home}
+            resp = {
+                "rc": 0,
+                "stdout": "pong",
+                "stderr": "",
+                "aio_home": pinned_aio_home,
+                "bridge_sha256": bridge_sha256,
+            }
         elif subcmd == "register-lease":
             with leases_lock:
                 if peer_pid > 1:

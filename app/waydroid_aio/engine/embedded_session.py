@@ -13,6 +13,7 @@ from gi.repository import GLib
 
 from waydroid_aio.core.host import display_directory
 from waydroid_aio.core.instance_service import InstanceService, PropertyManager, SessionState
+from waydroid_aio.core.instance_store import resolve_aio_home
 from waydroid_aio.core.log import logger
 
 
@@ -75,14 +76,31 @@ class EmbeddedSession:
         self._runtime_dir.cleanup()
 
     def _read_container_log_tail(self, max_chars: int = 500) -> str:
-        log_path = Path(f"/run/waydroid-aio/slot-{self.service.slot}/waydroid-container.log")
-        try:
-            text = log_path.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
+        inst_env = self.service.instance_env()
+        inst_dir_raw = inst_env.get("WAYDROID_AIO_INSTANCE_DIR")
+        inst_dir = (
+            Path(inst_dir_raw)
+            if inst_dir_raw
+            else (resolve_aio_home() / "instances" / self.service.instance_id)
+        )
+        candidates = [
+            Path(f"/run/waydroid-aio/slot-{self.service.slot}/waydroid-container.log"),
+            inst_dir / "waydroid.log",
+        ]
+        parts: list[str] = []
+        for log_path in candidates:
+            try:
+                text = log_path.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if text:
+                parts.append(text[-max_chars:] if len(text) > max_chars else text)
+        if not parts:
             return ""
-        if len(text) > max_chars:
-            return text[-max_chars:]
-        return text
+        combined = " | ".join(parts)
+        if len(combined) > max_chars:
+            return combined[-max_chars:]
+        return combined
 
     def _launcher_output_tail(self, max_chars: int = 500) -> str:
         if self.launcher is None:

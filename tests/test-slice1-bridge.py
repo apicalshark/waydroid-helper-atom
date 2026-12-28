@@ -1872,3 +1872,135 @@ def test_embedded_session_start_retries_status_timeout_and_reports_diagnostics(
         assert "WayDroid container is not listening" in msg4
     finally:
         session4.release_display()
+
+
+def test_bridge_umask_repair_stale_serve_detection_and_waydroid_log_tail(tmp_path, monkeypatch):
+    """Regression test for cmd_serve umask 0077 leak, 0700 overlay dir repair,
+    stale serve bridge_sha256 detection, and EmbeddedSession waydroid.log reading."""
+    import asyncio
+    import hashlib
+    import importlib
+    import os
+    import stat
+    import subprocess
+
+    from waydroid_aio.core.bridge_client import BridgeClient
+
+    bridge_path = REPO_ROOT / "runtime" / "waydroid-aio-bridge"
+    bridge_text = bridge_path.read_text(encoding="utf-8")
+
+    # 1. Static checks on bridge umask, log/lease chmods, PATH check, and cmd_serve ping.
+    assert "umask 0022" in bridge_text
+    assert "os.umask(0o022)" in bridge_text
+    assert "umask=0o022," in bridge_text
+    assert 'chmod 0644 "$log_file"' in bridge_text
+    assert 'chmod 0644 "$lease_file"' in bridge_text
+    assert '"bridge_sha256": bridge_sha256' in bridge_text
+    assert '":$proc_path:" != *":$appdir/bin:"*' in bridge_text
+
+    # 2. Live execution of prepare_instance_dirs() under umask 0077 repairs pre-existing 0700 dirs.
+    inst_dir = tmp_path / "aio" / "instances" / "default"
+    for rel in (
+        "overlay",
+        "overlay/vendor",
+        "overlay_rw",
+        "overlay_rw/system",
+        "overlay_rw/vendor",
+        "overlay_work",
+        "rootfs",
+        "data",
+        "host-permissions",
+    ):
+        d = inst_dir / rel
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+
+    uid = os.getuid()
+    gid = os.getgid()
+    script = (
+        f"source <(sed '/^main /,$d' {bridge_path})\n"
+        f"umask 0077\n"
+        f'prepare_instance_dirs "{inst_dir}" "{uid}" "{gid}" ""\n'
+    )
+    res = subprocess.run(
+        ["bash", "-c", script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, f"prepare_instance_dirs failed: {res.stderr}"
+    for rel in (
+        "overlay",
+        "overlay/vendor",
+        "overlay_rw",
+        "overlay_rw/system",
+        "overlay_rw/vendor",
+        "overlay_work",
+        "overlay_work/system",
+        "overlay_work/vendor",
+        "rootfs",
+        "data",
+        "host-permissions",
+    ):
+        mode = stat.S_IMODE(os.stat(inst_dir / rel).st_mode)
+        assert mode == 0o755, f"{rel} should be repaired to 0755, got {oct(mode)}"
+
+    # 3. BridgeClient.ping_session() rejects stale cmd_serve whose bridge_sha256 mismatches.
+    fake_appdir = tmp_path / "appdir"
+    fake_bridge = fake_appdir / "bin" / "waydroid-aio-bridge"
+    fake_bridge.parent.mkdir(parents=True)
+    fake_bridge.write_bytes(b"#!/usr/bin/env bash\necho new-bridge\n")
+    expected_sha = hashlib.sha256(fake_bridge.read_bytes()).hexdigest()
+
+    fake_sock = tmp_path / "bridge.sock"
+    fake_sock.write_text("", encoding="utf-8")
+    client = BridgeClient(appdir=fake_appdir, aio_home=tmp_path / "aio", socket_path=fake_sock)
+
+    rpc_calls: list[str] = []
+
+    async def _stale_rpc(subcmd: str, _args=None, *, timeout: float = 300.0):
+        rpc_calls.append(subcmd)
+        if subcmd == "ping":
+            return {
+                "rc": 0,
+                "stdout": "pong",
+                "stderr": "",
+                "aio_home": str(client.aio_home),
+                "bridge_sha256": "0" * 64,
+            }
+        return {"rc": 0, "stdout": "bye", "stderr": ""}
+
+    monkeypatch.setattr(client, "_rpc", _stale_rpc)
+    assert asyncio.run(client.ping_session()) is False
+    assert rpc_calls == ["ping", "shutdown"]
+
+    async def _fresh_rpc(subcmd: str, _args=None, *, timeout: float = 300.0):
+        return {
+            "rc": 0,
+            "stdout": "pong",
+            "stderr": "",
+            "aio_home": str(client.aio_home),
+            "bridge_sha256": expected_sha,
+        }
+
+    monkeypatch.setattr(client, "_rpc", _fresh_rpc)
+    assert asyncio.run(client.ping_session()) is True
+
+    # 4. EmbeddedSession._read_container_log_tail() reads <inst_dir>/waydroid.log when present.
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("WAYDROID_AIO_HOME", str(tmp_path / "aio"))
+    monkeypatch.setenv("WAYDROID_AIO_INSTANCE", "default")
+    monkeypatch.setenv("WAYDROID_AIO_INSTANCE_DIR", str(inst_dir))
+    (inst_dir / "waydroid.log").write_text(
+        "(1234) [Mon] lxc-start: waydroid-slot0: failed to mount rootfs\n",
+        encoding="utf-8",
+    )
+    es_mod = importlib.import_module("waydroid_aio.engine.embedded_session")
+    monkeypatch.setattr(es_mod.GLib, "get_user_runtime_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(es_mod, "display_directory", lambda: tmp_path)
+    session = es_mod.EmbeddedSession(instance_id="default", slot=0)
+    try:
+        tail = session._read_container_log_tail()
+        assert "lxc-start: waydroid-slot0: failed to mount rootfs" in tail
+    finally:
+        session.release_display()
