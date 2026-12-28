@@ -50,6 +50,8 @@ def _peer_uid_matches(writer: asyncio.StreamWriter) -> bool:
 
 
 class Server:
+    _initialized: bool = False
+
     def __init__(
         self,
         host: str | None = None,
@@ -83,7 +85,7 @@ class Server:
         self.disconnected_event = asyncio.Event()
         self.server_task: asyncio.Task[None] = asyncio.create_task(self.start_server())
 
-        Server._initialized = True
+        type(self)._initialized = True
         endpoint = str(self.socket_path) if self.socket_path is not None else f"{host}:{port}"
         logger.info("Server initialized on %s", endpoint)
 

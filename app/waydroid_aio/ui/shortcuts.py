@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from gettext import gettext as _
 
@@ -61,9 +62,15 @@ def register_window_accelerators(
             app.set_accels_for_action(spec.action, list(spec.accels))
 
 
-def present_shortcuts_dialog(parent: Gtk.Window) -> bool:
+def present_shortcuts_dialog(
+    parent: Gtk.Window,
+    *,
+    on_fallback_toast: Callable[[str], None] | None = None,
+) -> bool:
     """Present the unified Libadwaita Keyboard Shortcuts dialog; returns True if shown."""
     if not hasattr(Adw, "ShortcutsDialog"):
+        if callable(on_fallback_toast):
+            on_fallback_toast(_("Keyboard Shortcuts dialog requires Libadwaita 1.8+."))
         return False
     dialog = Adw.ShortcutsDialog()
     sections = (

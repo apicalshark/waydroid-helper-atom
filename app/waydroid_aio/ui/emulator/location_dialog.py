@@ -9,6 +9,7 @@ import urllib.request
 from dataclasses import replace
 from gettext import gettext as _
 from pathlib import Path
+from typing import Any
 
 import gi
 
@@ -92,9 +93,9 @@ class VirtualLocationWindow(Adw.Dialog):
         self.search_task: asyncio.Task | None = None
         self.busy = False
         self.closed = False
-        self.map = None
-        self.marker = None
-        self.press = None
+        self.map: Any = None
+        self.marker: Any = None
+        self.press: tuple[float, float] | None = None
 
         self.connect("closed", self._dismissed)
 
@@ -365,25 +366,23 @@ class VirtualLocationWindow(Adw.Dialog):
                 )
                 pick_btn = Gtk.Button(child=lbl, hexpand=True)
                 pick_btn.add_css_class("flat")
-                pick_btn.connect(
-                    "clicked",
-                    lambda _, p=fav: (
-                        self._select(p, center=True),
-                        self.favorites_popover.popdown(),
-                    ),
-                )
+
+                def _on_pick_fav(_btn: Gtk.Button, p: Place = fav) -> None:
+                    self._select(p, center=True)
+                    self.favorites_popover.popdown()
+
+                pick_btn.connect("clicked", _on_pick_fav)
                 del_btn = Gtk.Button(
                     icon_name="user-trash-symbolic",
                     tooltip_text=_("Remove Favorite"),
                 )
                 del_btn.add_css_class("flat")
-                del_btn.connect(
-                    "clicked",
-                    lambda _, n=fav.name: (
-                        self.service.remove_favorite(n),
-                        self._show_favorites(self.favorites_popover),
-                    ),
-                )
+
+                def _on_del_fav(_btn: Gtk.Button, n: str = fav.name) -> None:
+                    self.service.remove_favorite(n)
+                    self._show_favorites(self.favorites_popover)
+
+                del_btn.connect("clicked", _on_del_fav)
                 row.append(pick_btn)
                 row.append(del_btn)
                 box.append(row)
@@ -502,9 +501,12 @@ class VirtualLocationWindow(Adw.Dialog):
             )
             button = Gtk.Button(child=label, tooltip_text=text)
             button.add_css_class("flat")
-            button.connect(
-                "clicked", lambda _, p=place: (self._select(p, center=True), popover.popdown())
-            )
+
+            def _on_pick_place(_btn: Gtk.Button, p: Place = place) -> None:
+                self._select(p, center=True)
+                popover.popdown()
+
+            button.connect("clicked", _on_pick_place)
             box.append(button)
         scroll = Gtk.ScrolledWindow(
             max_content_height=290,

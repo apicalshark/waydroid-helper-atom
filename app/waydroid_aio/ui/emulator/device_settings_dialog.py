@@ -7,6 +7,7 @@ import os
 from collections.abc import Callable
 from gettext import gettext as _
 from pathlib import Path
+from typing import Any
 
 from gi.repository import Adw, GLib, Gtk
 
@@ -284,7 +285,8 @@ def performance_page(
                 status_banner.set_revealed(False)
 
         def _flush_limits() -> None:
-            timer_id = int(state["timer_id"])  # type: ignore[arg-type]
+            raw_timer = state["timer_id"]
+            timer_id = raw_timer if isinstance(raw_timer, int) else 0
             if timer_id:
                 GLib.source_remove(timer_id)
                 state["timer_id"] = 0
@@ -320,14 +322,19 @@ def performance_page(
                     prev_fps.cancel()
                 state["fps_task"] = asyncio.create_task(_apply_fps(fps_val))
 
+        def _on_limits_timeout() -> bool:
+            _flush_limits()
+            return bool(GLib.SOURCE_REMOVE)
+
         def _schedule_limits(*_args) -> None:
             state["dirty"] = True
-            timer_id = int(state["timer_id"])  # type: ignore[arg-type]
+            raw_timer = state["timer_id"]
+            timer_id = raw_timer if isinstance(raw_timer, int) else 0
             if timer_id:
                 GLib.source_remove(timer_id)
             state["timer_id"] = GLib.timeout_add(
                 _LIMIT_DEBOUNCE_MS,
-                lambda: (_flush_limits(), GLib.SOURCE_REMOVE)[1],
+                _on_limits_timeout,
             )
 
         if callable(register_flush):
@@ -423,7 +430,11 @@ def device_profile_page(
 
     def _on_apply(_btn) -> None:
         idx = profile_row.get_selected()
-        selected = profiles[idx] if 0 <= idx < len(profiles) else DeviceProfile(name="Waydroid")
+        selected = (
+            profiles[idx]
+            if 0 <= idx < len(profiles)
+            else DeviceProfile(name="Waydroid", properties={})
+        )
         custom_brand = brand_row.get_text().strip()
         custom_model = model_row.get_text().strip()
         if instance_cfg is not None and store is not None:
@@ -550,7 +561,7 @@ class DeviceSettingsDialog(Adw.Dialog):
         get_serial: Callable[[], str | None] | None = None,
         on_display_mode_saved=None,
         on_clipboard_sync_changed=None,
-        on_instance_updated: Callable[[object], None] | None = None,
+        on_instance_updated: Callable[[Any], None] | None = None,
     ) -> None:
         title = (
             _("Instance Settings — {name}").format(name=instance_cfg.name)
@@ -569,6 +580,7 @@ class DeviceSettingsDialog(Adw.Dialog):
         self._handler = None
         self.connect("closed", self._on_closed)
 
+        self.display: DisplaySettingsPage | None = None
         self.stack = Adw.ViewStack()
         if preferences is not None and is_running:
             self.display = DisplaySettingsPage(
@@ -579,14 +591,12 @@ class DeviceSettingsDialog(Adw.Dialog):
             )
             display_widget: Gtk.Widget = self.display
         elif instance_cfg is not None and store is not None:
-            self.display = None
             display_widget = _build_preboot_display_page(
                 instance_cfg=instance_cfg,
                 store=store,
                 on_instance_updated=on_instance_updated,
             )
         else:
-            self.display = None
             display_widget = Adw.PreferencesPage()
 
         perf_widget = performance_page(

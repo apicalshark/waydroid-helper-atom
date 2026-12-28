@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import secrets
 import tempfile
+from collections.abc import Callable
 from datetime import datetime
 from gettext import gettext as _
 from pathlib import Path
+from typing import Any
 
 from gi.repository import Adw, Gio, GLib, Gtk
 
@@ -79,11 +81,11 @@ class EmulatorTools:
             instance_dir=inst_dir,
             aio_home=aio_home,
         )
-        self.location_window = None
-        self.record_task = None
-        self.record_pid = None
+        self.location_window: Any = None
+        self.record_task: asyncio.Task[Any] | None = None
+        self.record_pid: str | None = None
         self.record_ready = asyncio.Event()
-        self.on_recording_changed = None
+        self.on_recording_changed: Callable[..., Any] | None = None
 
     def capture_dir(self) -> Path:
         cfg = getattr(self.window, "instance_config", None)
@@ -218,6 +220,7 @@ class EmulatorTools:
                 stderr=asyncio.subprocess.PIPE,
                 env=adb_environment(),
             )
+            assert proc.stdout is not None
             line = await asyncio.wait_for(proc.stdout.readline(), 8)
             if not line.strip().isdigit():
                 raise RuntimeError(_("Could not start screen recording."))

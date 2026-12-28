@@ -175,7 +175,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self.macro_store = MacroStore(inst_dir / "helper-config" / "macros.json")
         self.boot_state = BootStateMachine()
         self.foreground_package = "home"
-        self.profile_dialog = None
+        self.profile_dialog: MappingProfilesDialog | None = None
         self.connect("notify::is-active", self._on_input_focus_changed)
         if self.find_property("visible-dialog"):
             self.connect("notify::visible-dialog", self._on_input_focus_changed)
@@ -278,7 +278,6 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         )
         self._attach_host_clipboard()
         self.tools.on_recording_changed = self._on_capture_state_changed
-        self.recorder.on_state_changed = self._on_capture_state_changed
 
         from waydroid_aio.core.transfer_coordinator import TransferCoordinator
 
@@ -404,9 +403,9 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
 
         self._placed_controls = self.fixed.observe_children()
         self._placed_controls.connect("items-changed", lambda *_: self.queue_editor_refresh())
-        self.resolution_refresh = None
+        self.resolution_refresh: asyncio.Task[None] | None = None
         self.viewport.connect("output-resized", self._queue_resolution_refresh)
-        self.startup = None
+        self.startup: asyncio.Task[None] | None = None
         self.connect("map", self._on_map)
         self.switch_mode(self.MAPPING_MODE)
 
@@ -474,7 +473,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             self.profiles.load_initial()
 
     def _queue_resolution_refresh(self, *_) -> None:
-        if not self.server.connected_event.is_set() or self._is_closing:
+        if self.server is None or not self.server.connected_event.is_set() or self._is_closing:
             return
         if self.resolution_refresh:
             self.resolution_refresh.cancel()
@@ -628,6 +627,8 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             await apply_android_mode(service.adb_helper.serial, mode)
             if not await service.setup():
                 raise RuntimeError(_("Could not connect the Android input controls over ADB."))
+            if self.server is None:
+                raise RuntimeError(_("Android input control server is unavailable."))
             await asyncio.wait_for(self.server.connected_event.wait(), 20)
             self.boot_state.transition(BootPhase.READY)
             asyncio.create_task(self._reapply_saved_instance_limits(service.adb_helper.serial))
@@ -829,7 +830,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
     def send_key(self, keycode) -> None:
         if self.profiles.edit:
             return
-        if not self.server.connected_event.is_set():
+        if self.server is None or not self.server.connected_event.is_set():
             self.show_notification(_("Android input is not connected."))
             return
         for action in (AKeyEventAction.DOWN, AKeyEventAction.UP):
@@ -1200,7 +1201,11 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         self._host_clipboard_handler = clipboard.connect("changed", self._on_host_clipboard_changed)
 
     def _on_host_clipboard_changed(self, clipboard: Gdk.Clipboard) -> None:
-        if not self._clipboard_sync_enabled or not self.server.connected_event.is_set():
+        if (
+            not self._clipboard_sync_enabled
+            or self.server is None
+            or not self.server.connected_event.is_set()
+        ):
             return
         clipboard.read_text_async(None, self._on_host_clipboard_text_ready)
 
@@ -1559,9 +1564,10 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         return mode
 
     def _sync_display_settings(self) -> None:
-        if self.device_settings:
+        if self.device_settings and self.device_settings.display is not None:
             connected = (
                 self._display_connected
+                and self.server is not None
                 and self.server.connected_event.is_set()
                 and not self.restarting
             )
@@ -1587,7 +1593,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
         return False
 
     def run_device_action(self, callback) -> None:
-        if not self.server.connected_event.is_set() or self.restarting:
+        if self.server is None or not self.server.connected_event.is_set() or self.restarting:
             self.show_notification(_("Android input is not connected."))
             return
 
@@ -1636,7 +1642,7 @@ class EmulatorWindow(MappingWindowBase, Adw.ApplicationWindow):
             await self.tools.finish()
             await self.cleanup_scrcpy()
             await self.session.close()
-            if self.server.connected_event.is_set():
+            if self.server is not None and self.server.connected_event.is_set():
                 await asyncio.wait_for(self.server.disconnected_event.wait(), 10)
             if not self._is_closing:
                 self.startup = None

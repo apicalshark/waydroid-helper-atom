@@ -102,3 +102,25 @@ def test_release_workflow_isolation_and_hardening():
     assert "WORKSPACE_RO" in docker_sh
     pkg_sh = (REPO / "packaging" / "make-aio-appimage.sh").read_text(encoding="utf-8")
     assert "run_with_timeout" in pkg_sh
+
+
+def test_ci_cancellation_and_full_app_mypy_ratchet():
+    ci_text = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "!cancelled() &&" in ci_text
+    assert "always() &&" not in ci_text
+    assert "mypy app/waydroid_aio/core" not in ci_text
+    assert "run: mypy" in ci_text
+
+    agents_text = (REPO / "AGENTS.md").read_text(encoding="utf-8")
+    assert "mypy app/waydroid_aio/core" not in agents_text
+
+
+def test_release_workflow_rerun_artifact_scoping_and_preflight():
+    rel_text = (REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "mypy app/waydroid_aio/core" not in rel_text
+    assert "github.run_id" in rel_text
+    assert "github.run_attempt" in rel_text
+    assert "needs.build.outputs.artifact_name" in rel_text
+    assert "target_commitish:" in rel_text
+    assert "releases?per_page=100" in rel_text
+    assert "git/ref/tags/" in rel_text

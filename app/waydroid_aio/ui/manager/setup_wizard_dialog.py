@@ -102,20 +102,19 @@ class SetupWizardDialog(Adw.Dialog):
         )
         group.add(binder_row)
 
-        bwrap_probe = probe_bwrap_binary()
+        bwrap_path, bwrap_detail = probe_bwrap_binary()
+        bwrap_usable = bwrap_path is not None
         bwrap_row = Adw.ActionRow(
             title=_("Bubblewrap Sandbox (Extensions)"),
             subtitle=(
-                _("Ready ({path})").format(path=bwrap_probe.path)
-                if bwrap_probe.usable
-                else (bwrap_probe.detail or _("Not available — Extensions require bubblewrap."))
+                _("Ready ({path})").format(path=bwrap_path)
+                if bwrap_usable
+                else (bwrap_detail or _("Not available — Extensions require bubblewrap."))
             ),
             use_markup=False,
         )
         bwrap_row.add_suffix(
-            Gtk.Image(
-                icon_name="emblem-ok-symbolic" if bwrap_probe.usable else "dialog-warning-symbolic"
-            )
+            Gtk.Image(icon_name="emblem-ok-symbolic" if bwrap_usable else "dialog-warning-symbolic")
         )
         group.add(bwrap_row)
 

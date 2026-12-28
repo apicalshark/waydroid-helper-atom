@@ -6,6 +6,7 @@ import os
 from collections.abc import Callable
 from gettext import gettext as _
 from pathlib import Path
+from typing import Any
 
 from gi.repository import Gtk
 
@@ -224,6 +225,7 @@ class SyncBridge:
         dev_res = self.window.screen_geometry.get_resolution()
         payload = event.payload
 
+        ctrl_msg: Any
         if event.kind == "touch":
             x, y = denormalize_point(payload["nx"], payload["ny"], host_w, host_h)
             ctrl_msg = InjectTouchEventMsg(

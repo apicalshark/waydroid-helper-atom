@@ -21,9 +21,14 @@ from waydroid_aio.engine.ui.layout_file_actions import LayoutFileActions
 class WidgetSource(Protocol):
     def iter_widgets(self) -> Iterable[Any]: ...
 
+    def clear_all_selections(self) -> None: ...
+
 
 class ContextMenuHost(Protocol):
     workspace_manager: WidgetSource
+    profiles: Any
+    gamepad: Any
+    screen_geometry: Any
 
     def create_widget_at_position(self, widget: Any, x: int, y: int) -> None: ...
 
@@ -54,9 +59,9 @@ class WidgetLayoutOperations(Protocol):
     def load_layout(
         self,
         file_path: str,
-        widget_factory: WidgetFactoryView,
+        widget_factory: Any,
         clear_widgets: Callable[[], None],
-        create_widget_at_position: Callable[[Any, int, int], None],
+        create_widget_at_position: Callable[[Any, float, float], None],
     ) -> int: ...
 
 
@@ -100,17 +105,18 @@ class ContextMenuManager:
         self._flow_box: "Gtk.FlowBox | None" = None
         self._tool_flow: "Gtk.FlowBox | None" = None
 
-    def show_widget_creation_menu(self, x: int, y: int, widget_factory: WidgetFactoryView):
+    def show_widget_creation_menu(self, x: float, y: float, widget_factory: WidgetFactoryView):
         if self._popover is None:
             self._create_popover()
 
-        self._update_menu_content(x, y, widget_factory)
+        self._update_menu_content(int(x), int(y), widget_factory)
 
         rect = Gdk.Rectangle()
         rect.x = int(x)
         rect.y = int(y)
         rect.width = 1
         rect.height = 1
+        assert self._popover is not None
         self._popover.set_pointing_to(rect)
         self._popover.popup()
 
@@ -261,13 +267,13 @@ class ContextMenuManager:
                 button.set_size_request(82, 54)
             else:
                 button.set_size_request(100, 40)
-            button.connect(
-                "clicked",
-                lambda btn, wtype=widget_type: [
-                    self._create_widget_callback(wtype, x, y, widget_factory),
-                    self._popover.popdown() if self._popover else None,
-                ],
-            )
+
+            def _on_widget_clicked(_btn: Gtk.Button, wtype: str = widget_type) -> None:
+                self._create_widget_callback(wtype, x, y, widget_factory)
+                if self._popover is not None:
+                    self._popover.popdown()
+
+            button.connect("clicked", _on_widget_clicked)
             self._flow_box.append(button)
 
     def _populate_tool_buttons(self, widget_factory: WidgetFactoryView) -> None:
@@ -332,7 +338,10 @@ class ContextMenuManager:
         )
 
     def load_layout(self, widget_factory: WidgetFactoryView) -> None:
-        self.file_actions.load_layout(lambda path: self.open_layout(path, widget_factory))
+        def _on_load(path: str) -> None:
+            self.open_layout(path, widget_factory)
+
+        self.file_actions.load_layout(_on_load)
 
     def open_layout(self, path: str, widget_factory: WidgetFactoryView) -> int:
         return self.layout_service.load_layout(
