@@ -1654,3 +1654,121 @@ def test_dbus_validate_session_accepts_all_session_manager_fields_and_rejects_in
     finally:
         wl_sock.close()
         pa_sock.close()
+
+
+def test_patch04_stale_session_recovery_and_pulse_mount_guard() -> None:
+    """Verify patch 04 recovers from orphaned D-Bus sessions, surfaces id.waydro.* errors, and guards empty pulse paths."""
+    p4 = (REPO_ROOT / "patches" / "waydroid" / "04-multi-instance-dbus-lxc.patch").read_text(
+        encoding="utf-8"
+    )
+    # 1. app_manager.py maybeLaunchLater checks ContainerManager.GetSession() before reusing a stale session
+    assert "def maybeLaunchLater(args, launchNow):" in p4
+    assert "container_session = cm.GetSession()" in p4
+    assert "Stale Waydroid session detected without active container" in p4
+    assert "session_svc.Stop()" in p4
+
+    # 2. session_manager.py surfaces id.waydro.* D-Bus exceptions and exits non-zero on Start failure
+    assert 'dbus_name.startswith(("org.freedesktop.DBus.Python", "id.waydro."))' in p4
+    assert "sys.exit(1)" in p4
+
+    # 3. lxc.py generate_session_lxc_config skips PulseAudio bind mount when pulse_runtime_path is empty or socket absent
+    assert 'if session.get("pulse_runtime_path"):' in p4
+    assert "if os.path.exists(pulse_host_socket):" in p4
+
+
+def test_embedded_session_start_retries_status_timeout_and_reports_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify EmbeddedSession.start() retries inner status() timeouts and reports rich diagnostics on outer timeout."""
+    import importlib
+    import types
+
+    runtime_dir = tmp_path / "run-user"
+    runtime_dir.mkdir()
+
+    if "gi" not in sys.modules:
+        fake_glib = types.SimpleNamespace(get_user_runtime_dir=lambda: str(runtime_dir))
+        fake_repo = types.ModuleType("gi.repository")
+        fake_repo.GLib = fake_glib  # type: ignore[attr-defined]
+        fake_gi = types.ModuleType("gi")
+        fake_gi.require_version = lambda *_args, **_kwargs: None  # type: ignore[attr-defined]
+        fake_gi.repository = fake_repo  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "gi", fake_gi)
+        monkeypatch.setitem(sys.modules, "gi.repository", fake_repo)
+        monkeypatch.delitem(sys.modules, "waydroid_aio.engine.embedded_session", raising=False)
+
+    from waydroid_aio.core.instance_service import SessionInfo, SessionState
+
+    es_mod = importlib.import_module("waydroid_aio.engine.embedded_session")
+    monkeypatch.setattr(es_mod, "display_directory", lambda: runtime_dir)
+    monkeypatch.setattr(es_mod.GLib, "get_user_runtime_dir", lambda: str(runtime_dir))
+
+    # Case 1: inner TimeoutError on status() is retried and startup completes once IP + boot_completed=1 arrive.
+    session = es_mod.EmbeddedSession(instance_id="default", slot=0)
+    try:
+        fake_proc = types.SimpleNamespace(pid=4242, returncode=None)
+        fake_launcher = types.SimpleNamespace(
+            process=fake_proc,
+            stderr_text=lambda: "",
+            stdout_text=lambda: "",
+        )
+        status_calls = 0
+
+        async def _fake_status():
+            nonlocal status_calls
+            status_calls += 1
+            if status_calls == 1:
+                return SessionInfo(SessionState.STOPPED)
+            if status_calls == 2:
+                raise TimeoutError("transient waydroid status timeout during cold start")
+            return SessionInfo(
+                SessionState.RUNNING,
+                wayland_display=session.socket,
+                ip_address="192.168.240.10",
+            )
+
+        session.status = _fake_status  # type: ignore[method-assign]
+        session.service.show_full_ui = AsyncMock(return_value=fake_launcher)  # type: ignore[method-assign]
+        session.properties.get = AsyncMock(return_value="1")  # type: ignore[method-assign]
+
+        ip = asyncio.run(session.start())
+        assert ip == "192.168.240.10"
+        assert status_calls == 3
+    finally:
+        session.release_display()
+
+    # Case 2: outer timeout includes last observed state/display/ip/launcher output in TimeoutError message.
+    session2 = es_mod.EmbeddedSession(instance_id="default", slot=0)
+    try:
+        fake_proc2 = types.SimpleNamespace(pid=4243, returncode=None)
+        fake_launcher2 = types.SimpleNamespace(
+            process=fake_proc2,
+            stderr_text=lambda: "Waiting for binder Service Manager...",
+            stdout_text=lambda: "",
+        )
+        first = True
+
+        async def _stalled_status():
+            nonlocal first
+            if first:
+                first = False
+                return SessionInfo(SessionState.STOPPED)
+            return SessionInfo(
+                SessionState.RUNNING,
+                wayland_display=session2.socket,
+                ip_address=None,
+            )
+
+        session2.status = _stalled_status  # type: ignore[method-assign]
+        session2.service.show_full_ui = AsyncMock(return_value=fake_launcher2)  # type: ignore[method-assign]
+        real_timeout = asyncio.timeout
+        monkeypatch.setattr(es_mod.asyncio, "timeout", lambda _secs: real_timeout(0.05))
+
+        with pytest.raises(TimeoutError) as exc_info:
+            asyncio.run(session2.start())
+        msg = str(exc_info.value)
+        assert "state=running" in msg
+        assert "ip=None" in msg
+        assert "Waiting for binder Service Manager" in msg
+    finally:
+        session2.release_display()

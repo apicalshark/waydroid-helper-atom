@@ -89,31 +89,81 @@ class EmbeddedSession:
             )
         elif status.wayland_display != self.socket or not self.launcher:
             raise RuntimeError(_("Another Waydroid session is running."))
-        async with asyncio.timeout(100):
-            while True:
-                if self.launcher.process.returncode is not None:
-                    logger.warning(
-                        "Embedded launcher exited on %s: %s",
-                        self.socket,
-                        self.launcher.stderr_text().strip() or self.launcher.stdout_text().strip(),
-                    )
-                    raise RuntimeError(
-                        _("Waydroid exited during startup (status %s).")
-                        % self.launcher.process.returncode
-                    )
-                status = await self.status()
-                display = status.wayland_display
-                if display and display != self.socket:
-                    raise RuntimeError(_("Another Waydroid session is running."))
-                if display == self.socket and status.ip_address:
+        last_status = status
+        last_booted: str | None = None
+        logged_running = False
+        logged_ip = False
+        try:
+            async with asyncio.timeout(100):
+                while True:
+                    if self.launcher.process.returncode is not None:
+                        logger.warning(
+                            "Embedded launcher exited on %s: %s",
+                            self.socket,
+                            self.launcher.stderr_text().strip()
+                            or self.launcher.stdout_text().strip(),
+                        )
+                        raise RuntimeError(
+                            _("Waydroid exited during startup (status %s).")
+                            % self.launcher.process.returncode
+                        )
                     try:
-                        booted = await self.properties.get("sys.boot_completed")
+                        status = await self.status()
                     except TimeoutError:
-                        logger.info("Waiting for Android platform service on %s", display)
+                        logger.info("Waiting for Waydroid container status on %s", self.socket)
                         continue
-                    if booted == "1":
-                        return str(ipaddress.IPv4Address(status.ip_address))
-                await asyncio.sleep(0.5)
+                    last_status = status
+                    display = status.wayland_display
+                    if display and display != self.socket:
+                        raise RuntimeError(_("Another Waydroid session is running."))
+                    if display == self.socket and not logged_running:
+                        logged_running = True
+                        logger.info(
+                            "Embedded Waydroid (%s) session active on %s",
+                            self.service.instance_id,
+                            display,
+                        )
+                    if display == self.socket and status.ip_address:
+                        if not logged_ip:
+                            logged_ip = True
+                            logger.info(
+                                "Embedded Waydroid (%s) acquired IP %s on %s",
+                                self.service.instance_id,
+                                status.ip_address,
+                                display,
+                            )
+                        try:
+                            booted = await self.properties.get("sys.boot_completed")
+                        except TimeoutError:
+                            logger.info("Waiting for Android platform service on %s", display)
+                            continue
+                        last_booted = booted
+                        if booted == "1":
+                            return str(ipaddress.IPv4Address(status.ip_address))
+                    await asyncio.sleep(0.5)
+        except TimeoutError as exc:
+            launcher_output = ""
+            if self.launcher is not None:
+                launcher_output = (
+                    self.launcher.stderr_text().strip() or self.launcher.stdout_text().strip()
+                )
+                if len(launcher_output) > 500:
+                    launcher_output = launcher_output[-500:]
+            detail = (
+                f"state={last_status.state.value}, display={last_status.wayland_display!r}, "
+                f"ip={last_status.ip_address!r}, boot_completed={last_booted!r}"
+            )
+            if launcher_output:
+                detail = f"{detail}, launcher={launcher_output!r}"
+            logger.warning(
+                "Timed out waiting for embedded Waydroid (%s) on %s (%s)",
+                self.service.instance_id,
+                self.socket,
+                detail,
+            )
+            raise TimeoutError(
+                _("Timed out waiting for Waydroid to finish booting (%s).") % detail
+            ) from exc
 
     async def close(self):
         if self.launcher is None:

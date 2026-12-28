@@ -1,3 +1,29 @@
+diff --git a/tools/actions/app_manager.py b/tools/actions/app_manager.py
+index 9fceb11..adbd106 100644
+--- a/tools/actions/app_manager.py
++++ b/tools/actions/app_manager.py
+@@ -61,9 +61,19 @@ def remove(args):
+ 
+ def maybeLaunchLater(args, launchNow):
+     try:
+-        tools.helpers.ipc.DBusSessionService()
++        session_svc = tools.helpers.ipc.DBusSessionService()
++        cm = tools.helpers.ipc.DBusContainerService()
++        container_session = cm.GetSession()
++        if not container_session:
++            logging.warning("Stale Waydroid session detected without active container; restarting session")
++            try:
++                session_svc.Stop()
++            except dbus.DBusException:
++                pass
++            tools.actions.session_manager.start(args, launchNow, background=False)
++            return
+         try:
+-            tools.helpers.ipc.DBusContainerService().Unfreeze()
++            cm.Unfreeze()
+         except Exception:
+             logging.error("Failed to unfreeze container. Trying to launch anyways...")
+         launchNow()
 diff --git a/tools/actions/container_manager.py b/tools/actions/container_manager.py
 index 6e088bb..ecd98da 100644
 --- a/tools/actions/container_manager.py
@@ -356,7 +382,7 @@ index 0456e59..71c436b 100644
      if status != "STOPPED":
          if "running_init_in_service" in args:
 diff --git a/tools/actions/session_manager.py b/tools/actions/session_manager.py
-index 4e8426c..ab88c87 100644
+index 4e8426c..a727d4a 100644
 --- a/tools/actions/session_manager.py
 +++ b/tools/actions/session_manager.py
 @@ -39,7 +39,7 @@ def service(args, looper):
@@ -368,6 +394,23 @@ index 4e8426c..ab88c87 100644
      except dbus.exceptions.NameExistsException:
          logging.error("Session is already running")
          if unlocked_cb:
+@@ -98,11 +98,13 @@ def start(args, unlocked_cb=None, background=True):
+         tools.helpers.ipc.DBusContainerService().Start(session)
+     except dbus.DBusException as e:
+         logging.debug(e)
+-        if e.get_dbus_name().startswith("org.freedesktop.DBus.Python"):
+-            logging.error(e.get_dbus_message().splitlines()[-1])
++        dbus_name = e.get_dbus_name() or ""
++        dbus_msg = e.get_dbus_message() or ""
++        if dbus_name.startswith(("org.freedesktop.DBus.Python", "id.waydro.")) and dbus_msg:
++            logging.error(dbus_msg.splitlines()[-1])
+         else:
+             logging.error("WayDroid container is not listening")
+-        sys.exit(0)
++        sys.exit(1)
+ 
+     services.user_manager.start(args, session, unlocked_cb)
+     services.clipboard_manager.start(args)
 diff --git a/tools/actions/status.py b/tools/actions/status.py
 index 6d5f946..f9956ff 100644
 --- a/tools/actions/status.py
@@ -412,7 +455,7 @@ index d5f42c0..edbbbce 100644
 -    return dbus.Interface(dbus.SessionBus().get_object("id.waydro.Session", object_path), intf)
 +    return dbus.Interface(dbus.SessionBus().get_object(session_bus_name(), object_path), intf)
 diff --git a/tools/helpers/lxc.py b/tools/helpers/lxc.py
-index 3eca0d4..afff8cc 100644
+index 3eca0d4..95e30da 100644
 --- a/tools/helpers/lxc.py
 +++ b/tools/helpers/lxc.py
 @@ -16,6 +16,18 @@ import tools.helpers.run
@@ -473,7 +516,19 @@ index 3eca0d4..afff8cc 100644
      command = ["sed", "-i", "s/LXCARCH/{}/".format(platform.machine()), lxc_path + "/config"]
      tools.helpers.run.user(args, command)
      command = ["cp", "-fpr", seccomp_profile, lxc_path + "/waydroid.seccomp"]
-@@ -218,12 +237,17 @@ def generate_session_lxc_config(args, session):
+@@ -211,19 +230,26 @@ def generate_session_lxc_config(args, session):
+         raise OSError("Failed to bind Wayland socket")
+ 
+     # Make sure PULSE_RUNTIME_DIR exists
+-    pulse_host_socket = os.path.join(session["pulse_runtime_path"], "native")
+-    pulse_container_socket = os.path.join(tools.config.defaults["container_pulse_runtime_path"], "native")
+-    make_entry(pulse_host_socket, pulse_container_socket[1:])
++    if session.get("pulse_runtime_path"):
++        pulse_host_socket = os.path.join(session["pulse_runtime_path"], "native")
++        if os.path.exists(pulse_host_socket):
++            pulse_container_socket = os.path.join(tools.config.defaults["container_pulse_runtime_path"], "native")
++            make_entry(pulse_host_socket, pulse_container_socket[1:])
+ 
      if not make_entry(session["waydroid_data"], "data", options="rbind 0 0"):
          raise OSError("Failed to bind userdata")
  
@@ -496,7 +551,7 @@ index 3eca0d4..afff8cc 100644
  
  def make_base_props(args):
      def find_hal(hardware):
-@@ -387,7 +411,7 @@ def setup_host_perms(args):
+@@ -387,7 +413,7 @@ def setup_host_perms(args):
          shutil.copy(filename, tools.config.defaults["host_perms"])
  
  def status(args):
@@ -505,7 +560,7 @@ index 3eca0d4..afff8cc 100644
      try:
          return tools.helpers.run.user(args, command, output_return=True).strip()
      except Exception:
-@@ -411,7 +435,7 @@ def start(args):
+@@ -411,7 +437,7 @@ def start(args):
      os.makedirs(lxc_mount, exist_ok=True)
      command = ["lxc-start", "-P", tools.config.defaults["lxc"],
                 "-s", "lxc.rootfs.mount=" + lxc_mount,
@@ -514,7 +569,7 @@ index 3eca0d4..afff8cc 100644
      tools.helpers.run.user(args, command, output="background")
      wait_for_running(args)
      # Workaround lxc-start changing stdout/stderr permissions to 700
-@@ -420,16 +444,16 @@ def start(args):
+@@ -420,16 +446,16 @@ def start(args):
  
  def stop(args):
      command = ["lxc-stop", "-P",
@@ -534,7 +589,7 @@ index 3eca0d4..afff8cc 100644
      tools.helpers.run.user(args, command)
  
  ANDROID_ENV = {
-@@ -448,7 +472,7 @@ def android_env_attach_options(args):
+@@ -448,7 +474,7 @@ def android_env_attach_options(args):
      local_env = ANDROID_ENV.copy()
      # Include CLASSPATH env that was generated by Android
      command = ["lxc-attach", "-P", tools.config.defaults["lxc"],
@@ -543,7 +598,7 @@ index 3eca0d4..afff8cc 100644
                 "/system/bin/cat" ,"/data/system/environ/classpath"]
      allowed = ["CLASSPATH", "SYSTEMSERVER"]
      with suppress(Exception):
-@@ -470,7 +494,7 @@ def shell(args):
+@@ -470,7 +496,7 @@ def shell(args):
          logging.error("WayDroid container is {}".format(state))
          return
      command = ["lxc-attach", "-P", tools.config.defaults["lxc"],
