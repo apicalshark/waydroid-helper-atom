@@ -218,8 +218,9 @@ configure_portable_xdg() {
         export XDG_CACHE_HOME="$aio_home/xdg/cache"
         export XDG_STATE_HOME="$aio_home/xdg/state"
         export XDG_DATA_HOME="$aio_home/xdg/data"
+        export ANDROID_USER_HOME="$aio_home/xdg/android"
         export GSETTINGS_BACKEND="keyfile"
-        mkdir -p "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME"
+        mkdir -p "$XDG_CONFIG_HOME/glib-2.0/settings" "$XDG_CACHE_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$ANDROID_USER_HOME"
     fi
 }
 

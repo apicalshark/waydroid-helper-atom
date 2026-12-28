@@ -2,20 +2,79 @@
 
 from __future__ import annotations
 
+import getpass
+import io
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tarfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .atomic_fs import atomic_write_stream
 from .host import aio_home_dir
 from .instance_store import InstanceStore
 from .log import get_recent_logs
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)[^\s,;\"']+"), r"\1<REDACTED>"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1<REDACTED>"),
+    (
+        re.compile(
+            r"(?i)\b(token|access_token|refresh_token|api[_-]?key|password|passwd|secret|cookie|gsf[_-]?id|android[_-]?id)\s*([=:])\s*([^\s,;\"'&]+)"
+        ),
+        r"\1\2<REDACTED>",
+    ),
+    (re.compile(r"/run/user/\d+"), "/run/user/<UID>"),
+    (re.compile(r"/(?:home|Users)/[A-Za-z0-9._-]+"), "/home/<USER>"),
+)
+
+
+def redact_sensitive_text(
+    text: str,
+    *,
+    aio_home: Path | None = None,
+    extra_replacements: Sequence[tuple[str, str]] = (),
+) -> str:
+    """Deterministically redact host home paths, usernames, UIDs, and secret tokens."""
+    if not text:
+        return text
+    result = text
+    replacements: list[tuple[str, str]] = []
+    if aio_home is not None:
+        replacements.append((str(aio_home), "<AIO_HOME>"))
+        try:
+            resolved_aio = str(aio_home.expanduser().resolve())
+            if resolved_aio != str(aio_home):
+                replacements.append((resolved_aio, "<AIO_HOME>"))
+        except OSError:
+            pass
+    try:
+        home_str = str(Path.home())
+        if home_str and home_str != "/":
+            replacements.append((home_str, "<HOME>"))
+    except Exception:
+        pass
+    replacements.extend(extra_replacements)
+    # Apply longest paths first so `<AIO_HOME>` inside `<HOME>` matches deterministically.
+    for needle, token in sorted(replacements, key=lambda item: len(item[0]), reverse=True):
+        if needle:
+            result = result.replace(needle, token)
+    for pattern, repl in _SECRET_PATTERNS:
+        result = pattern.sub(repl, result)
+    try:
+        user = os.environ.get("USER") or getpass.getuser()
+    except Exception:
+        user = ""
+    if user and len(user) >= 3 and user not in ("root", "user", "home"):
+        result = re.sub(rf"\b{re.escape(user)}\b", "<USER>", result)
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,7 +268,7 @@ def collect_diagnostics_summary(
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "platform": platform.platform(),
         "python": platform.python_version(),
-        "aio_home": str(home),
+        "aio_home": redact_sensitive_text(str(home), aio_home=home),
         "session_type": os.environ.get("XDG_SESSION_TYPE", "unknown"),
         "renderer": os.environ.get("WAYDROID_AIO_ACTIVE_RENDERER", "auto"),
         "present_mode": os.environ.get("WAYDROID_AIO_ACTIVE_PRESENT_MODE", "auto"),
@@ -218,18 +277,22 @@ def collect_diagnostics_summary(
                 "id": c.check_id,
                 "name": c.name,
                 "status": c.status,
-                "detail": c.detail,
-                "remediation": c.remediation,
+                "detail": redact_sensitive_text(c.detail, aio_home=home),
+                "remediation": redact_sensitive_text(c.remediation, aio_home=home),
             }
             for c in checks
         ],
         "instances": instances,
-        "recent_logs": get_recent_logs(200),
+        "recent_logs": [
+            redact_sensitive_text(line, aio_home=home) for line in get_recent_logs(200)
+        ],
     }
     if include_system_logs:
-        summary["waydroid_status"] = collect_waydroid_status()
-        summary["waydroid_log"] = collect_waydroid_log()
-        summary["android_logcat"] = collect_android_logcat(serial)
+        summary["waydroid_status"] = redact_sensitive_text(collect_waydroid_status(), aio_home=home)
+        summary["waydroid_log"] = redact_sensitive_text(collect_waydroid_log(), aio_home=home)
+        summary["android_logcat"] = redact_sensitive_text(
+            collect_android_logcat(serial), aio_home=home
+        )
     return summary
 
 
@@ -245,11 +308,6 @@ def export_diagnostics_bundle(
         serial=serial,
         include_system_logs=True,
     )
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dest_path.with_suffix(dest_path.suffix + ".tmp")
-
-    import io
-
     summary_bytes = json.dumps(summary, indent=2, ensure_ascii=False).encode("utf-8")
     logs_bytes = ("\n".join(summary["recent_logs"]) + "\n").encode("utf-8")
     entries: list[tuple[str, bytes]] = [
@@ -265,13 +323,10 @@ def export_diagnostics_bundle(
         if text:
             entries.append((fname, (text + "\n").encode("utf-8")))
 
-    try:
-        with tarfile.open(tmp_path, "w:gz") as tf:
+    with atomic_write_stream(dest_path) as raw_fh:
+        with tarfile.open(fileobj=raw_fh, mode="w:gz") as tf:
             for name, payload in entries:
                 info = tarfile.TarInfo(name=name)
                 info.size = len(payload)
                 tf.addfile(info, io.BytesIO(payload))
-        os.replace(tmp_path, dest_path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
     return dest_path

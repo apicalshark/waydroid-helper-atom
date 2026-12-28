@@ -56,6 +56,53 @@ def resolve_application_id(instance: str | None, slot: int = 0) -> str:
     return f"{APP_ID}.Emulator.slot{int(slot)}"
 
 
+def configure_portable_env() -> bool:
+    """Isolate XDG, GSettings keyfile, and ANDROID_USER_HOME when running in portable mode."""
+    aio_home_env = os.environ.get("WAYDROID_AIO_HOME", "").strip()
+    is_portable = os.environ.get("WAYDROID_AIO_PORTABLE") == "1" or bool(aio_home_env)
+    aio_home: Path | None = Path(aio_home_env).expanduser().resolve() if aio_home_env else None
+    if not is_portable:
+        appimage = os.environ.get("APPIMAGE", "").strip()
+        if appimage:
+            sibling = Path(appimage).expanduser().resolve().parent / "waydroid-aio.portable"
+            if sibling.is_dir():
+                is_portable = True
+                aio_home = sibling
+    if not is_portable:
+        return False
+    if aio_home is None:
+        from waydroid_aio.core.instance_store import resolve_aio_home
+
+        aio_home = resolve_aio_home()
+
+    xdg_root = aio_home / "xdg"
+    mapping = {
+        "XDG_CONFIG_HOME": xdg_root / "config",
+        "XDG_CACHE_HOME": xdg_root / "cache",
+        "XDG_STATE_HOME": xdg_root / "state",
+        "XDG_DATA_HOME": xdg_root / "data",
+        "ANDROID_USER_HOME": xdg_root / "android",
+    }
+    for key, target in mapping.items():
+        current = os.environ.get(key, "").strip()
+        if not current:
+            os.environ[key] = str(target)
+        else:
+            target = Path(current)
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+    try:
+        (Path(os.environ["XDG_CONFIG_HOME"]) / "glib-2.0" / "settings").mkdir(
+            parents=True, exist_ok=True
+        )
+    except OSError:
+        pass
+    os.environ.setdefault("GSETTINGS_BACKEND", "keyfile")
+    return True
+
+
 def configure_gi_typelib_path(libdir: str | None = None) -> str:
     """Prepend bundled GI typelib and library directories for Casilda and Manette."""
     base = Path(libdir or LIBDIR)
@@ -191,6 +238,7 @@ def clean_owned_graphics_env(env: dict[str, str] | None = None) -> dict[str, str
 def main(argv: list[str] | None = None) -> int:
     """Run Waydroid AIO Desktop in Instance Manager or Emulator Window mode."""
     args = parse_args(argv)
+    configure_portable_env()
     configure_gi_typelib_path()
 
     instance_id, slot = _resolve_instance_and_slot(

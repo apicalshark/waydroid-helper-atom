@@ -142,6 +142,9 @@ def adb_environment(overrides: dict[str, str] | None = None) -> dict[str, str]:
     if FLATPAK:
         return {**os.environ, **(overrides or {})}
     env = host_environment(overrides, system_path=True)
+    android_user_home = os.environ.get("ANDROID_USER_HOME")
+    if android_user_home and "ANDROID_USER_HOME" not in (overrides or {}):
+        env["ANDROID_USER_HOME"] = android_user_home
     appdir = _active_appimage_dir()
     if appdir and not shutil.which("adb", path=env.get("PATH", "")):
         env["PATH"] = (

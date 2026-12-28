@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .atomic_fs import atomic_write_json, fsync_dir
+from .atomic_fs import atomic_write_json, atomic_write_stream, file_lock, fsync_dir
 from .http_transport import (
     HttpsOnlyRedirectHandler,
     open_https_url,
@@ -32,6 +32,8 @@ _ANDROID_SPARSE_MAGIC = b"\x3a\xff\x26\xed"
 _EXT_SUPERBLOCK_MAGIC = b"\x53\xef"
 _EXT_SUPERBLOCK_OFFSET = 1024 + 56
 _CHUNK_SIZE = 256 * 1024
+_PROGRESS_MIN_INTERVAL_S = 0.1
+_LINK_NAMES = ("current", "system.img", "vendor.img", "image-meta.json")
 
 
 class BaseImageError(RuntimeError):
@@ -109,30 +111,58 @@ def _commit_generation(
     meta: dict[str, object],
 ) -> Path:
     """Atomically publish system.img, vendor.img, and image-meta.json via a generation dir."""
-    gen_name = f".gen-{int(time.time())}-{os.getpid()}-{secrets.token_hex(4)}"
-    gen_dir = target_dir / gen_name
-    gen_dir.mkdir(parents=True, exist_ok=False)
-    try:
-        os.replace(staged_sys, gen_dir / "system.img")
-        os.replace(staged_vnd, gen_dir / "vendor.img")
-        atomic_write_json(gen_dir / "image-meta.json", meta)
-        fsync_dir(gen_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    with file_lock(target_dir / ".pool.lock"):
+        gen_name = f".gen-{int(time.time())}-{os.getpid()}-{secrets.token_hex(4)}"
+        gen_dir = target_dir / gen_name
+        gen_dir.mkdir(parents=True, exist_ok=False)
 
-        _atomic_symlink(gen_name, target_dir / "current")
-        _atomic_symlink("current/system.img", target_dir / "system.img")
-        _atomic_symlink("current/vendor.img", target_dir / "vendor.img")
-        _atomic_symlink("current/image-meta.json", target_dir / "image-meta.json")
-        fsync_dir(target_dir)
-    except BaseException:
-        shutil.rmtree(gen_dir, ignore_errors=True)
-        raise
+        prev_links: dict[str, str | None] = {}
+        for name in _LINK_NAMES:
+            p = target_dir / name
+            if p.is_symlink():
+                prev_links[name] = os.readlink(p)
+            else:
+                prev_links[name] = None
 
-    # Prune superseded generation directories best-effort.
-    for child in target_dir.iterdir():
-        if child.name.startswith(".gen-") and child.name != gen_name and child.is_dir():
-            shutil.rmtree(child, ignore_errors=True)
+        swapped: list[str] = []
+        try:
+            os.replace(staged_sys, gen_dir / "system.img")
+            os.replace(staged_vnd, gen_dir / "vendor.img")
+            atomic_write_json(gen_dir / "image-meta.json", meta)
+            fsync_dir(gen_dir)
 
-    return gen_dir
+            for name, target in (
+                ("current", gen_name),
+                ("system.img", "current/system.img"),
+                ("vendor.img", "current/vendor.img"),
+                ("image-meta.json", "current/image-meta.json"),
+            ):
+                _atomic_symlink(target, target_dir / name)
+                swapped.append(name)
+            fsync_dir(target_dir)
+        except BaseException:
+            # Roll back any symlinks we replaced to their prior targets.
+            for name in reversed(swapped):
+                prev_target = prev_links.get(name)
+                link_path = target_dir / name
+                try:
+                    if prev_target is not None:
+                        _atomic_symlink(prev_target, link_path)
+                    elif link_path.is_symlink():
+                        link_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            fsync_dir(target_dir)
+            shutil.rmtree(gen_dir, ignore_errors=True)
+            raise
+
+        # Prune superseded generation directories best-effort.
+        for child in target_dir.iterdir():
+            if child.name.startswith(".gen-") and child.name != gen_name and child.is_dir():
+                shutil.rmtree(child, ignore_errors=True)
+
+        return gen_dir
 
 
 def validate_image_file(path: Path, *, check_magic: bool = False) -> None:
@@ -274,6 +304,35 @@ class BaseImageService:
             raise BaseImageError(f"Requested version '{wanted}' not found in OTA manifest {url}.")
         return entries[0]
 
+    @staticmethod
+    def _hash_existing_file(path: Path) -> tuple[hashlib._Hash, int]:
+        hasher = hashlib.sha256()
+        total = 0
+        with path.open("rb") as fh:
+            while True:
+                chunk = fh.read(_CHUNK_SIZE)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+                total += len(chunk)
+        return hasher, total
+
+    @staticmethod
+    def _check_free_disk_space(target_dir: Path, required_bytes: int, label: str) -> None:
+        if required_bytes <= 0:
+            return
+        try:
+            free = shutil.disk_usage(target_dir).free
+        except OSError:
+            return
+        if free < required_bytes:
+            need_mb = required_bytes / (1024 * 1024)
+            free_mb = free / (1024 * 1024)
+            raise BaseImageError(
+                f"Not enough free disk space for {label}: need at least {need_mb:.0f} MiB, "
+                f"only {free_mb:.0f} MiB available in {target_dir}."
+            )
+
     def _download_verified_zip(
         self,
         entry: OtaEntry,
@@ -285,38 +344,88 @@ class BaseImageService:
         progress_cb: Callable[[ImageProgress], None] | None,
         log_cb: Callable[[str], None] | None,
         cancel_event: threading.Event | None,
+        resume_part_path: Path | None = None,
     ) -> None:
-        if log_cb:
+        part_path = resume_part_path or dest_zip.with_suffix(dest_zip.suffix + ".part")
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+
+        existing_size = part_path.stat().st_size if part_path.is_file() else 0
+        if entry.size > 0 and existing_size > entry.size:
+            part_path.unlink(missing_ok=True)
+            existing_size = 0
+
+        # If a full `.part` file already exists from a prior interrupted run, verify it directly.
+        if entry.size > 0 and existing_size == entry.size:
+            existing_hasher, _ = self._hash_existing_file(part_path)
+            if existing_hasher.hexdigest().lower() == entry.sha256:
+                if log_cb:
+                    log_cb(f"Resumed completed {label} from cache ({entry.sha256[:12]}…)\n")
+                os.replace(part_path, dest_zip)
+                return
+            part_path.unlink(missing_ok=True)
+            existing_size = 0
+
+        remaining_estimate = max(0, entry.size - existing_size) if entry.size > 0 else 0
+        self._check_free_disk_space(part_path.parent, remaining_estimate, label)
+
+        headers = {"User-Agent": "WaydroidAIO/1.0"}
+        if existing_size > 0:
+            headers["Range"] = f"bytes={existing_size}-"
+            if log_cb:
+                log_cb(
+                    f"Resuming {label}: {entry.filename} from {existing_size / (1024 * 1024):.1f} MiB\n"
+                )
+        elif log_cb:
             log_cb(f"Downloading {label}: {entry.filename}\n")
-        req = urllib.request.Request(entry.url, headers={"User-Agent": "WaydroidAIO/1.0"})
-        hasher = hashlib.sha256()
-        downloaded = 0
+
+        req = urllib.request.Request(entry.url, headers=headers)
+        last_progress_ts = 0.0
         try:
-            with (
-                _open_https_url(req, timeout=self.timeout) as resp,
-                dest_zip.open("wb") as fh,
-            ):
-                total = entry.size or int(resp.headers.get("Content-Length") or 0)
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise BaseImageCancelledError("Image download cancelled.")
-                    chunk = resp.read(_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    fh.write(chunk)
-                    hasher.update(chunk)
-                    downloaded += len(chunk)
-                    if progress_cb and total > 0:
-                        frac = base_fraction + span_fraction * min(1.0, downloaded / total)
-                        mb_done = downloaded / (1024 * 1024)
-                        mb_total = total / (1024 * 1024)
-                        progress_cb(
-                            ImageProgress(
-                                phase="download",
-                                fraction=frac,
-                                message=f"Downloading {label} ({mb_done:.0f} / {mb_total:.0f} MiB)…",
-                            )
-                        )
+            with _open_https_url(req, timeout=self.timeout) as resp:
+                status = getattr(resp, "status", None) or getattr(resp, "code", 200)
+                if existing_size > 0 and status == 206:
+                    hasher, downloaded = self._hash_existing_file(part_path)
+                    open_mode = "ab"
+                    content_len = int(resp.headers.get("Content-Length") or 0)
+                    total = entry.size or (downloaded + content_len if content_len > 0 else 0)
+                else:
+                    if existing_size > 0:
+                        part_path.unlink(missing_ok=True)
+                    hasher = hashlib.sha256()
+                    downloaded = 0
+                    open_mode = "wb"
+                    total = entry.size or int(resp.headers.get("Content-Length") or 0)
+                    if total > 0:
+                        self._check_free_disk_space(part_path.parent, total, label)
+
+                with part_path.open(open_mode) as fh:
+                    while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            fh.flush()
+                            raise BaseImageCancelledError("Image download cancelled.")
+                        chunk = resp.read(_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        hasher.update(chunk)
+                        downloaded += len(chunk)
+                        if progress_cb and total > 0:
+                            now = time.monotonic()
+                            done = downloaded >= total
+                            if done or (now - last_progress_ts) >= _PROGRESS_MIN_INTERVAL_S:
+                                last_progress_ts = now
+                                frac = base_fraction + span_fraction * min(1.0, downloaded / total)
+                                mb_done = downloaded / (1024 * 1024)
+                                mb_total = total / (1024 * 1024)
+                                progress_cb(
+                                    ImageProgress(
+                                        phase="download",
+                                        fraction=frac,
+                                        message=f"Downloading {label} ({mb_done:.0f} / {mb_total:.0f} MiB)…",
+                                    )
+                                )
+                    fh.flush()
+                    os.fsync(fh.fileno())
         except BaseImageError:
             raise
         except Exception as exc:
@@ -324,9 +433,11 @@ class BaseImageService:
 
         actual = hasher.hexdigest().lower()
         if actual != entry.sha256:
+            part_path.unlink(missing_ok=True)
             raise BaseImageError(
                 f"SHA-256 checksum mismatch for {label}: expected {entry.sha256}, got {actual}"
             )
+        os.replace(part_path, dest_zip)
         if log_cb:
             log_cb(f"Verified SHA-256 for {label} ({actual[:12]}…)\n")
 
@@ -351,7 +462,7 @@ class BaseImageService:
                     break
             if target_info is None:
                 raise BaseImageError(f"{expected_name} not found inside {zip_path.name}")
-            with zf.open(target_info, "r") as src, dest_img.open("wb") as dst:
+            with zf.open(target_info, "r") as src, atomic_write_stream(dest_img) as dst:
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         raise BaseImageCancelledError("Image extraction cancelled.")
@@ -359,8 +470,6 @@ class BaseImageService:
                     if not chunk:
                         break
                     dst.write(chunk)
-                dst.flush()
-                os.fsync(dst.fileno())
 
     def download_images(
         self,
@@ -386,7 +495,11 @@ class BaseImageService:
 
         state_lock = threading.Lock()
         part_progress: dict[str, float] = {"system": 0.0, "vendor": 0.0}
+        last_emit_ts = 0.0
+        last_emit_phase = ""
         worker_cancel = threading.Event()
+        resume_dir = target_dir / ".downloads"
+        resume_dir.mkdir(parents=True, exist_ok=True)
 
         class _CombinedCancel:
             def is_set(self) -> bool:
@@ -405,6 +518,7 @@ class BaseImageService:
                     log_cb(msg)
 
         def emit_progress(part: str, frac_part: float, phase: str, message: str) -> None:
+            nonlocal last_emit_ts, last_emit_phase
             if not progress_cb:
                 return
             with state_lock:
@@ -412,7 +526,13 @@ class BaseImageService:
                 overall = 0.04 + 0.90 * (
                     0.65 * part_progress["system"] + 0.35 * part_progress["vendor"]
                 )
-                progress_cb(ImageProgress(phase=phase, fraction=overall, message=message))
+                now = time.monotonic()
+                phase_changed = phase != last_emit_phase
+                is_complete = frac_part >= 1.0
+                if phase_changed or is_complete or (now - last_emit_ts) >= _PROGRESS_MIN_INTERVAL_S:
+                    last_emit_ts = now
+                    last_emit_phase = phase
+                    progress_cb(ImageProgress(phase=phase, fraction=overall, message=message))
 
         if progress_cb:
             progress_cb(ImageProgress("manifest", 0.02, f"Fetching {variant} OTA metadata…"))
@@ -446,6 +566,7 @@ class BaseImageService:
                     progress_cb=_part_prog,
                     log_cb=emit_log,
                     cancel_event=combined_cancel,
+                    resume_part_path=resume_dir / f"{part_key}-{entry.sha256[:16]}.zip.part",
                 )
                 emit_progress(part_key, 0.88, "extract", f"Extracting {img_name}…")
                 emit_log(f"Extracting {img_name}…\n")
@@ -549,7 +670,7 @@ class BaseImageService:
                 if progress_cb:
                     progress_cb(ImageProgress("copy", 0.1 + idx * 0.4, f"Copying {name}…"))
                 dst = staging / name
-                with src.open("rb") as rfh, dst.open("wb") as wfh:
+                with src.open("rb") as rfh, atomic_write_stream(dst) as wfh:
                     while True:
                         if cancel_event is not None and cancel_event.is_set():
                             raise BaseImageCancelledError("Image import cancelled.")
@@ -557,8 +678,6 @@ class BaseImageService:
                         if not buf:
                             break
                         wfh.write(buf)
-                    wfh.flush()
-                    os.fsync(wfh.fileno())
                 validate_image_file(dst, check_magic=check_magic)
 
             meta: dict[str, object] = {
